@@ -154,6 +154,21 @@ class ProfileController private constructor(
                 val activePersisted = prefs.getStringSet(KEY_ACTIVE_PROFILES, emptySet()) ?: emptySet()
                 activePersistedNames.clear()
                 activePersistedNames.addAll(activePersisted.filter { isPrivateProfileName(it) })
+                if (activeFile().exists()) {
+                    activePersistedNames.addAll(
+                        activeFile().readLines().map { it.trim() }.filter { isPrivateProfileName(it) }
+                    )
+                }
+                if (activePersistedNames.isNotEmpty()) {
+                    // Profiles that were still active when the previous process died are orphans now;
+                    // include them in pendingNames (neverReuseNames already protects them).
+                    pendingNames.addAll(activePersistedNames)
+                    neverReuseNames.addAll(activePersistedNames)
+                    activePersistedNames.clear()
+                    persistPendingNames(sync = true)
+                    persistActiveProfileNames(sync = true)
+                    statusState = PrivateCleanupState.PendingRetry
+                }
             } catch (t: Throwable) {
                 lastDiagnostic = "load_pending_failed:${t.javaClass.simpleName}"
             }

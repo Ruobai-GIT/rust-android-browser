@@ -7,6 +7,7 @@ import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewFeature
 import dev.m0browser.browser.PrivateSessionException
 import dev.m0browser.browser.ProfileController
+import dev.m0browser.browser.core.BridgeException
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -150,7 +151,20 @@ class PrivateLifecycleTest {
             val visits = bridge.listVisits("", null, 500u).items
             assertTrue("SQLite visit history must contain zero private markers", visits.none { it.url.contains("private") || it.title.contains("T04_PRIVATE_SECRET_MARKER") })
             val tabs = bridge.snapshot().tabs
-            assertTrue(tabs.all { it.mode == 0u || it.confirmedUrl.isEmpty() })
+            // Memory may hold the brand-new private tab we just opened (its live URL is in confirmedUrl),
+            // but NO private tab may be restored from SQLite, and private tabs must never carry restore_url
+            // or be written to the persistent snapshot store.
+            assertTrue("No private tab may be restored from SQLite after process kill",
+                tabs.filter { it.mode == 1u }.all { it.tabId == newPrivTab })
+            assertTrue("Private tabs must never have a persisted restore_url",
+                tabs.filter { it.mode == 1u }.all { it.restoreUrl == null })
+            val privPersistErr = try {
+                bridge.saveTabSnapshotNow(newPrivTab)
+                null
+            } catch (e: BridgeException) {
+                e
+            }
+            assertTrue("Saving a private tab snapshot must be denied, got $privPersistErr", privPersistErr is BridgeException.PrivateWriteDenied)
 
             M0TestSupport.writeDeviceInfo(
                 mapOf(
@@ -326,8 +340,9 @@ class PrivateLifecycleTest {
         val ctx = M0TestSupport.context()
         // Ensure clean persisted pending state for deterministic simulation.
         ctx.getSharedPreferences("private_profile_cleanup_v1", android.content.Context.MODE_PRIVATE)
-            .edit().remove("pending_profile_names").apply()
+            .edit().remove("pending_profile_names").remove("active_private_profile_names").commit()
         File(ctx.filesDir, "pending_profile_cleanup.txt").writeText("")
+        File(ctx.filesDir, "active_private_profiles.txt").writeText("")
         M0TestSupport.app().profileController.pendingNames.clear()
 
         val fakeProfiles = java.util.Collections.synchronizedSet(mutableSetOf("Default"))
@@ -456,8 +471,9 @@ class PrivateLifecycleTest {
         } finally {
             // Do not leak simulated pending names into real app SharedPreferences / pending file.
             ctx.getSharedPreferences("private_profile_cleanup_v1", android.content.Context.MODE_PRIVATE)
-                .edit().remove("pending_profile_names").apply()
+                .edit().remove("pending_profile_names").remove("active_private_profile_names").commit()
             File(ctx.filesDir, "pending_profile_cleanup.txt").writeText("")
+            File(ctx.filesDir, "active_private_profiles.txt").writeText("")
         }
         assertTrue(alwaysFailCount >= 3)
         assertTrue(stuckPc.pendingNames.contains(stuckName))
@@ -546,8 +562,9 @@ class PrivateLifecycleTest {
         } finally {
             M0TestSupport.teardownHost(host)
             ctx.getSharedPreferences("private_profile_cleanup_v1", android.content.Context.MODE_PRIVATE)
-                .edit().remove("pending_profile_names").apply()
+                .edit().remove("pending_profile_names").remove("active_private_profile_names").commit()
             File(ctx.filesDir, "pending_profile_cleanup.txt").writeText("")
+            File(ctx.filesDir, "active_private_profiles.txt").writeText("")
             M0TestSupport.app().profileController.pendingNames.clear()
         }
     }
