@@ -26,6 +26,7 @@ import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import androidx.webkit.WebViewAssetLoader
 import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import dev.m0browser.browser.core.BridgeException
 import dev.m0browser.browser.core.BrowserBridge
 import dev.m0browser.browser.core.BrowserSnapshotDto
@@ -33,6 +34,8 @@ import dev.m0browser.browser.core.TabInfoDto
 import dev.m0browser.browser.core.ViewBindingDto
 import java.lang.ref.WeakReference
 import java.util.LinkedHashMap
+
+private const val MAX_BINDING_ATTEMPTS: Int = 64
 
 class BrowserHost(
     context: Context,
@@ -53,6 +56,9 @@ class BrowserHost(
         var destroyed: Boolean = false,
         val redirectUrls: MutableSet<String> = mutableSetOf(),
         var lastManualError: String? = null,
+        val callbackTracker: NavigationCallbackTracker = NavigationCallbackTracker(),
+        var sessionGroupId: String? = null,
+        var sslErrorPending: Boolean = false,
     )
 
     interface Listener {
@@ -130,6 +136,7 @@ class BrowserHost(
     }
 
     fun currentSnapshot(): BrowserSnapshotDto = bridge.snapshot()
+    internal fun bridgeForLifecycleCheck(): BrowserBridge = bridge
     fun bridgePrivateCount(): Int = bridge.snapshot().tabs.count { it.mode == 1u }
     fun instancesSnapshot(): Map<String, ViewInstance> = instances.toMap()
     fun liveWebViewCount(): Int = instances.values.count { !it.destroyed }
@@ -147,10 +154,9 @@ class BrowserHost(
     }
 
     @Throws(PrivateSessionException::class, BridgeException::class)
-    fun openTab(mode: Int, selectNew: Boolean = true, initialInput: String? = null): String {
+    fun openTab(mode: Int, selectNew: Boolean = true, initialInput: String? = null, sessionGroupId: String? = null): String {
         ensureMainThread()
         if (mode == 1 && !profileController.isFeatureSupportedNow()) {
-            // Reuses ProfileController's typed PrivateSessionException with clear user message.
             profileController.acquireOrCreateSessionForTab("__capability_probe__")
         }
         val beforeIds = bridge.snapshot().tabs.map { it.tabId }.toSet()
@@ -162,13 +168,13 @@ class BrowserHost(
 
         if (mode == 1) {
             try {
-                // Reserve session BEFORE view creation; if view creation fails we roll back tab too.
-                val session = profileController.acquireOrCreateSessionForTab(tabId)
+                val session = profileController.acquireOrCreateSessionForTab(tabId, sessionGroupId)
                 if (selectNew) {
                     bridge.selectTab(tabId)
                     try {
-                        ensureViewForTab(tabId, initialUrl = initialInput)
+                        ensureViewForTab(tabId, initialUrl = initialInput, sessionGroupId = sessionGroupId)
                     } catch (e: PrivateSessionException) {
+                        profileController.releaseTabRegistrationOnly(tabId)
                         bridge.closeTab(tabId)
                         throw e
                     }
@@ -178,6 +184,7 @@ class BrowserHost(
                     pendingPrivateTabIds.add(tabId)
                 }
             } catch (e: PrivateSessionException) {
+                profileController.releaseTabRegistrationOnly(tabId)
                 if (bridge.snapshot().tabs.any { it.tabId == tabId }) {
                     bridge.closeTab(tabId)
                 }
@@ -312,6 +319,7 @@ class BrowserHost(
                 )
                 inst.binding = newBinding
                 inst.redirectUrls.clear()
+                inst.callbackTracker.onBeginNavigation(url, newBinding.navSeq.toLong())
                 inst.lastTopUrl = url
                 inst.lastManualError = null
                 lastSelectedLoadStartedMs = System.currentTimeMillis()
@@ -362,9 +370,17 @@ class BrowserHost(
         tabId: String,
         allowRestoreUrl: Boolean = true,
         initialUrl: String? = null,
+        sessionGroupId: String? = null,
     ): ViewInstance {
         ensureMainThread()
-        getViewInstance(tabId)?.let { return it }
+        getViewInstance(tabId)?.let { existing ->
+            // Reuse only a view that already belongs to the same profile/session requested.
+            if (!isPrivateRequestedProfileMatches(existing)) {
+                destroyViewForTab(tabId, saveBundle = false)
+            } else {
+                return existing
+            }
+        }
 
         val tab = bridge.snapshot().tabs.firstOrNull { it.tabId == tabId }
             ?: throw BridgeException.TabNotFound("tab not found")
@@ -372,29 +388,99 @@ class BrowserHost(
 
         val session: PrivateSession? = if (isPrivate) {
             pendingPrivateTabIds.remove(tabId)
-            profileController.acquireOrCreateSessionForTab(tabId)
+            profileController.acquireOrCreateSessionForTab(tabId, sessionGroupId)
         } else {
             null
         }
 
-        // STEP 1: WebViewCompat.setProfile must be called before anything else on the new WebView
-        // (other than attaching to hierarchy): before settings, clients, loadUrl or evaluateJavascript.
-        val webView = WebView(appContext)
-        if (isPrivate && session != null) {
+        // STEP 1: WebViewCompat.setProfile before settings/clients/loadUrl/evaluateJavascript.
+        // Confirm directory mapping via before/after directory-set difference so a rolled-back profile.counter
+        // can never hand a dirty Profile N directory to a brand-new private session.
+        val dataDir = appContext.applicationInfo.dataDir?.let { java.io.File(it) } ?: appContext.filesDir.parentFile!!
+        val appWebViewDir = java.io.File(dataDir, "app_webview")
+        fun snapshotProfileDirs(): Set<String> = try {
+            appWebViewDir.listFiles { f -> f.name.startsWith("Profile ") }?.map { it.name }?.toSet() ?: emptySet()
+        } catch (_: Throwable) { emptySet() }
+
+        var bindingAttempt = 0
+        var boundSession: PrivateSession? = session
+        var confirmedProfileName: String? = session?.profileName
+        while (isPrivate && boundSession != null && bindingAttempt < MAX_BINDING_ATTEMPTS) {
+            bindingAttempt++
+            val pname = boundSession!!.profileName
+            if (pname == "Default" || !ProfileController.isPrivateProfileName(pname)) {
+                throw PrivateSessionException("invalid_private_profile_name", "拒绝绑定非法无痕 Profile 名称")
+            }
+            val beforeDirs = snapshotProfileDirs()
+            val webView = WebView(appContext)
             try {
-                WebViewCompat.setProfile(webView, session.profileName)
+                WebViewCompat.setProfile(webView, pname)
             } catch (t: Throwable) {
-                try {
-                    webView.destroy()
-                } catch (_: Throwable) {
-                }
+                try { webView.destroy() } catch (_: Throwable) {}
+                profileController.markProfileLoadedInThisProcess(pname)
                 profileController.rollbackTabRegistration(tabId)
                 lastStatusMessage = "无法绑定独立无痕配置，已销毁该视图并阻止开启无痕"
                 throw PrivateSessionException("bind_profile_failed", lastStatusMessage!!)
             }
+            val afterDirs = snapshotProfileDirs()
+            val confirmedMapping = profileController.confirmProfileBindingAndRecordMapping(tabId, beforeDirs, afterDirs)
+            profileController.markProfileLoadedInThisProcess(pname)
+            if (confirmedMapping != null || allowBindingWithoutDirDiffForTest()) {
+                return finalizePrivateWebView(webView, tab, pname, boundSession, initialUrl, allowRestoreUrl)
+            }
+            // Dirty directory reuse or ambiguous mapping detected: NEVER load any page in this WebView.
+            try {
+                webView.stopLoading()
+                webView.destroy()
+            } catch (_: Throwable) {}
+            val leftoverProfileDir = afterDirs - beforeDirs
+            android.util.Log.w("BrowserHost", "Rejected ambiguous/reused profile directory on bind attempt=$bindingAttempt leftover=${leftoverProfileDir.size}")
+            // Abandon this tab's current allocation and request a fresh profile name in a dedicated retry group
+            // so an unrelated active session sharing the default group is never closed or reused.
+            profileController.releaseTabRegistrationOnly(tabId)
+            boundSession = profileController.acquireOrCreateSessionForTab(
+                tabId,
+                groupId = sessionGroupId ?: "private-bind-retry-${java.util.UUID.randomUUID()}",
+            )
+            confirmedProfileName = boundSession.profileName
         }
+        if (isPrivate) {
+            profileController.rollbackTabRegistration(tabId)
+            lastStatusMessage = "当前设备目录映射无法确认，已阻止无痕页面加载以避免读取残留数据"
+            throw PrivateSessionException("directory_mapping_unconfirmed", lastStatusMessage!!)
+        }
+        val webView = WebView(appContext)
 
-        // STEP 2: Configure settings and clients AFTER profile binding.
+        return finalizeBoundWebView(webView, tab, confirmedProfileName, boundSession, initialUrl, allowRestoreUrl)
+    }
+
+    private fun isPrivateRequestedProfileMatches(existing: ViewInstance): Boolean {
+        if (existing.mode != 1) return true
+        val expected = profileController.profileNameForTab(existing.tabId)
+        return expected != null && existing.profileName == expected
+    }
+
+    private fun allowBindingWithoutDirDiffForTest(): Boolean = false
+
+    private fun finalizePrivateWebView(
+        webView: WebView,
+        tab: TabInfoDto,
+        profileName: String,
+        session: PrivateSession?,
+        initialUrl: String?,
+        allowRestoreUrl: Boolean,
+    ): ViewInstance = finalizeBoundWebView(webView, tab, profileName, session, initialUrl, allowRestoreUrl)
+
+    private fun finalizeBoundWebView(
+        webView: WebView,
+        tab: TabInfoDto,
+        sessionProfileName: String?,
+        session: PrivateSession?,
+        initialUrl: String?,
+        allowRestoreUrl: Boolean,
+    ): ViewInstance {
+        val isPrivate = tab.mode == 1u
+        val tabId = tab.tabId
         configureWebView(webView, tab)
 
         // STEP 3: Bind view in Rust and attach to hierarchy.
@@ -405,7 +491,7 @@ class BrowserHost(
             viewId = binding.viewId,
             binding = binding,
             webView = webView,
-            profileName = session?.profileName,
+            profileName = sessionProfileName,
             sessionId = session?.sessionId,
             lastTopUrl = tab.confirmedUrl,
         )
@@ -436,6 +522,7 @@ class BrowserHost(
                 if (decision.action == "load" && resolvedUrl != null) {
                     val nb = bridge.beginNavigation(inst.binding, resolvedUrl, "duckduckgo", "restore", resolvedUrl)
                     inst.binding = nb
+                    inst.callbackTracker.onBeginNavigation(resolvedUrl, nb.navSeq.toLong())
                     inst.lastTopUrl = resolvedUrl
                     lastSelectedLoadStartedMs = System.currentTimeMillis()
                     lastSelectedFirstPaintMs = null
@@ -479,6 +566,10 @@ class BrowserHost(
         val isPrivate = tab.mode == 1u
         val s = webView.settings
         s.javaScriptEnabled = true
+        try { WebViewCompat.getProfile(webView).cookieManager.setAcceptThirdPartyCookies(webView, false) } catch (_: Throwable) {}
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.SAFE_BROWSING_ENABLE)) {
+            try { s.safeBrowsingEnabled = true } catch (_: Throwable) {}
+        }
         s.domStorageEnabled = true
         s.allowFileAccess = false
         s.allowContentAccess = false
@@ -512,22 +603,40 @@ class BrowserHost(
 
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
             val inst = liveInstance(view) ?: return true
-            if (!request.isForMainFrame) return false
             val url = request.url.toString()
-            val decision = bridge.resolveInput(url, "duckduckgo", "bookmark")
-            if (decision.action != "load") {
-                lastStatusMessage = "页面跳转已被安全策略拦截"
+            // Non-http(s) schemes are ALWAYS blocked (never return false to let WebView / Intent parse them).
+            if (!NavigationSecurityPolicy.isWebUrl(url)) {
+                emitState("已拦截非网页协议跳转（仅允许 http/https）")
                 return true
             }
+            if (!request.isForMainFrame) {
+                // Subframes may only load http/https; mixed content policy remains NEVER_ALLOW.
+                return false
+            }
+            val sourceTag = if (request.hasGesture()) "address_bar" else "in_page"
+            val decision = bridge.resolveInput(url, "duckduckgo", sourceTag)
+            if (decision.action != "load" && decision.action != "search") {
+                emitState("页面跳转已被安全策略拦截")
+                return true
+            }
+            val target = decision.url ?: url
             if (request.isRedirect) {
-                inst.redirectUrls.add(url)
+                inst.redirectUrls.add(target)
+                inst.callbackTracker.onRedirectUrl(target)
+                if (NavigationSecurityPolicy.isHttp(target) && NavigationSecurityPolicy.isHttps(inst.lastTopUrl)) {
+                    emitState(NavigationSecurityPolicy.statusForNavigation(target, inst.lastTopUrl, downgradeFromHttps = true))
+                }
                 return false
             }
             return try {
-                val nb = bridge.beginNavigation(inst.binding, url, "duckduckgo", "bookmark", url)
+                val nb = bridge.beginNavigation(inst.binding, target, "duckduckgo", sourceTag, target)
                 inst.binding = nb
-                inst.lastTopUrl = url
+                inst.callbackTracker.onBeginNavigation(target, nb.navSeq.toLong())
+                inst.redirectUrls.clear()
+                inst.lastTopUrl = target
+                inst.lastManualError = null
                 cancelPendingFileChooser()
+                emitState(NavigationSecurityPolicy.statusForNavigation(target, null))
                 false
             } catch (_: Throwable) {
                 true
@@ -537,25 +646,55 @@ class BrowserHost(
         override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
             val inst = liveInstance(view) ?: return
             if (url.isNullOrBlank()) return
-            val isRedir = inst.redirectUrls.remove(url)
+            if (!NavigationSecurityPolicy.isWebUrl(url)) {
+                // Non-web scheme attempt slipped through: stop and refuse to treat as secure content.
+                try { view.stopLoading() } catch (_: Throwable) {}
+                emitState("已拦截非网页协议加载")
+                return
+            }
+            val platformIsRedir = inst.redirectUrls.remove(url)
+            val decision = inst.callbackTracker.onPageStarted(url, platformIsRedir)
+            if (decision.needsImplicitBegin && NavigationSecurityPolicy.isWebUrl(url)) {
+                try {
+                    val nb = bridge.beginNavigation(inst.binding, url, "duckduckgo", "restore", url)
+                    inst.binding = nb
+                    inst.callbackTracker.onImplicitLoadStarting(url, nb.navSeq.toLong())
+                } catch (_: Throwable) {
+                    return
+                }
+            }
+            if (!decision.dispatch) {
+                // Stale callback from an earlier navigation round: do not touch core or status bar.
+                return
+            }
             try {
-                val delta = bridge.applyPageEvent(inst.binding, "page_started", url, "", 0, isRedir)
-                inst.binding = inst.binding.copy(navSeq = delta.activeNavSeq)
+                val cbBinding = inst.binding.copy(navSeq = decision.seq.toULong())
+                val delta = bridge.applyPageEvent(cbBinding, "page_started", url, "", 0, decision.isRedirect)
+                // Only advance local binding seq if core sequence matches current active round.
+                if (delta.activeNavSeq.toLong() >= inst.binding.navSeq.toLong()) {
+                    inst.binding = inst.binding.copy(navSeq = delta.activeNavSeq)
+                }
                 inst.lastManualError = null
-                emitState()
+                inst.sslErrorPending = false
+                val prevTop = inst.lastTopUrl.takeIf { NavigationSecurityPolicy.isHttps(it) || NavigationSecurityPolicy.isHttp(it) }
+                emitState(NavigationSecurityPolicy.statusForNavigation(url, prevTop))
             } catch (_: BridgeException) {
             }
         }
 
         override fun onPageCommitVisible(view: WebView, url: String?) {
             val inst = liveInstance(view) ?: return
-            if (url.isNullOrBlank()) return
+            if (url.isNullOrBlank() || !NavigationSecurityPolicy.isWebUrl(url)) return
+            val seq = inst.callbackTracker.resolveForUrlEvent(url, view.url) ?: return
             try {
-                val delta = bridge.applyPageEvent(inst.binding, "page_commit_visible", url, "", 0, false)
-                inst.binding = inst.binding.copy(navSeq = delta.activeNavSeq)
-                inst.lastTopUrl = delta.confirmedUrl.ifBlank { url }
-                lastSelectedFirstPaintMs = System.currentTimeMillis() - lastSelectedLoadStartedMs
-                emitState()
+                val delta = bridge.applyPageEvent(inst.binding.copy(navSeq = seq.toULong()), "page_commit_visible", url, "", 0, false)
+                if (delta.activeNavSeq == inst.binding.navSeq) {
+                    inst.lastTopUrl = delta.confirmedUrl.ifBlank { url }
+                    inst.lastManualError = null
+                    inst.sslErrorPending = false
+                    lastSelectedFirstPaintMs = System.currentTimeMillis() - lastSelectedLoadStartedMs
+                    emitState(NavigationSecurityPolicy.statusForNavigation(delta.confirmedUrl.ifBlank { url }, null))
+                }
             } catch (_: BridgeException) {
             }
         }
@@ -563,16 +702,20 @@ class BrowserHost(
         override fun onPageFinished(view: WebView, url: String?) {
             val inst = liveInstance(view) ?: return
             val topUrl = if (!url.isNullOrBlank()) url else view.url ?: return
+            if (!NavigationSecurityPolicy.isWebUrl(topUrl)) return
+            val seq = inst.callbackTracker.resolveForUrlEvent(topUrl, view.url) ?: return
             try {
-                val delta = bridge.applyPageEvent(inst.binding, "page_finished", topUrl, "", 0, false)
-                inst.binding = inst.binding.copy(navSeq = delta.activeNavSeq)
+                val delta = bridge.applyPageEvent(inst.binding.copy(navSeq = seq.toULong()), "page_finished", topUrl, "", 0, false)
+                if (delta.activeNavSeq != inst.binding.navSeq) return
                 if (inst.lastManualError == null) {
                     inst.lastTopUrl = topUrl
+                    val statusText = if (delta.toastCode == "ssl_error_cancelled") {
+                        "证书验证失败，已中止连接"
+                    } else {
+                        NavigationSecurityPolicy.statusForNavigation(topUrl, null)
+                    }
+                    emitState(statusText)
                 }
-                if (delta.toastCode == "ssl_error_cancelled") {
-                    lastStatusMessage = "证书验证失败，已中止连接"
-                }
-                emitState()
             } catch (_: BridgeException) {
             }
         }
@@ -582,16 +725,21 @@ class BrowserHost(
             val u = errorRequest.url.toString()
             try {
                 if (errorRequest.isForMainFrame) {
+                    val seq = inst.callbackTracker.resolveForUrlEvent(u, view.url)
                     val desc = error.description?.toString().orEmpty()
-                    inst.lastManualError = "页面加载失败（错误码 ${error.errorCode}${if (desc.isNotBlank()) "：$desc" else ""}）"
-                    val delta = bridge.applyPageEvent(inst.binding, "main_frame_error", u, "", error.errorCode, false)
-                    inst.binding = inst.binding.copy(navSeq = delta.activeNavSeq)
-                    emitState("${inst.lastManualError}，可检查网络或换用其他网址")
+                    inst.lastManualError = if (error.errorCode == WebViewClient.ERROR_FAILED_SSL_HANDSHAKE || inst.sslErrorPending) {
+                        "SSL 证书错误，已中止连接"
+                    } else {
+                        "页面加载失败（错误码 ${error.errorCode}${if (desc.isNotBlank()) "：$desc" else ""}）"
+                    }
+                    if (seq != null && !(error.errorCode == WebViewClient.ERROR_FAILED_SSL_HANDSHAKE || inst.sslErrorPending)) {
+                        bridge.applyPageEvent(inst.binding.copy(navSeq = seq.toULong()), "main_frame_error", u, "", error.errorCode, false)
+                    }
+                    val secureHint = if (NavigationSecurityPolicy.isHttp(view.url ?: u)) "（当前为 HTTP 明文页面）" else ""
+                    emitState("${inst.lastManualError}$secureHint，可检查网络或换用其他网址")
                     return
-                } else {
-                    bridge.applyPageEvent(inst.binding, "subresource_error", u, "", error.errorCode, false)
                 }
-                emitState()
+                bridge.applyPageEvent(inst.binding, "subresource_error", u, "", error.errorCode, false)
             } catch (_: BridgeException) {
             }
         }
@@ -601,28 +749,32 @@ class BrowserHost(
             val u = request.url.toString()
             try {
                 if (request.isForMainFrame) {
+                    val seq = inst.callbackTracker.resolveForUrlEvent(u, view.url)
                     inst.lastManualError = "服务器返回 HTTP ${errorResponse.statusCode}"
-                    val delta = bridge.applyPageEvent(inst.binding, "main_frame_http_error", u, "", errorResponse.statusCode, false)
-                    inst.binding = inst.binding.copy(navSeq = delta.activeNavSeq)
-                    emitState("${inst.lastManualError}：$u")
+                    if (seq != null) {
+                        bridge.applyPageEvent(inst.binding.copy(navSeq = seq.toULong()), "main_frame_http_error", u, "", errorResponse.statusCode, false)
+                    }
+                    val extra = NavigationSecurityPolicy.securityBadgeForUrl(u)
+                    emitState("${inst.lastManualError}：$u" + if (extra.isNotEmpty()) "（$extra）" else "")
                     return
                 } else {
                     bridge.applyPageEvent(inst.binding, "subresource_error", u, "", errorResponse.statusCode, false)
                 }
-                emitState()
             } catch (_: BridgeException) {
             }
         }
 
         override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
+            // Never ignore SSL errors under any circumstance.
             handler.cancel()
             val inst = liveInstance(view) ?: return
+            inst.sslErrorPending = true
             try {
-                val delta = bridge.applyPageEvent(inst.binding, "ssl_error", error.url, "", error.primaryError, false)
-                inst.binding = inst.binding.copy(navSeq = delta.activeNavSeq)
-                lastStatusMessage = "SSL 证书错误，已取消加载"
-                emitState(lastStatusMessage)
+                bridge.applyPageEvent(inst.binding, "ssl_error", error.url, "", error.primaryError, false)
+                inst.lastManualError = "SSL 证书错误，已中止连接"
+                emitState("SSL 证书错误，已取消加载（HTTP/HTTPS 证书无效均不会继续）")
             } catch (_: BridgeException) {
+                emitState("SSL 证书错误，已取消加载")
             }
         }
 
@@ -635,6 +787,11 @@ class BrowserHost(
         override fun onReceivedTitle(view: WebView, title: String?) {
             val inst = viewInstanceByWebView[view] ?: return
             if (inst.destroyed || title.isNullOrBlank()) return
+            val currentUrl = view.url
+            if (currentUrl != null && !inst.callbackTracker.isUrlInActiveRound(currentUrl) && currentUrl != inst.lastTopUrl) return
+            if (NavigationSecurityPolicy.isHttp(currentUrl)) {
+                // Keep HTTP warning visible even if a page title contains lock/secure text.
+            }
             try {
                 val delta = bridge.applyPageEvent(inst.binding, "title_changed", "", title, 0, false)
                 inst.binding = inst.binding.copy(navSeq = delta.activeNavSeq)

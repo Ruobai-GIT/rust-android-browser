@@ -65,7 +65,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     private var removeProfileListener: (() -> Unit)? = null
 
     init {
-        appRef.getBrowserBridge { created ->
+        appRef.getBrowserBridge(onReady = { created ->
             _bridge.value = created
             flushPendingInput()
             _uiState.value = _uiState.value.copy(
@@ -75,7 +75,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
             )
             removeProfileListener = profileController.addListener(profileListener)
             viewModelScope.launch { refreshLibraryInternal(created) }
-        }
+        })
     }
 
     fun attachHost(h: BrowserHost) {
@@ -164,10 +164,11 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun openNewTab(privateMode: Boolean) {
+    fun openNewTab(privateMode: Boolean, newSessionGroup: Boolean = false) {
         val h = host ?: return
         try {
-            h.openTab(if (privateMode) 1 else 0, selectNew = true)
+            val groupId = if (newSessionGroup) "group-${java.util.UUID.randomUUID()}" else null
+            h.openTab(if (privateMode) 1 else 0, selectNew = true, sessionGroupId = groupId)
         } catch (e: dev.m0browser.browser.PrivateSessionException) {
             _uiState.value = _uiState.value.copy(statusMessage = e.message)
         }
@@ -269,6 +270,9 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     override fun onCleared() {
         removeProfileListener?.invoke()
         host?.removeListener(hostListener)
+        fileChooserListener?.let { host?.removeListener(it) }
+        fileChooserListener = null
+        host = null
         super.onCleared()
     }
 }
