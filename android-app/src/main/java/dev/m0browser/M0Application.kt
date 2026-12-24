@@ -56,7 +56,9 @@ class M0Application : Application() {
         synchronized(bridgeLock) {
             val existing = sharedBridge
             if (existing != null) {
-                mainHandler.post { onReady(existing) }
+                // Already initialized: invoke synchronously so callers on the main thread never deadlock
+                // waiting on a mainHandler.post callback.
+                onReady(existing)
                 return
             }
             bridgeListeners.add(onReady)
@@ -81,11 +83,26 @@ class M0Application : Application() {
     }
 
     fun getBrowserBridgeBlocking(timeoutMs: Long = 20_000L): BrowserBridge {
+        synchronized(bridgeLock) {
+            sharedBridge?.let { return it }
+        }
         val ref = AtomicReference<BrowserBridge>()
         val latch = CountDownLatch(1)
-        getBrowserBridge { b ->
-            ref.set(b)
-            latch.countDown()
+        // Complete via executor thread + latch rather than mainHandler.post so callers on the
+        // main thread also never self-deadlock.
+        bridgeExecutor.execute {
+            try {
+                val b = synchronized(bridgeLock) {
+                    sharedBridge ?: BrowserBridge(File(filesDir, "browser.db").absolutePath).also {
+                        sharedBridge = it
+                    }
+                }
+                ref.set(b)
+                latch.countDown()
+            } catch (t: Throwable) {
+                ref.set(null)
+                latch.countDown()
+            }
         }
         if (!latch.await(timeoutMs, TimeUnit.MILLISECONDS)) {
             throw IllegalStateException("BrowserBridge init timed out")

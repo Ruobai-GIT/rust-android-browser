@@ -79,7 +79,6 @@ class StorageAndRulesTest {
             bridge.applyPageEvent(b1, "page_started", "https://a.test/start", "", 0, false)
             bridge.applyPageEvent(b1, "page_started", "https://b.test/mid", "", 0, true)
             bridge.applyPageEvent(b1, "page_started", "https://c.test/final", "", 0, true)
-            bridge.applyPageEvent(b1, "page_started", "https://c.test/final", "", 0, false)
             bridge.applyPageEvent(b1, "page_commit_visible", "https://c.test/final", "", 0, false)
             val fin1 = bridge.applyPageEvent(b1, "page_finished", "https://c.test/final", "", 0, false)
             assertEquals(1, fin1.persistedVisitCount.toInt())

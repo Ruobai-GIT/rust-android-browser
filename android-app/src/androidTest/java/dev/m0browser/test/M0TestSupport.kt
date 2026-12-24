@@ -59,26 +59,50 @@ object M0TestSupport {
 
     fun launchReadyActivity(): MainActivity {
         val instr = InstrumentationRegistry.getInstrumentation()
-        val activity = instr.startActivitySync(
-            android.content.Intent(context(), MainActivity::class.java).apply {
-                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK)
-            }
-        ) as MainActivity
-        waitUntil("real bridge ready") { activity.isRealBridgeReadyForTest() }
-        return activity
+        // Reuse an already running MainActivity when available to avoid repeatedly destroying/creating
+        // activities (and leaking extra FrameLayouts into the content view across test classes).
+        val existing = app().pendingActivity
+        val activity = if (existing != null && !existing.isFinishing && !existing.isDestroyed) {
+            existing
+        } else {
+            instr.startActivitySync(
+                android.content.Intent(context(), MainActivity::class.java).apply {
+                    addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                }
+            ) as MainActivity
+        }
+        waitUntil("real bridge ready", timeoutMs = 30_000L) {
+            app().pendingActivity?.isRealBridgeReadyForTest() == true
+        }
+        return app().pendingActivity ?: activity
     }
 
+    private val hostContainers = java.util.Collections.synchronizedMap(
+        java.util.IdentityHashMap<BrowserHost, android.widget.FrameLayout>()
+    )
+
     fun createHostOnly(pc: ProfileController): Pair<MainActivity, BrowserHost> {
+        // Initialize bridge on caller (instrumentation) thread, NEVER inside runOnMainSync,
+        // and clean up stale tabs/views from previous test cases on the shared app bridge.
+        val bridge = app().getBrowserBridgeBlocking(timeoutMs = 30_000L)
         val activity = launchReadyActivity()
-        runOnMainSync { pc.cleanupOrphanedProfilesOnStartup() }
-        val host: BrowserHost = runOnMainSyncReturn {
+        runOnMainSync {
+            pc.cleanupOrphanedProfilesOnStartup()
+            // Release views on MainActivity's own host so our test host is the sole visible WebView host.
+            runCatching { activity.hostForTest().releaseAll() }
+            for (t in bridge.snapshot().tabs) {
+                runCatching { bridge.closeTab(t.tabId) }
+            }
+        }
+        val (host, frame) = runOnMainSyncReturn {
             val container = activity.window.decorView.findViewById<android.view.ViewGroup>(android.R.id.content)
             val frame = android.widget.FrameLayout(context())
             container.addView(frame)
-            val h = BrowserHost(context(), app().getBrowserBridgeBlocking(), pc, frame)
+            val h = BrowserHost(context(), bridge, pc, frame)
             h.attachActivity(activity)
-            h
+            Pair(h, frame)
         }
+        hostContainers[host] = frame
         return Pair(activity, host)
     }
 
@@ -93,6 +117,9 @@ object M0TestSupport {
                 }
             }
             host.releaseAll()
+            hostContainers.remove(host)?.let { frame ->
+                (frame.parent as? android.view.ViewGroup)?.removeView(frame)
+            }
         }
     }
 

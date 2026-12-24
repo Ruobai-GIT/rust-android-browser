@@ -130,7 +130,13 @@ adb_cmd shell am force-stop dev.m0browser.test || true
 "$ADB_BIN" logcat -c || true
 echo "=== APKs installed, starting instrumented tests ==="
 
-FAILURES=()
+FAILURES_COUNT=0
+FAILURE_SUMMARY=""
+
+record_failure() {
+  FAILURES_COUNT=$((FAILURES_COUNT + 1))
+  FAILURE_SUMMARY="${FAILURE_SUMMARY}  - $1\n"
+}
 
 run_class() {
   local cls="$1"
@@ -145,7 +151,7 @@ run_class() {
   if [ "$rc" -ne 0 ] || ! grep -q "OK (" "$log"; then
     echo "FAILED class $cls (exit=$rc)"
     run_with_timeout 20 "$ADB_BIN" logcat -d -t 600 AndroidRuntime:E ActivityManager:E libc:F DEBUG:F '*:S' | tee -a "$log" || true
-    FAILURES+=("class $cls (exit=$rc)")
+    record_failure "class $cls (exit=$rc)"
     "$ADB_BIN" shell am force-stop dev.m0browser || true
     sleep 2
   fi
@@ -163,7 +169,7 @@ run_method() {
   if [ "$rc" -ne 0 ] || ! grep -q "OK (" "$log"; then
     echo "FAILED method $fq (exit=$rc)"
     run_with_timeout 20 "$ADB_BIN" logcat -d -t 600 AndroidRuntime:E ActivityManager:E libc:F DEBUG:F '*:S' | tee -a "$log" || true
-    FAILURES+=("method $fq (exit=$rc)")
+    record_failure "method $fq (exit=$rc)"
     "$ADB_BIN" shell am force-stop dev.m0browser || true
     sleep 2
   fi
@@ -185,7 +191,7 @@ run_t04_kill_test() {
   cat test-results/t04-kill-phase1.log
   if [ "$P1_RC" -eq 0 ] && grep -q "FAIL" test-results/t04-kill-phase1.log; then
     echo "Phase 1 reported failure"
-    FAILURES+=("T04 phase 1 reported failure")
+    record_failure "T04 phase 1 reported failure"
   fi
   # Confirm process is really gone before cold-starting phase 2.
   for i in $(seq 1 20); do
@@ -205,7 +211,7 @@ run_t04_kill_test() {
   cat test-results/t04-kill-phase2.log | tail -n 40
   if [ "$P2_RC" -ne 0 ] || ! grep -q "OK (" test-results/t04-kill-phase2.log; then
     echo "FAILED T04 phase 2 verification (exit=$P2_RC)"
-    FAILURES+=("T04 phase 2 verification (exit=$P2_RC)")
+    record_failure "T04 phase 2 verification (exit=$P2_RC)"
   fi
 }
 
@@ -233,9 +239,9 @@ if [ "$SUITE" = "full" ]; then
   run_t04_kill_test
 fi
 
-if [ "${#FAILURES[@]}" -gt 0 ]; then
-  echo "FAILED suites on SUITE=$SUITE (${#FAILURES[@]} failures):"
-  printf '  - %s\n' "${FAILURES[@]}"
+if [ "$FAILURES_COUNT" -gt 0 ]; then
+  echo "FAILED suites on SUITE=$SUITE ($FAILURES_COUNT failures):"
+  printf "%b" "$FAILURE_SUMMARY"
   exit 1
 fi
 
