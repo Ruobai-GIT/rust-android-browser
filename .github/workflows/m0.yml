@@ -214,7 +214,7 @@ jobs:
         run: |
           echo "${{ secrets.M0_KEYSTORE_BASE64 }}" | base64 -d > "$RUNNER_TEMP/m0-preview.p12"
           keytool -list -v -keystore "$RUNNER_TEMP/m0-preview.p12" -storepass "${{ secrets.M0_KEYSTORE_PASSWORD }}" -alias "${{ secrets.M0_KEY_ALIAS }}" > "$RUNNER_TEMP/cert.txt"
-          CERT_SHA256="$(grep -E 'SHA256:' "$RUNNER_TEMP/cert.txt" | head -n 1 | sed -E 's/.*SHA256:[[:space:]]*//; s/[[:space:]]//g' | tr '[:upper:]' '[:lower:]')"
+          CERT_SHA256="$(grep -E 'SHA256:' "$RUNNER_TEMP/cert.txt" | head -n 1 | sed -E 's/.*SHA256:[[:space:]]*//; s/[[:space:]:-]//g' | tr '[:upper:]' '[:lower:]')"
           echo "Expected signer SHA-256: $CERT_SHA256"
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs apks/android-app-release.apk > "$RUNNER_TEMP/apk-certs.txt"
           cat "$RUNNER_TEMP/apk-certs.txt"
