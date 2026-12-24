@@ -30,6 +30,7 @@ collect_reports() {
   for f in $files; do
     timeout 15 "$ADB_BIN" pull "/sdcard/Android/data/dev.m0browser.test/files/m0-reports/$f" "test-results/device-info/$f" >/dev/null 2>&1 || true
   done
+  timeout 15 "$ADB_BIN" shell "dumpsys dropbox --print data_app_anr data_app_crash 2>/dev/null | tail -n 400" > test-results/dropbox-crashes.txt 2>/dev/null || true
   python3 - <<'PY' || true
 import json, pathlib
 src = pathlib.Path("test-results/m0-device-info-logcat.txt")
@@ -108,6 +109,13 @@ echo "Using APP_APK=$APP_APK"
 echo "Using TEST_APK=$TEST_APK"
 install_with_retry "$APP_APK"
 install_with_retry "$TEST_APK"
+adb_cmd shell cmd package compile -m speed -f dev.m0browser || true
+adb_cmd shell cmd package compile -m speed -f dev.m0browser.test || true
+# Settle post-boot CPU churn before launching instrumentation processes.
+sleep 10
+adb_cmd shell am force-stop dev.m0browser || true
+adb_cmd shell am force-stop dev.m0browser.test || true
+"$ADB_BIN" logcat -c || true
 echo "=== APKs installed, starting instrumented tests ==="
 
 run_class() {
@@ -115,12 +123,14 @@ run_class() {
   shift
   local log="test-results/instrument-${cls//[^A-Za-z0-9_.]/_}.log"
   echo "=== Running $cls $* ==="
+  "$ADB_BIN" logcat -c || true
   set +e
-  timeout 240 "$ADB_BIN" shell am instrument -w "$@" -e class "$BASE.$cls" "$PKG" 2>&1 | tee "$log"
+  timeout 300 "$ADB_BIN" shell am instrument -w -e class "$BASE.$cls" "$@" "$PKG" 2>&1 | tee "$log"
   local rc=${PIPESTATUS[0]}
   set -e
   if [ "$rc" -ne 0 ] || ! grep -q "OK (" "$log"; then
     echo "FAILED class $cls (exit=$rc)"
+    timeout 20 "$ADB_BIN" logcat -d -t 600 AndroidRuntime:E ActivityManager:E libc:F DEBUG:F '*:S' | tee -a "$log" || true
     return 1
   fi
 }
@@ -129,12 +139,14 @@ run_method() {
   local fq="$1"
   local log="test-results/instrument-${fq//[^A-Za-z0-9_.]/_}.log"
   echo "=== Running $fq ==="
+  "$ADB_BIN" logcat -c || true
   set +e
-  timeout 240 "$ADB_BIN" shell am instrument -w -e class "$BASE.$fq" "$PKG" 2>&1 | tee "$log"
+  timeout 300 "$ADB_BIN" shell am instrument -w -e class "$BASE.$fq" "$PKG" 2>&1 | tee "$log"
   local rc=${PIPESTATUS[0]}
   set -e
   if [ "$rc" -ne 0 ] || ! grep -q "OK (" "$log"; then
     echo "FAILED method $fq (exit=$rc)"
+    timeout 20 "$ADB_BIN" logcat -d -t 600 AndroidRuntime:E ActivityManager:E libc:F DEBUG:F '*:S' | tee -a "$log" || true
     return 1
   fi
 }
