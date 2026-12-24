@@ -97,8 +97,17 @@ install_with_retry() {
   return 1
 }
 
-install_with_retry apks/android-app-release.apk
-install_with_retry apks/android-app-release-androidTest.apk
+APP_APK=$(find "$ROOT_DIR/apks" -name 'android-app-release.apk' -type f | head -n 1)
+TEST_APK=$(find "$ROOT_DIR/apks" -name 'android-app-release-androidTest.apk' -type f | head -n 1)
+if [ -z "$APP_APK" ] || [ -z "$TEST_APK" ]; then
+  echo "ERROR: APKs not found under $ROOT_DIR/apks; contents:"
+  find "$ROOT_DIR/apks" -maxdepth 5 || true
+  exit 1
+fi
+echo "Using APP_APK=$APP_APK"
+echo "Using TEST_APK=$TEST_APK"
+install_with_retry "$APP_APK"
+install_with_retry "$TEST_APK"
 echo "=== APKs installed, starting instrumented tests ==="
 
 run_class() {

@@ -92,13 +92,18 @@ jobs:
           "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging \
             android-app/build/outputs/apk/release/android-app-release.apk | head -n 10 | tee artifacts/aapt-badging.txt
 
+      - name: Collect APKs into flat artifacts directory
+        run: |
+          mkdir -p artifacts
+          cp android-app/build/outputs/apk/release/android-app-release.apk artifacts/android-app-release.apk
+          cp android-app/build/outputs/apk/androidTest/release/android-app-release-androidTest.apk artifacts/android-app-release-androidTest.apk
       - name: Upload release APKs and alignment report
         uses: actions/upload-artifact@v4
         with:
           name: m0-apks
           path: |
-            android-app/build/outputs/apk/release/android-app-release.apk
-            android-app/build/outputs/apk/androidTest/release/android-app-release-androidTest.apk
+            artifacts/android-app-release.apk
+            artifacts/android-app-release-androidTest.apk
             artifacts/alignment-release.json
           retention-days: 14
 
