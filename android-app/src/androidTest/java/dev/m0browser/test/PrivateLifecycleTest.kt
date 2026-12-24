@@ -6,6 +6,8 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewFeature
 import dev.m0browser.browser.PrivateSessionException
+import dev.m0browser.browser.OwnershipCleanupState
+import dev.m0browser.browser.OwnershipLifecycleState
 import dev.m0browser.browser.ProfileController
 import dev.m0browser.browser.core.BridgeException
 import org.junit.Assert.*
@@ -184,22 +186,26 @@ class PrivateLifecycleTest {
     }
 
     /**
-     * Regression for T04 cold-start directory rollback:
-     * Even when Chromium's `pref_store` lost the `profile.list` entry and rolled `profile.counter`
-     * back (SIGKILL before JsonPrefStore async commit), a leftover `app_webview/Profile <N>` directory
-     * must be removed at cold start, while `Default` (normal browsing data) is never touched.
+     * Round-2 Fail-Closed contract (replaces the unsafe baseline expectations which deleted untracked
+     * Profile N directories, deleted pref_store and wiped non-ledger profiles):
+     *  1) Without an ownership ledger, sweepOnColdStart(paths) deletes NOTHING (including untracked Profile 3 and pref_store).
+     *  2) With a healthy ownership ledger AND valid verified pref_store:
+     *     - owned, closed, mapping-confirmed orphan directory is physically removed;
+     *     - Default cookies, non-private named profile (`work_named` -> Profile 7), unledgered Profile 3, and pref_store survive;
+     *     - an ownership record without mapping (e.g. SIGKILL rollback mapping lost) is cleaned via ProfileStore.deleteProfile(name),
+     *       never by guessing an unlisted Profile N directory.
      */
     @Test
-    fun t04_coldStartJanitorRemovesUntrackedProfileDirsAndPreservesDefault() {
+    fun t04_coldStartJanitorRemovesOnlyOwnedProfilesAndNeverPrefStoreOrDefault() {
         val ctx = M0TestSupport.context()
         val root = File(ctx.cacheDir, "janitor_test_${System.nanoTime()}").apply { mkdirs() }
+        val orphanLedgerDir = File(ctx.cacheDir, "janitor_ledger_${System.nanoTime()}").apply { mkdirs() }
         try {
             val wvData = File(root, "app_webview").apply { mkdirs() }
             val wvCache = File(root, "cache/WebView").apply { mkdirs() }
             val prefsDir = File(root, "shared_prefs").apply { mkdirs() }
             val paths = dev.m0browser.browser.PrivateProfileJanitor.Paths(wvData, wvCache, prefsDir)
 
-            // Default profile data (normal cookies, cache, shared prefs) must survive untouched.
             val defaultDir = File(wvData, "Default").apply { mkdirs() }
             File(defaultDir, "Cookies").writeText("T04_NORMAL_COOKIE_KEEP")
             val defaultCache = File(wvCache, "Default").apply { mkdirs() }
@@ -207,68 +213,90 @@ class PrivateLifecycleTest {
             File(prefsDir, "WebViewProfilePrefsDefault.xml").writeText("<map/>")
             File(prefsDir, "WebViewProfilePrefsDefault_suffix.xml.bak").writeText("<map/>")
 
-            // Profile 2: still listed in pref_store for a private_<uuid> name.
+            val ownedName = "private_11111111-1111-4111-8111-111111111111"
+            val unknownName = "private_33333333-3333-4333-8333-333333333333"
+
             File(wvData, "Profile 2/IndexedDB").apply { mkdirs() }.let {
-                File(it, "000003.log").writeText("T04_CLOSED_PRIVATE_MARKER")
+                File(it, "000003.log").writeText("T04_OWNED_ORPHAN_MARKER")
             }
             File(wvCache, "Profile 2").apply { mkdirs() }
             File(prefsDir, "WebViewProfilePrefsProfile 2.xml").writeText("<map/>")
 
-            // Profile 3: UNTRACKED on disk (pref_store counter rolled back to 2, no list entry),
-            // which previously caused new profiles to reuse dirty Profile 3 IndexedDB files.
+            // Unledgered Profile 3: MUST NOT be deleted by ownership-aware janitor.
             File(wvData, "Profile 3/IndexedDB").apply { mkdirs() }.let {
-                File(it, "000004.log").writeText("T04_PRIVATE_SECRET_MARKER")
+                File(it, "000004.log").writeText("T04_UNLEDGERED_DIR_DATA")
             }
             File(wvCache, "Profile 3").apply { mkdirs() }
-            File(prefsDir, "WebViewProfilePrefsProfile 3.xml").writeText("<map/>")
-            File(prefsDir, "WebViewProfilePrefsProfile 3.xml.bak").writeText("<map/>")
 
-            // Profile 7: non-private named profile (defensive protection, even though app doesn't create these).
+            // Non-private named Profile 7
             File(wvData, "Profile 7").apply { mkdirs() }
             File(wvData, "pref_store").writeText(
-                """{"profile":{"counter":7,"list":[{"name":"private_11111111-1111-4111-8111-111111111111","path":"Profile 2"},{"name":"work_named","path":"Profile 7"}]}}"""
+                """{"profile":{"counter":7,"list":[{"name":"$ownedName","path":"Profile 2"},{"name":"work_named","path":"Profile 7"}]}}"""
             )
+            val prefStoreTextBefore = File(wvData, "pref_store").readText()
 
-            val report = dev.m0browser.browser.PrivateProfileJanitor.sweepOnColdStart(paths)
-            assertEquals(0, report.errors.size)
-            assertFalse("Profile 2 must be removed", File(wvData, "Profile 2").exists())
-            assertFalse("Untracked Profile 3 must be removed from storage", File(wvData, "Profile 3").exists())
-            assertFalse("Untracked Profile 3 must be removed from cache", File(wvCache, "Profile 3").exists())
-            assertFalse("Profile 2 cache must be removed", File(wvCache, "Profile 2").exists())
-            assertFalse("Profile prefs XML must be removed", File(prefsDir, "WebViewProfilePrefsProfile 2.xml").exists())
-            assertFalse("Profile prefs .bak must be removed", File(prefsDir, "WebViewProfilePrefsProfile 3.xml.bak").exists())
-            assertTrue("pref_store kept when non-private named mapping exists", File(wvData, "pref_store").exists())
+            // 1. Path-only API without ledger -> deletes nothing.
+            val noLedgerReport = dev.m0browser.browser.PrivateProfileJanitor.sweepOnColdStart(paths)
+            assertEquals(0, noLedgerReport.totalRemovedItems)
+            assertEquals("ownership_ledger_required", noLedgerReport.skippedReason)
+            assertTrue(File(wvData, "Profile 2/IndexedDB/000003.log").exists())
+            assertEquals(prefStoreTextBefore, File(wvData, "pref_store").readText())
 
-            assertEquals("Default cookies must survive", "T04_NORMAL_COOKIE_KEEP", File(defaultDir, "Cookies").readText())
-            assertEquals("Default cache must survive", "normal-http-cache", File(defaultCache, "cache_data").readText())
-            assertTrue("Default shared prefs must survive", File(prefsDir, "WebViewProfilePrefsDefault.xml").exists())
-            assertTrue("Default shared prefs backup must survive", File(prefsDir, "WebViewProfilePrefsDefault_suffix.xml.bak").exists())
-            assertTrue("Non-private named profile must be preserved", File(wvData, "Profile 7").exists())
-
-            // Pure private-profile leftover state (the real app case): stale pref_store is reset
-            // completely so neither profile.list nor profile.counter can resurrect stale mappings.
-            File(wvData, "Profile 7").deleteRecursively()
-            File(wvData, "Profile 5/IndexedDB").apply { mkdirs() }
-            File(wvData, "pref_store").writeText(
-                """{"profile":{"counter":5,"list":[{"name":"private_22222222-2222-4222-8222-222222222222","path":"Profile 5"}]}}"""
+            // 2. Ownership-aware sweep with verified WebView version (explicitly simulated 124 for fixture).
+            val ledger = dev.m0browser.browser.ProfileOwnershipStore(orphanLedgerDir, processInstanceId = "proc-new")
+            assertTrue(
+                ledger.update { recs, _ ->
+                    recs[ownedName] = dev.m0browser.browser.ProfileOwnershipRecord(
+                        profileName = ownedName,
+                        sessionUuid = "11111111-1111-4111-8111-111111111111",
+                        createdAtMs = 1L,
+                        relativeDirectoryMapping = "Profile 2",
+                        storageDirectories = listOf("Profile 2"),
+                        lifecycleState = OwnershipLifecycleState.CLOSED,
+                        cleanupState = OwnershipCleanupState.PENDING_COLD_START,
+                        ownerProcessInstanceId = "proc-old",
+                    )
+                    // Record for unknownName with mapping "Profile 3" would claim it, so ALSO test unledgered dir separately:
+                    // here unknownName has NO mapping -> must never delete Profile 3.
+                    recs[unknownName] = dev.m0browser.browser.ProfileOwnershipRecord(
+                        profileName = unknownName,
+                        sessionUuid = "33333333-3333-4333-8333-333333333333",
+                        createdAtMs = 2L,
+                        relativeDirectoryMapping = null,
+                        lifecycleState = OwnershipLifecycleState.CLOSED,
+                        cleanupState = OwnershipCleanupState.PENDING_DELETE,
+                        ownerProcessInstanceId = "proc-old",
+                    )
+                }
             )
-            val report2 = dev.m0browser.browser.PrivateProfileJanitor.sweepOnColdStart(paths)
-            assertEquals(0, report2.errors.size)
-            assertTrue(report2.removedPrefStore)
-            assertFalse(File(wvData, "pref_store").exists())
-            assertFalse(File(wvData, "Profile 5").exists())
-            assertEquals("T04_NORMAL_COOKIE_KEEP", File(defaultDir, "Cookies").readText())
+            val report = dev.m0browser.browser.PrivateProfileJanitor.sweepOnColdStart(
+                paths, ledger,
+                dev.m0browser.browser.PrivateProfileJanitor.SweepOptions(
+                    processName = ctx.packageName,
+                    expectedPackageName = ctx.packageName,
+                    webViewPackage = "com.google.android.webview",
+                    webViewVersion = "124.0.6367.219",
+                )
+            )
+            assertEquals("errors=${report.errors}", 0, report.errors.size)
+            assertFalse("pref_store must NEVER be deleted", report.removedPrefStore)
+            assertEquals("pref_store content must remain byte-identical", prefStoreTextBefore, File(wvData, "pref_store").readText())
+            assertFalse("Owned orphan Profile 2 removed", File(wvData, "Profile 2").exists())
+            assertFalse("Owned orphan Profile 2 cache removed", File(wvCache, "Profile 2").exists())
+            assertFalse("Owned prefs XML removed", File(prefsDir, "WebViewProfilePrefsProfile 2.xml").exists())
+            assertTrue("Unmapped Profile 3 dir must NOT be guessed or deleted", File(wvData, "Profile 3/IndexedDB/000004.log").exists())
+            assertTrue("Non-private named Profile 7 preserved", File(wvData, "Profile 7").exists())
+            assertEquals("Default cookies intact", "T04_NORMAL_COOKIE_KEEP", File(defaultDir, "Cookies").readText())
+            assertEquals("Default cache intact", "normal-http-cache", File(defaultCache, "cache_data").readText())
+            assertTrue("Default prefs intact", File(prefsDir, "WebViewProfilePrefsDefault.xml").exists())
+            assertEquals(dev.m0browser.browser.OwnershipCleanupState.PENDING_DELETE, ledger.getRecord(unknownName)?.cleanupState)
+            assertFalse("No verified disk cleanup claimed without mapping", ledger.getRecord(unknownName)!!.diskCleanupVerified)
         } finally {
             root.deleteRecursively()
+            orphanLedgerDir.deleteRecursively()
         }
     }
 
-    /**
-     * Simulates Chromium's exact `IllegalStateException("Cannot delete in-use profile <name>")`
-     * thrown on every in-process delete of an instantiated profile. Per design §5.5 this defers
-     * physical deletion to cold start WITHOUT counting toward the pause threshold, persists the
-     * pending names durably, and never blocks new private sessions.
-     */
     @Test
     fun t04_inUseIllegalStateDefersToColdStartWithoutPausingOrReusingNames() {
         val ctx = M0TestSupport.context()
@@ -301,54 +329,36 @@ class PrivateLifecycleTest {
         ) as ProfileController
 
         val allocated = mutableSetOf<String>()
-        try {
-            repeat(6) { i ->
-                val tabId = "inuse-tab-$i"
-                val s = pc.acquireOrCreateSessionForTab(tabId)
-                allocated.add(s.profileName)
-                val out = pc.onTabClosed(tabId, null)
-                assertEquals(ProfileController.SessionCloseOutcome.ClosedSessionPendingRetry, out)
-                assertFalse("in-use deferral #$i must not pause private sessions", pc.privateSessionPaused)
-                assertEquals(dev.m0browser.browser.PrivateCleanupState.PendingColdStart, pc.statusState)
-            }
-            // Persisted synchronously so a brand-new controller instance in this process recovers them.
-            val pendingFile = File(ctx.filesDir, "pending_profile_cleanup.txt")
-            val persistedLines = pendingFile.readLines().filter { it.isNotBlank() }.toSet()
-            assertTrue("All deferred names must survive synchronous file persistence", persistedLines.containsAll(allocated))
-        } finally {
-            // Clean persistence state written by this simulation.
-            pc.pendingNames.clear()
-            pc.closeAllPrivateSessions({}, {})
-            ctx.getSharedPreferences("private_profile_cleanup_v1", android.content.Context.MODE_PRIVATE)
-                .edit().remove("pending_profile_names").remove("active_private_profile_names").commit()
-            File(ctx.filesDir, "pending_profile_cleanup.txt").writeText("")
-            File(ctx.filesDir, "active_private_profiles.txt").writeText("")
+        repeat(6) { i ->
+            val tabId = "inuse-tab-$i"
+            val s = pc.acquireOrCreateSessionForTab(tabId)
+            allocated.add(s.profileName)
+            pc.markProfileLoadedInThisProcess(s.profileName)
+            known.add(s.profileName)
+            val out = pc.onTabClosed(tabId, null)
+            assertEquals(ProfileController.SessionCloseOutcome.ClosedSessionPendingRetry, out)
+            assertFalse("in-use deferral #$i must not pause private sessions", pc.privateSessionPaused)
+            assertEquals(dev.m0browser.browser.PrivateCleanupState.PendingColdStart, pc.statusState)
+        }
+        val ledgerSnap = pc.ownershipStoreForInspection().snapshot()
+        assertTrue(ledgerSnap.healthy)
+        for (n in allocated) {
+            val rec = ledgerSnap.records[n]
+            assertNotNull("Ownership record must be durably persisted for $n", rec)
+            assertEquals(dev.m0browser.browser.OwnershipCleanupState.PENDING_COLD_START, rec!!.cleanupState)
+            assertEquals(pc.ownershipStoreForInspection().processInstanceId, rec.loadedProcessInstanceId)
+            assertTrue(pc.pendingNames.contains(n))
         }
     }
 
-    /**
-     * Simulated deleteProfile failure using an in-memory ProfileStore proxy and featureChecker=true.
-     * Deterministic on ALL devices (even those whose real WebView lacks MULTI_PROFILE).
-     * Verifies:
-     *  - deleteProfile returning true vs false vs throwing IllegalStateException handling
-     *  - failed names queued in pendingNames, retried before new private session
-     *  - names NEVER reused; `Default` never deleted; getProfile/getOrCreateProfile NEVER called
-     *  - sustained failures pause new private sessions; recovery never reuses old names
-     */
     @Test
     fun t04_simulatedDeleteFailureQueuedRetriedAndNeverReused() {
         val ctx = M0TestSupport.context()
-        // Ensure clean persisted pending state for deterministic simulation.
-        ctx.getSharedPreferences("private_profile_cleanup_v1", android.content.Context.MODE_PRIVATE)
-            .edit().remove("pending_profile_names").remove("active_private_profile_names").commit()
-        File(ctx.filesDir, "pending_profile_cleanup.txt").writeText("")
-        File(ctx.filesDir, "active_private_profiles.txt").writeText("")
-        M0TestSupport.app().profileController.pendingNames.clear()
-
         val fakeProfiles = java.util.Collections.synchronizedSet(mutableSetOf("Default"))
         val deletedNames = java.util.Collections.synchronizedList(mutableListOf<String>())
         val failNextDeleteWithIllegalState = java.util.concurrent.atomic.AtomicBoolean(false)
-        val returnFalseOnDelete = java.util.concurrent.atomic.AtomicBoolean(false)
+        val contradictoryFalseNext = java.util.concurrent.atomic.AtomicBoolean(false)
+        val absentFalseNext = java.util.concurrent.atomic.AtomicBoolean(false)
         var getProfileCalls = 0
         var getOrCreateCalls = 0
         var defaultDeleteAttempts = 0
@@ -365,12 +375,16 @@ class PrivateLifecycleTest {
                         val name = args?.getOrNull(0) as? String ?: ""
                         if (name == "Default") defaultDeleteAttempts++
                         if (failNextDeleteWithIllegalState.compareAndSet(true, false)) {
-                            throw IllegalStateException("Simulated active instance still attached")
+                            throw IllegalStateException("Simulated storage failure")
                         }
-                        if (returnFalseOnDelete.compareAndSet(true, false)) {
-                            // ProfileStore contract: false means name doesn't exist (already absent).
-                            false
-                        } else if (name in fakeProfiles) {
+                        if (contradictoryFalseNext.compareAndSet(true, false)) {
+                            return@InvocationHandler false // contradictory: profile still in fakeProfiles!
+                        }
+                        if (absentFalseNext.compareAndSet(true, false)) {
+                            fakeProfiles.remove(name)
+                            return@InvocationHandler false
+                        }
+                        if (name in fakeProfiles) {
                             fakeProfiles.remove(name)
                             deletedNames.add(name)
                             true
@@ -387,7 +401,7 @@ class PrivateLifecycleTest {
         ctor.isAccessible = true
         val pc = ctor.newInstance(
             ctx.applicationContext,
-            { _: String -> true }, // simulate provider supporting MULTI_PROFILE
+            { _: String -> true },
             { proxyStore },
             { s: ProfileStore, name: String -> s.deleteProfile(name) },
             null,
@@ -395,16 +409,29 @@ class PrivateLifecycleTest {
             null,
         ) as ProfileController
 
-        // Seed two orphaned private profiles from a "previous process" on disk.
-        val orphan1 = "private_11111111-1111-4111-8111-111111111111"
-        val orphan2 = "private_22222222-2222-4222-8222-222222222222"
-        fakeProfiles.add(orphan1)
-        fakeProfiles.add(orphan2)
-        // Non-matching name that merely looks similar must NEVER be deleted:
         val lookalike = "private_custom_not_uuid"
         fakeProfiles.add(lookalike)
+        // Seed two owned orphan records (from a previous process instance) via ledger directly (never getProfile).
+        val orphan1 = "private_11111111-1111-4111-8111-111111111111"
+        val orphan2 = "private_22222222-2222-4222-8222-222222222222"
+        val otherProc = "prior-process-instance"
+        assertTrue(
+            pc.ownershipStoreForInspection().update { recs, _ ->
+                for ((idx, name) in listOf(orphan1, orphan2).withIndex()) {
+                    recs[name] = dev.m0browser.browser.ProfileOwnershipRecord(
+                        profileName = name,
+                        sessionUuid = listOf("11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222")[idx],
+                        createdAtMs = 1L,
+                        relativeDirectoryMapping = null,
+                        lifecycleState = OwnershipLifecycleState.CLOSED,
+                        cleanupState = OwnershipCleanupState.PENDING_DELETE,
+                        ownerProcessInstanceId = otherProc,
+                    )
+                    fakeProfiles.add(name)
+                }
+            }
+        )
 
-        // First orphan cleanup: simulate first deleteProfile throwing IllegalStateException.
         failNextDeleteWithIllegalState.set(true)
         val report1 = M0TestSupport.runOnMainSyncReturn { pc.cleanupOrphanedProfilesOnStartup() }
         assertTrue(report1.multiProfileSupported)
@@ -412,44 +439,54 @@ class PrivateLifecycleTest {
         assertTrue(pc.pendingNames.isNotEmpty())
         assertEquals(dev.m0browser.browser.PrivateCleanupState.PendingRetry, pc.statusState)
         assertTrue(fakeProfiles.contains("Default"))
-        assertTrue("Non-UUID lookalike name must never be touched", fakeProfiles.contains(lookalike))
+        assertTrue("Non-UUID lookalike must never be touched", fakeProfiles.contains(lookalike))
 
-        // Opening a new private session triggers retry of pending BEFORE allocating new name:
         val s1 = pc.acquireOrCreateSessionForTab("tab-p1")
-        assertTrue("Pending orphan from failed deletion must be retried and cleaned", pc.pendingNames.isEmpty())
+        assertTrue("Pending orphans with fresh names get retried via official ProfileStore", pc.pendingNames.isEmpty())
         assertNotEquals(orphan1, s1.profileName)
         assertNotEquals(orphan2, s1.profileName)
-        assertFalse("Failed old name must not be reused", s1.profileName == report1.failedNames.first())
         assertEquals(0, getProfileCalls)
         assertEquals(0, getOrCreateCalls)
         assertEquals(0, defaultDeleteAttempts)
 
-        // Simulate false return from deleteProfile -> treated as already absent, pending cleared.
-        val tabId = "tab-p1"
-        returnFalseOnDelete.set(true)
-        val outcomeFalse = pc.onTabClosed(tabId, null)
-        assertEquals(ProfileController.SessionCloseOutcome.ClosedSessionAlreadyAbsent, outcomeFalse)
-        assertTrue(pc.pendingNames.isEmpty())
-        assertTrue("Never display deleteProfile return value as physical disk wipe", !pc.statusState.label.contains("彻底擦除"))
+        // Contradictory `false` while still in getAllProfileNames() must NOT be treated as AlreadyAbsent.
+        contradictoryFalseNext.set(true)
+        val outcomeContradictory = pc.onTabClosed("tab-p1", null)
+        assertEquals("false while still listed must be DELETE_FAILED/PendingRetry, never confirmed", ProfileController.SessionCloseOutcome.ClosedSessionPendingRetry, outcomeContradictory)
+        assertTrue(pc.pendingNames.contains(s1.profileName))
+        assertEquals(dev.m0browser.browser.OwnershipCleanupState.DELETE_FAILED, pc.ownershipStoreForInspection().getRecord(s1.profileName)?.cleanupState)
 
-        // Sustained failures (3 attempts) -> PausedNeedsUpdate, refuses new private sessions.
-        failNextDeleteWithIllegalState.set(false)
-        val ctor2 = ProfileController::class.java.declaredConstructors.first { it.parameterCount == 7 }
-        ctor2.isAccessible = true
-        var alwaysFailCount = 0
-        var stuckProfileName: String? = null
+        // Genuine absence (false AND not in getAllProfileNames()) -> verified AlreadyAbsent.
+        // Use a fresh unlisted name record in ledger to test the genuine-absence branch:
+        val alreadyGone = "private_44444444-4444-4444-8444-444444444444"
+        pc.ownershipStoreForInspection().update { recs, _ ->
+            recs[alreadyGone] = dev.m0browser.browser.ProfileOwnershipRecord(
+                profileName = alreadyGone,
+                sessionUuid = "44444444-4444-4444-8444-444444444444",
+                createdAtMs = 3L,
+                lifecycleState = OwnershipLifecycleState.CLOSED,
+                cleanupState = OwnershipCleanupState.PENDING_DELETE,
+                ownerProcessInstanceId = otherProc,
+            )
+        }
+        val rAbsent = M0TestSupport.runOnMainSyncReturn { pc.cleanupOrphanedProfilesOnStartup() }
+        assertTrue(rAbsent.alreadyAbsent.contains(alreadyGone))
+        assertTrue(!pc.pendingNames.contains(alreadyGone))
+
+        // Sustained IllegalStateException failures on the SAME name (3 attempts) MUST -> PausedNeedsUpdate.
+        val stuckName = "private_66666666-6666-4666-8666-666666666666"
         val alwaysFailStore = Proxy.newProxyInstance(
             ProfileStore::class.java.classLoader,
             arrayOf(ProfileStore::class.java),
-            InvocationHandler { _: Any?, m: Method, a: Array<Any?>? ->
+            InvocationHandler { _: Any?, m: Method, _: Array<Any?>? ->
                 when (m.name) {
-                    "getAllProfileNames" -> listOfNotNull(stuckProfileName)
-                    "deleteProfile" -> { alwaysFailCount++; throw IllegalStateException("always failing") }
+                    "getAllProfileNames" -> listOf(stuckName)
+                    "deleteProfile" -> throw IllegalStateException("simulated non-in-use persistent store fault")
                     else -> null
                 }
             }
         ) as ProfileStore
-        val stuckPc = ctor2.newInstance(
+        val stuckPc = ctor.newInstance(
             ctx.applicationContext,
             { _: String -> true },
             { alwaysFailStore },
@@ -458,27 +495,27 @@ class PrivateLifecycleTest {
             { System.currentTimeMillis() },
             null,
         ) as ProfileController
-
-        val stuckSession = stuckPc.acquireOrCreateSessionForTab("stuck-tab")
-        val stuckName = stuckSession.profileName
-        stuckProfileName = stuckName
-        try {
-            stuckPc.onTabClosed("stuck-tab", null)
-            assertFalse("Not yet at failure threshold after 1 failure", stuckPc.privateSessionPaused)
-            M0TestSupport.runOnMainSync { stuckPc.cleanupOrphanedProfilesOnStartup() }
-            assertFalse("Not yet at failure threshold after 2 failures", stuckPc.privateSessionPaused)
-            M0TestSupport.runOnMainSync { stuckPc.cleanupOrphanedProfilesOnStartup() }
-        } finally {
-            // Do not leak simulated pending names into real app SharedPreferences / pending file.
-            ctx.getSharedPreferences("private_profile_cleanup_v1", android.content.Context.MODE_PRIVATE)
-                .edit().remove("pending_profile_names").remove("active_private_profile_names").commit()
-            File(ctx.filesDir, "pending_profile_cleanup.txt").writeText("")
-            File(ctx.filesDir, "active_private_profiles.txt").writeText("")
-        }
-        assertTrue(alwaysFailCount >= 3)
-        assertTrue(stuckPc.pendingNames.contains(stuckName))
-        assertTrue(stuckPc.privateSessionPaused)
+        assertTrue(
+            stuckPc.ownershipStoreForInspection().update { recs, _ ->
+                recs[stuckName] = dev.m0browser.browser.ProfileOwnershipRecord(
+                    profileName = stuckName,
+                    sessionUuid = "66666666-6666-4666-8666-666666666666",
+                    createdAtMs = 5L,
+                    lifecycleState = OwnershipLifecycleState.CLOSED,
+                    cleanupState = OwnershipCleanupState.PENDING_DELETE,
+                    ownerProcessInstanceId = otherProc,
+                )
+            }
+        )
+        stuckPc.retryPendingCleanupNow()
+        assertFalse("Not yet at failure threshold after 1 failure", stuckPc.privateSessionPaused)
+        stuckPc.retryPendingCleanupNow()
+        assertFalse("Not yet at failure threshold after 2 failures", stuckPc.privateSessionPaused)
+        stuckPc.retryPendingCleanupNow()
+        assertTrue("Exactly 3 consecutive IllegalStateException failures must pause new private sessions", stuckPc.privateSessionPaused)
         assertEquals(dev.m0browser.browser.PrivateCleanupState.PausedNeedsUpdate, stuckPc.statusState)
+        assertEquals(dev.m0browser.browser.OwnershipCleanupState.DELETE_FAILED, stuckPc.ownershipStoreForInspection().getRecord(stuckName)?.cleanupState)
+        assertTrue(stuckPc.pendingNames.contains(stuckName))
 
         val pauseEx = try {
             stuckPc.acquireOrCreateSessionForTab("new-tab-during-pause")
@@ -488,10 +525,6 @@ class PrivateLifecycleTest {
         }
         assertNotNull("Paused state must refuse new private session", pauseEx)
         assertEquals("private_session_paused", pauseEx!!.code)
-
-        // Never reopen old name even after reset.
-        stuckPc.resetPauseStateForTest()
-        assertTrue(stuckPc.pendingNames.contains(stuckName))
         assertTrue(fakeProfiles.contains(lookalike))
     }
 

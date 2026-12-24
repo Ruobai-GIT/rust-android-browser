@@ -248,9 +248,43 @@ else
   run_class "PrivateLifecycleTest"
 fi
 
-if [ "$SUITE" = "full" ]; then
+# Round-2 targeted security regressions (A01-A07, A10, A11, A13, A14 + Janitor 10 safety cases).
+run_class "M0Round2SecurityTest"
+
+# Round-2 extended T03 storage channels (WebSQL, Service Worker, concurrent groups) and A14 real network boundaries.
+run_class "StorageAndNetworkBoundaryTest"
+
+if [ "$SUITE" = "full" ] || [ "$SUITE" = "ps16k" ]; then
   run_t04_kill_test
+elif [ "$SUITE" = "api29" ]; then
+  # On API 29 (no MULTI_PROFILE), T04 still verifies capability refusal + T01/T02 cold restore safety.
+  run_class "TabRestoreAndRecoveryTest"
 fi
+
+# External real SIGKILL tests run LAST (they intentionally kill the app process and restart adbd).
+# Failure in A08/A09 is fatal for the suite.
+echo "=== Running external real process death tests (A08 main SIGKILL, A09 renderer SIGKILL) ==="
+set +e
+run_with_timeout 600 bash "$ROOT_DIR/scripts/run_external_death_tests.sh" 2>&1 | tee test-results/external-death-tests.log
+EXT_RC=${PIPESTATUS[0]}
+set -e
+if [ "$EXT_RC" -ne 0 ]; then
+  record_failure "External real process death tests (A08/A09) exit=$EXT_RC"
+fi
+
+mkdir -p test-results
+python3 - "$SUITE" "$EXPECT_ABI" "$EXPECT_PAGE_SIZE" "$FAILURES_COUNT" <<'PY'
+import json, sys, pathlib
+suite, abi, page_size, failures = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+out = {
+    "suite": suite,
+    "expectAbi": abi,
+    "expectPageSizeBytes": page_size,
+    "failureCount": failures,
+    "result": "PASS" if failures == 0 else "FAIL",
+}
+pathlib.Path("test-results/suite-summary.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
+PY
 
 if [ "$FAILURES_COUNT" -gt 0 ]; then
   echo "FAILED suites on SUITE=$SUITE ($FAILURES_COUNT failures):"

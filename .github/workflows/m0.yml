@@ -72,7 +72,7 @@ jobs:
           gradle-version: "8.13"
           cache-read-only: false
 
-      - name: Build minified release APK and release androidTest APK
+      - name: Build minified release APK, debug APK and release androidTest APK
         env:
           M0_KEYSTORE_BASE64: ${{ secrets.M0_KEYSTORE_BASE64 }}
           M0_KEYSTORE_PASSWORD: ${{ secrets.M0_KEYSTORE_PASSWORD }}
@@ -87,21 +87,39 @@ jobs:
             echo "M0_KEY_ALIAS=$M0_KEY_ALIAS" >> "$GITHUB_ENV"
             echo "M0_KEY_PASSWORD=$M0_KEY_PASSWORD" >> "$GITHUB_ENV"
           fi
-          gradle --no-daemon --console=plain --stacktrace :android-app:assembleRelease :android-app:assembleReleaseAndroidTest
-          ls -l android-app/build/outputs/apk/release/ android-app/build/outputs/apk/androidTest/release/
+          gradle --no-daemon --console=plain --stacktrace :android-app:assembleRelease :android-app:assembleReleaseAndroidTest :android-app:assembleDebug
+          ls -l android-app/build/outputs/apk/release/ android-app/build/outputs/apk/debug/ android-app/build/outputs/apk/androidTest/release/
 
-      - name: Verify 16KB ELF PT_LOAD and APK 16KB zip alignment (Python + zipalign)
+      - name: Verify ELF PT_LOAD, ABI e_machine, DT_NEEDED closure, 16KB ZIP alignment and signing (release + debug)
         run: |
           mkdir -p artifacts
           python3 scripts/check_alignment.py \
             --apk android-app/build/outputs/apk/release/android-app-release.apk \
             --report artifacts/alignment-release.json
-          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 \
-            android-app/build/outputs/apk/release/android-app-release.apk > artifacts/zipalign-release.txt
-          tail -n 5 artifacts/zipalign-release.txt
+          python3 scripts/check_alignment.py \
+            --apk android-app/build/outputs/apk/debug/android-app-debug.apk \
+            --report artifacts/alignment-debug.json
+          # Test APK contains no native libraries; assert that explicitly with --allow-no-native (no || true masking).
           python3 scripts/check_alignment.py \
             --apk android-app/build/outputs/apk/androidTest/release/android-app-release-androidTest.apk \
-            --report artifacts/alignment-test.json || true
+            --allow-no-native \
+            --report artifacts/alignment-test.json
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 \
+            android-app/build/outputs/apk/release/android-app-release.apk > artifacts/zipalign-release.txt
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 \
+            android-app/build/outputs/apk/debug/android-app-debug.apk > artifacts/zipalign-debug.txt
+          tail -n 5 artifacts/zipalign-release.txt
+          tail -n 5 artifacts/zipalign-debug.txt
+          # Release signature verification: when CI preview keystore secret is present, verify its exact certificate.
+          if [ -n "${M0_KEYSTORE_FILE:-}" ] && [ -f "${M0_KEYSTORE_FILE:-}" ]; then
+            keytool -list -v -keystore "$M0_KEYSTORE_FILE" -storepass "$M0_KEYSTORE_PASSWORD" -alias "$M0_KEY_ALIAS" > "$RUNNER_TEMP/cert.txt"
+            CERT_SHA256="$(grep -E 'SHA256:' "$RUNNER_TEMP/cert.txt" | head -n 1 | sed -E 's/.*SHA256:[[:space:]]*//; s/[[:space:]:-]//g' | tr '[:upper:]' '[:lower:]')"
+            "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs android-app/build/outputs/apk/release/android-app-release.apk > artifacts/release-certs.txt
+            cat artifacts/release-certs.txt
+            grep -i "$CERT_SHA256" artifacts/release-certs.txt
+          else
+            "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify android-app/build/outputs/apk/release/android-app-release.apk > artifacts/release-certs.txt
+          fi
           "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging \
             android-app/build/outputs/apk/release/android-app-release.apk | head -n 10 | tee artifacts/aapt-badging.txt
 
@@ -118,6 +136,8 @@ jobs:
             artifacts/android-app-release.apk
             artifacts/android-app-release-androidTest.apk
             artifacts/alignment-release.json
+            artifacts/alignment-debug.json
+            artifacts/alignment-test.json
           retention-days: 14
 
   emulator-tests:
