@@ -34,7 +34,9 @@
 - 无痕 Profile 名称严格匹配 `private_<uuid4>`，同一无痕会话内的标签共享一个 Profile，跨会话使用全新名称。
 - `ProfileStore.deleteProfile(name)` 只接受 `true`（已提交删除，异步落盘）或 `false`（名称不存在）作为终态；**绝不声称物理擦除磁盘**，UI 文案如实区分“已提交清理”和“已不存在”。
 - 清理路径只调用 `ProfileStore.getAllProfileNames()` 与 `deleteProfile(name)`，**绝不调用 `getProfile()` / `getOrCreateProfile()`**，避免把待删除的 Profile 重新加载进内存导致删除失败。
-- 删不掉的名称持久化在 SharedPreferences 和 `filesDir/pending_profile_cleanup.txt` 中，启动时和新会话创建前重试；连续失败达到 3 次暂停新无痕会话并提示更新系统 WebView，普通浏览不受影响。
+- **进程内已加载实例的删除限制（实测 Chromium 124 源码确认）**：`AwBrowserContextStore` 一旦实例化了某个 Profile（`WebViewCompat.setProfile` 触发），该 `AwBrowserContext` 实例会在整个进程生命周期内驻留；即便 `WebView.destroy()` 之后调用 `deleteProfile(name)`，Chromium 仍抛出 `IllegalStateException("Cannot delete in-use profile ...")`（Chromium 自带 `MultiProfileTest.testCannotDeleteProfileInUse` 即验证此行为）。按方案 §5.5，此时将名称标记为“下次冷启动清理”（`PendingColdStart`），**不计入失败阈值、不暂停新无痕会话**，且名称永不再复用（会话 B 立即获得全新 `private_<uuid4>` 名称并在全部 4 个存储通道上完全干净）。
+- 待清理名称与活跃无痕名称持久化在 SharedPreferences（同步 `commit()`）和 `filesDir/pending_profile_cleanup.txt`（`fsync`）中；未在本进程实例化的失败项会在启动时和新会话创建前重试，只有这类持续删除失败连续达到 3 次才暂停新无痕会话并提示更新系统 WebView，普通浏览不受影响。
+- **冷启动磁盘兜底清理（`PrivateProfileJanitor`）**：Chromium 用 `app_webview/pref_store` 保存 `profile.list`（名称 → `Profile N` 目录映射）和 `profile.counter`。`JsonPrefStore` 异步批量落盘，SIGKILL（`Process.killProcess`）后磁盘上的计数器与列表可能回滚，而 IndexedDB LevelDB 日志已经落盘——若只依赖 `getAllProfileNames()`，新建配置可能被分配到残留旧数据的 `Profile N` 目录。因此在 `M0Application.onCreate()` 最开头（任何 WebView/`ProfileStore` 初始化之前、且仅主进程）同步扫描并清除非 `Default` 的 `app_webview/Profile <N>`、`cache/WebView/Profile <N>`、对应 `WebViewProfilePrefsProfile <N>*` 偏好文件及过时 `pref_store`；随后再由 `ProfileStore.deleteProfile` 清理可能残留的注册表条目。`Default`（普通浏览 Cookie、缓存、偏好）和非私有命名配置绝不触碰。
 
 ### 2. 状态与存储一致性
 
@@ -120,7 +122,7 @@ SUITE=full EXPECT_ABI=x86_64 EXPECT_PAGE_SIZE=4096 bash scripts/run_emulator_sui
 
 ## 已知限制与后续真机验证
 
-1. **ABI 运行覆盖**：CI Linux 模拟器全部为 `x86_64`；`arm64-v8a` 已完成交叉编译、ELF 16KB 对齐与双 ABI 打包验证，但尚未在 `arm64` 硬件或模拟器上实际运行。方案 T10 要求的“两种 ABI 均运行”仍需补充 `arm64-v8a` 真机或 Apple Silicon runner（`macos-14`）上的运行记录。
+1. **ABI 运行覆盖**：CI 运行时测试目前稳定覆盖 `x86_64`（4096 B 与 16384 B 页）；`arm64-v8a` 已完成交叉编译、APK 内 ELF `PT_LOAD` 16KB 对齐、ZIP 16KB 对齐与双 ABI 打包验证，但尚未在 `arm64` 硬件或模拟器上实际运行。实测当前账号 GitHub runner：`ubuntu-24.04-arm` 无 KVM 且官方模拟器不提供 `linux_arm64` 二进制，`macos-14` 返回 runner label 不支持，`macos-15` 排队不可用，因此已从阻塞矩阵移除失效的 macOS 项。方案 T10 要求的“两种 ABI 均运行”仍需补充 `arm64-v8a` 真机（Pixel 或国产机）运行记录。
 2. **WebView 提供程序差异**：模拟器 `google_apis` 镜像自带的 Chromium WebView 版本固定；国内厂商 WebView（部分修改过 `ProfileStore` 或仍不支持 `MULTI_PROFILE`）行为可能不同，必须按方案要求在 Pixel 与至少一款国产真机上复测 T03/T04。
 3. **异步落盘非物理擦除**：`deleteProfile` 返回 `true` 仅代表删除请求被接受，磁盘残留清理由 WebView/Chromium 异步完成；原型文案与状态机均不承诺即时物理擦除。
 4. **杀进程测试边界**：T04 Phase 1 通过 `Process.killProcess(myPid())` 自杀模拟应用进程死亡（非整机断电）；杀进程前显式 `CookieManager.flush()` 确保普通窗口已确认 Cookie 持久化。

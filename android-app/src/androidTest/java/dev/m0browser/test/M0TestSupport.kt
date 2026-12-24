@@ -47,7 +47,14 @@ object M0TestSupport {
             }
         }
         if (!latch.await(25, TimeUnit.SECONDS)) throw TimeoutException("runOnMainSync timed out")
-        error.get()?.let { throw RuntimeException("main thread action failed", it) }
+        // Preserve original exception types (e.g. PrivateSessionException) so callers' catch blocks work.
+        error.get()?.let { t ->
+            when (t) {
+                is Exception -> throw t
+                is Error -> throw t
+                else -> throw RuntimeException("main thread action failed", t)
+            }
+        }
     }
 
     fun <T> runOnMainSyncReturn(r: () -> T): T {

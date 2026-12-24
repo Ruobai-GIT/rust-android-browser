@@ -49,6 +49,17 @@ class BridgeReleaseTest {
                 val snap = bridge.openTab(0u, true)
                 val tabId = snap.selectedTabId ?: throw AssertionError("selected tab id null")
 
+                // Typed UniFFI error contract on minified release (regression: BufferUnderflowException
+                // when BridgeError was derived as uniffi::Enum with EnumShape::Enum).
+                val notFound = try {
+                    bridge.saveBookmark("nonexistent-tab-id")
+                    null
+                } catch (e: BridgeException) {
+                    e
+                }
+                assertTrue("Missing tab must throw typed BridgeException.TabNotFound, got $notFound", notFound is BridgeException.TabNotFound)
+                assertEquals("TabNotFound", notFound?.message)
+
                 // Simulate confirmed navigation via applyPageEvent -> persists visit into SQLite
                 val binding = bridge.bindView(tabId)
                 val b2 = bridge.beginNavigation(binding, "https://release.test/page", "duckduckgo", "address_bar", "https://release.test/page")

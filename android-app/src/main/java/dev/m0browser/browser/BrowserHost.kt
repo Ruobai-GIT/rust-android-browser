@@ -229,7 +229,10 @@ class BrowserHost(
                 ProfileController.SessionCloseOutcome.ClosedSessionAlreadyAbsent ->
                     PrivateCleanupState.AlreadyAbsent.label
                 ProfileController.SessionCloseOutcome.ClosedSessionPendingRetry ->
-                    PrivateCleanupState.PendingRetry.label
+                    if (profileController.statusState == PrivateCleanupState.PendingColdStart)
+                        PrivateCleanupState.PendingColdStart.label
+                    else
+                        PrivateCleanupState.PendingRetry.label
                 else -> lastStatusMessage
             }
         } else {

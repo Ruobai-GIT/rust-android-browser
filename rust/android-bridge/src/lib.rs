@@ -16,7 +16,12 @@ use std::error::Error;
 
 uniffi::setup_scaffolding!();
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+// Flat errors serialize as (i32 discriminant, String message) and match Kotlin's
+// `sealed class BridgeException(message: String)` ErrorTemplate branch. Using `uniffi::Enum`
+// here previously produced EnumShape::Enum (4-byte discriminant only on the Rust wire) while
+// Kotlin's error template still read an extra String -> BufferUnderflowException.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Error)]
+#[uniffi(flat_error)]
 pub enum BridgeError {
     InvalidInput,
     StaleBinding,
@@ -940,6 +945,34 @@ mod tests {
         // Saved-tabs clear closes normal tabs; subsequent save_snapshot_now must NOT resurrect.
         bridge.clear_data(1, false).unwrap();
         assert!(!bridge.save_tab_snapshot_now(tab_id).unwrap());
+    }
+
+    #[test]
+    fn bridge_error_flat_lower_error_buffer_matches_kotlin_wire_format() {
+        // Kotlin ErrorTemplate (is_flat = true) reads: Int variantIndex, then String (Int len + UTF-8).
+        let variants = [
+            (BridgeError::InvalidInput, 1, "InvalidInput"),
+            (BridgeError::StaleBinding, 2, "StaleBinding"),
+            (BridgeError::TabNotFound, 3, "TabNotFound"),
+            (BridgeError::InputRejected, 4, "InputRejected"),
+            (BridgeError::PrivateWriteDenied, 5, "PrivateWriteDenied"),
+            (BridgeError::StorageFull, 6, "StorageFull"),
+            (BridgeError::DatabaseBusy, 7, "DatabaseBusy"),
+            (BridgeError::MigrationFailed, 8, "MigrationFailed"),
+            (BridgeError::StorageUnavailable, 9, "StorageUnavailable"),
+            (BridgeError::StorageWriteFailed, 10, "StorageWriteFailed"),
+        ];
+        for (err, expected_index, expected_msg) in variants {
+            let rb = <BridgeError as uniffi::LowerError<UniFfiTag>>::lower_error(err);
+            let bytes = rb.destroy_into_vec();
+            assert!(bytes.len() >= 8, "flat error buffer must contain discr + string len: {bytes:?}");
+            let discr = i32::from_be_bytes(bytes[0..4].try_into().unwrap());
+            let len = i32::from_be_bytes(bytes[4..8].try_into().unwrap());
+            assert_eq!(discr, expected_index);
+            assert!(len > 0);
+            assert_eq!(bytes.len(), 8 + len as usize, "no trailing or missing bytes");
+            assert_eq!(std::str::from_utf8(&bytes[8..]).unwrap(), expected_msg);
+        }
     }
 }
 

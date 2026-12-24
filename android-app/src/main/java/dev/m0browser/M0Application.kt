@@ -5,6 +5,7 @@ import android.os.Handler
 import android.os.Looper
 import android.webkit.WebView
 import dev.m0browser.browser.ProfileController
+import dev.m0browser.browser.PrivateProfileJanitor
 import dev.m0browser.browser.core.BrowserBridge
 import java.io.File
 import java.util.concurrent.CountDownLatch
@@ -33,9 +34,20 @@ class M0Application : Application() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        // Cold-start disk sweep MUST run BEFORE any WebView / WebViewFeature / ProfileStore call:
+        // Chromium's JsonPrefStore is loaded on first WebView init and would overwrite disk edits.
+        if (PrivateProfileJanitor.isMainAppProcess(this)) {
+            try {
+                PrivateProfileJanitor.sweepForApp(this)
+            } catch (t: Throwable) {
+                android.util.Log.w("M0Application", "cold-start private janitor failed", t)
+            }
+        }
         // Multi-profile startup cleanup runs on the main thread before any new private WebView.
-        mainHandler.post {
-            ensureProfileController().cleanupOrphanedProfilesOnStartup()
+        if (PrivateProfileJanitor.isMainAppProcess(this)) {
+            mainHandler.post {
+                ensureProfileController().cleanupOrphanedProfilesOnStartup()
+            }
         }
         WebView.setWebContentsDebuggingEnabled(false)
     }

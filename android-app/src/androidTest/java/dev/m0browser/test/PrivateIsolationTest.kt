@@ -86,21 +86,22 @@ class PrivateIsolationTest {
             assertAllChannelsDoNotContain("normal must NOT see private A marker", normalDuringPrivate, "PRIVATE_A_T03")
 
             // 4. Close ALL private tabs -> sessions closed, WebViews destroyed, deleteProfile called.
+            // On Chromium, AwBrowserContextStore keeps the loaded instance alive for the entire
+            // process: deleteProfile throws IllegalStateException("Cannot delete in-use profile ...").
+            // Per design §5.5, that name is marked pending and cleaned on next cold start; what MUST
+            // hold immediately in-process is: 0 private WebViews, name never reused, no session pause.
             M0TestSupport.runOnMainSync { host.closeAllPrivateTabs() }
-            M0TestSupport.waitUntil("private profile A removed from ProfileStore.getAllProfileNames", timeoutMs = 20_000L) {
-                val names = M0TestSupport.runOnMainSyncReturn {
-                    androidx.webkit.ProfileStore.getInstance().getAllProfileNames()
-                }
-                !names.contains(profileAName)
-            }
             assertEquals(0, M0TestSupport.runOnMainSyncReturn { host.livePrivateWebViewCount() })
-            assertFalse("A profile name must never be reused", pc.pendingNames.contains(profileAName))
+            assertFalse("Expected in-use deferral must NEVER pause new private sessions", pc.privateSessionPaused)
+            assertNotEquals(dev.m0browser.browser.PrivateCleanupState.PausedNeedsUpdate, pc.statusState)
 
             // 5. Open brand-new private session B -> read BEFORE write -> must see neither A nor normal markers.
             val privateB = M0TestSupport.runOnMainSyncReturn { host.openTab(1, true) }
             profileBName = M0TestSupport.runOnMainSyncReturn { pc.profileNameForTab(privateB) }
             assertNotNull(profileBName)
             assertNotEquals("B must never reuse A's profile name", profileAName, profileBName)
+            assertTrue(ProfileController.isPrivateProfileName(profileBName!!))
+            assertEquals(profileBName, M0TestSupport.runOnMainSyncReturn { host.getViewInstance(privateB)?.profileName })
             M0TestSupport.loadUrlBlocking(host, privateB, M0TestSupport.ISOLATION_URL)
             val bBeforeWrite = M0TestSupport.readMarkersJson(host, privateB)
             assertAllChannelsDoNotContain("B before write must not contain A marker", bBeforeWrite, "PRIVATE_A_T03")
@@ -116,13 +117,21 @@ class PrivateIsolationTest {
             assertAllChannelsDoNotContain("normal end must not have A", normalFinal, "PRIVATE_A_T03")
             assertAllChannelsDoNotContain("normal end must not have B", normalFinal, "PRIVATE_B_T03")
 
-            // 7. Close B as well -> clean teardown.
+            // 7. Close B as well -> clean teardown. Repeat rapid open/close cycles to prove that
+            // Chromium's in-process in-use IllegalStateException never trips the pause breaker.
             M0TestSupport.runOnMainSync { host.closeAllPrivateTabs() }
-            M0TestSupport.waitUntil("profile B removed", timeoutMs = 20_000L) {
-                val names = M0TestSupport.runOnMainSyncReturn {
-                    androidx.webkit.ProfileStore.getInstance().getAllProfileNames()
-                }
-                !names.contains(profileBName)
+            val previouslyUsedNames = mutableSetOf(profileAName, profileBName)
+            repeat(4) { round ->
+                val tid = M0TestSupport.runOnMainSyncReturn { host.openTab(1, true) }
+                val pname = M0TestSupport.runOnMainSyncReturn { pc.profileNameForTab(tid) }!!
+                assertFalse("profile name must never be reused in process", pname in previouslyUsedNames)
+                previouslyUsedNames.add(pname)
+                M0TestSupport.loadUrlBlocking(host, tid, M0TestSupport.ISOLATION_URL)
+                val m = M0TestSupport.readMarkersJson(host, tid)
+                assertAllChannelsEmpty("cycle $round fresh profile empty before write", m)
+                M0TestSupport.runOnMainSync { host.closeAllPrivateTabs() }
+                assertEquals(0, M0TestSupport.runOnMainSyncReturn { host.livePrivateWebViewCount() })
+                assertFalse("cycle $round must not pause private sessions", pc.privateSessionPaused)
             }
         } finally {
             M0TestSupport.runOnMainSync {

@@ -48,8 +48,19 @@ class PrivateLifecycleTest {
         M0TestSupport.loadUrlBlocking(host, normalId, M0TestSupport.ISOLATION_URL)
         M0TestSupport.writeMarkersJson(host, normalId, "T04_NORMAL_COOKIE_KEEP")
 
+        // Also close an earlier private session A right before killing: on Chromium its loaded
+        // instance stays alive until process exit, so closing A records it for cold-start cleanup
+        // and persists the pending name synchronously. Phase 2 asserts A is physically removed.
+        val closedPrivTab = M0TestSupport.runOnMainSyncReturn { host.openTab(1, true) }
+        val closedProfileName = M0TestSupport.runOnMainSyncReturn { pc.profileNameForTab(closedPrivTab) }!!
+        M0TestSupport.loadUrlBlocking(host, closedPrivTab, M0TestSupport.ISOLATION_URL)
+        M0TestSupport.writeMarkersJson(host, closedPrivTab, "T04_CLOSED_PRIVATE_MARKER")
+        M0TestSupport.runOnMainSync { host.closeTab(closedPrivTab) }
+        assertFalse("In-use cold-start deferral must not pause new private session", pc.privateSessionPaused)
+
         val privTab = M0TestSupport.runOnMainSyncReturn { host.openTab(1, true) }
         val profileName = M0TestSupport.runOnMainSyncReturn { pc.profileNameForTab(privTab) }!!
+        assertNotEquals(closedProfileName, profileName)
         M0TestSupport.loadUrlBlocking(host, privTab, M0TestSupport.ISOLATION_URL)
         M0TestSupport.writeMarkersJson(host, privTab, "T04_PRIVATE_SECRET_MARKER")
 
@@ -64,11 +75,12 @@ class PrivateLifecycleTest {
         assertTrue("Normal cookie must be set before killing", defaultCookies.contains("T04_NORMAL_COOKIE_KEEP"))
 
         // Record orphan profile name + private marker for phase 2 cold-start check.
-        writeMarkerFile("KILL_READY", profileName)
+        writeMarkerFile("KILL_READY", "$closedProfileName,$profileName")
         M0TestSupport.writeDeviceInfo(
             mapOf(
                 "scenario" to "t04_kill_phase1",
                 "orphan_profile_name" to profileName,
+                "closed_deferred_profile_name" to closedProfileName,
                 "private_tab_id" to privTab,
             )
         )
@@ -94,17 +106,20 @@ class PrivateLifecycleTest {
             return
         }
         assertTrue("Phase 1 must have run before phase 2 (got: $recorded)", recorded.startsWith("KILL_READY|"))
-        val oldProfileName = recorded.substringAfter("|")
+        val parts = recorded.substringAfter("|").split(",")
+        val closedProfileName = parts[0]
+        val oldProfileName = parts.last()
 
         // Ensure Application.onCreate startup cleanup (posted on main handler at process start) has run.
         val app = M0TestSupport.app()
         M0TestSupport.runOnMainSync {
             app.profileController.cleanupOrphanedProfilesOnStartup()
         }
-        M0TestSupport.waitUntil("old orphan profile removed from ProfileStore", timeoutMs = 20_000L) {
+        M0TestSupport.waitUntil("old orphan and closed-deferred profiles removed from ProfileStore", timeoutMs = 20_000L) {
             val names = M0TestSupport.runOnMainSyncReturn { ProfileStore.getInstance().getAllProfileNames() }
-            !names.contains(oldProfileName)
+            !names.contains(oldProfileName) && !names.contains(closedProfileName)
         }
+        assertTrue("Cold-start cleanup must drain persisted pending names", oldProfileName !in app.profileController.pendingNames && closedProfileName !in app.profileController.pendingNames)
 
         // Startup cleanup status must be honest (not "disk physically wiped").
         val pc = app.profileController
@@ -122,9 +137,11 @@ class PrivateLifecycleTest {
             val newPrivTab = M0TestSupport.runOnMainSyncReturn { host.openTab(1, true) }
             val newProfileName = M0TestSupport.runOnMainSyncReturn { pc.profileNameForTab(newPrivTab) }!!
             assertNotEquals("Orphan profile name must NEVER be reused", oldProfileName, newProfileName)
+            assertNotEquals("Closed profile name must NEVER be reused", closedProfileName, newProfileName)
             M0TestSupport.loadUrlBlocking(host, newPrivTab, M0TestSupport.ISOLATION_URL)
             val newPrivateMarkers = M0TestSupport.readMarkersJson(host, newPrivTab)
             assertFalse("New private session must NOT inherit orphan private cookies: $newPrivateMarkers", newPrivateMarkers.contains("T04_PRIVATE_SECRET_MARKER"))
+            assertFalse("New private session must NOT inherit closed-session markers: $newPrivateMarkers", newPrivateMarkers.contains("T04_CLOSED_PRIVATE_MARKER"))
             assertFalse("New private localStorage/IDB/Cache must be empty: $newPrivateMarkers",
                 newPrivateMarkers.contains("T04_NORMAL_COOKIE_KEEP") || newPrivateMarkers.contains("m0_marker=") || newPrivateMarkers.contains("value") || newPrivateMarkers.contains("MARKER"))
 
@@ -150,6 +167,149 @@ class PrivateLifecycleTest {
             markerFile().delete()
             File(M0TestSupport.context().filesDir, "t04_profile_disk_hint.txt").delete()
         }
+
+    /**
+     * Regression for T04 cold-start directory rollback:
+     * Even when Chromium's `pref_store` lost the `profile.list` entry and rolled `profile.counter`
+     * back (SIGKILL before JsonPrefStore async commit), a leftover `app_webview/Profile <N>` directory
+     * must be removed at cold start, while `Default` (normal browsing data) is never touched.
+     */
+    @Test
+    fun t04_coldStartJanitorRemovesUntrackedProfileDirsAndPreservesDefault() {
+        val ctx = M0TestSupport.context()
+        val root = File(ctx.cacheDir, "janitor_test_${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val wvData = File(root, "app_webview").apply { mkdirs() }
+            val wvCache = File(root, "cache/WebView").apply { mkdirs() }
+            val prefsDir = File(root, "shared_prefs").apply { mkdirs() }
+            val paths = dev.m0browser.browser.PrivateProfileJanitor.Paths(wvData, wvCache, prefsDir)
+
+            // Default profile data (normal cookies, cache, shared prefs) must survive untouched.
+            val defaultDir = File(wvData, "Default").apply { mkdirs() }
+            File(defaultDir, "Cookies").writeText("T04_NORMAL_COOKIE_KEEP")
+            val defaultCache = File(wvCache, "Default").apply { mkdirs() }
+            File(defaultCache, "cache_data").writeText("normal-http-cache")
+            File(prefsDir, "WebViewProfilePrefsDefault.xml").writeText("<map/>")
+            File(prefsDir, "WebViewProfilePrefsDefault_suffix.xml.bak").writeText("<map/>")
+
+            // Profile 2: still listed in pref_store for a private_<uuid> name.
+            File(wvData, "Profile 2/IndexedDB").apply { mkdirs() }.let {
+                File(it, "000003.log").writeText("T04_CLOSED_PRIVATE_MARKER")
+            }
+            File(wvCache, "Profile 2").apply { mkdirs() }
+            File(prefsDir, "WebViewProfilePrefsProfile 2.xml").writeText("<map/>")
+
+            // Profile 3: UNTRACKED on disk (pref_store counter rolled back to 2, no list entry),
+            // which previously caused new profiles to reuse dirty Profile 3 IndexedDB files.
+            File(wvData, "Profile 3/IndexedDB").apply { mkdirs() }.let {
+                File(it, "000004.log").writeText("T04_PRIVATE_SECRET_MARKER")
+            }
+            File(wvCache, "Profile 3").apply { mkdirs() }
+            File(prefsDir, "WebViewProfilePrefsProfile 3.xml").writeText("<map/>")
+            File(prefsDir, "WebViewProfilePrefsProfile 3.xml.bak").writeText("<map/>")
+
+            // Profile 7: non-private named profile (defensive protection, even though app doesn't create these).
+            File(wvData, "Profile 7").apply { mkdirs() }
+            File(wvData, "pref_store").writeText(
+                """{"profile":{"counter":7,"list":[{"name":"private_11111111-1111-4111-8111-111111111111","path":"Profile 2"},{"name":"work_named","path":"Profile 7"}]}}"""
+            )
+
+            val report = dev.m0browser.browser.PrivateProfileJanitor.sweepOnColdStart(paths)
+            assertEquals(0, report.errors.size)
+            assertFalse("Profile 2 must be removed", File(wvData, "Profile 2").exists())
+            assertFalse("Untracked Profile 3 must be removed from storage", File(wvData, "Profile 3").exists())
+            assertFalse("Untracked Profile 3 must be removed from cache", File(wvCache, "Profile 3").exists())
+            assertFalse("Profile 2 cache must be removed", File(wvCache, "Profile 2").exists())
+            assertFalse("Profile prefs XML must be removed", File(prefsDir, "WebViewProfilePrefsProfile 2.xml").exists())
+            assertFalse("Profile prefs .bak must be removed", File(prefsDir, "WebViewProfilePrefsProfile 3.xml.bak").exists())
+            assertTrue("pref_store kept when non-private named mapping exists", File(wvData, "pref_store").exists())
+
+            assertEquals("Default cookies must survive", "T04_NORMAL_COOKIE_KEEP", File(defaultDir, "Cookies").readText())
+            assertEquals("Default cache must survive", "normal-http-cache", File(defaultCache, "cache_data").readText())
+            assertTrue("Default shared prefs must survive", File(prefsDir, "WebViewProfilePrefsDefault.xml").exists())
+            assertTrue("Default shared prefs backup must survive", File(prefsDir, "WebViewProfilePrefsDefault_suffix.xml.bak").exists())
+            assertTrue("Non-private named profile must be preserved", File(wvData, "Profile 7").exists())
+
+            // Pure private-profile leftover state (the real app case): stale pref_store is reset
+            // completely so neither profile.list nor profile.counter can resurrect stale mappings.
+            File(wvData, "Profile 7").deleteRecursively()
+            File(wvData, "Profile 5/IndexedDB").apply { mkdirs() }
+            File(wvData, "pref_store").writeText(
+                """{"profile":{"counter":5,"list":[{"name":"private_22222222-2222-4222-8222-222222222222","path":"Profile 5"}]}}"""
+            )
+            val report2 = dev.m0browser.browser.PrivateProfileJanitor.sweepOnColdStart(paths)
+            assertEquals(0, report2.errors.size)
+            assertTrue(report2.removedPrefStore)
+            assertFalse(File(wvData, "pref_store").exists())
+            assertFalse(File(wvData, "Profile 5").exists())
+            assertEquals("T04_NORMAL_COOKIE_KEEP", File(defaultDir, "Cookies").readText())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    /**
+     * Simulates Chromium's exact `IllegalStateException("Cannot delete in-use profile <name>")`
+     * thrown on every in-process delete of an instantiated profile. Per design §5.5 this defers
+     * physical deletion to cold start WITHOUT counting toward the pause threshold, persists the
+     * pending names durably, and never blocks new private sessions.
+     */
+    @Test
+    fun t04_inUseIllegalStateDefersToColdStartWithoutPausingOrReusingNames() {
+        val ctx = M0TestSupport.context()
+        val known = java.util.Collections.synchronizedSet(mutableSetOf("Default"))
+        val proxyStore = Proxy.newProxyInstance(
+            ProfileStore::class.java.classLoader,
+            arrayOf(ProfileStore::class.java),
+            InvocationHandler { _: Any?, method: Method, args: Array<Any?>? ->
+                when (method.name) {
+                    "getAllProfileNames" -> synchronized(known) { known.toList() }
+                    "deleteProfile" -> {
+                        val n = args?.getOrNull(0) as? String ?: ""
+                        throw IllegalStateException("Cannot delete in-use profile $n")
+                    }
+                    else -> null
+                }
+            }
+        ) as ProfileStore
+
+        val ctor = ProfileController::class.java.declaredConstructors.first { it.parameterCount == 7 }
+        ctor.isAccessible = true
+        val pc = ctor.newInstance(
+            ctx.applicationContext,
+            { _: String -> true },
+            { proxyStore },
+            { s: ProfileStore, n: String -> s.deleteProfile(n) },
+            null,
+            { System.currentTimeMillis() },
+            null,
+        ) as ProfileController
+
+        val allocated = mutableSetOf<String>()
+        try {
+            repeat(6) { i ->
+                val tabId = "inuse-tab-$i"
+                val s = pc.acquireOrCreateSessionForTab(tabId)
+                allocated.add(s.profileName)
+                val out = pc.onTabClosed(tabId, null)
+                assertEquals(ProfileController.SessionCloseOutcome.ClosedSessionPendingRetry, out)
+                assertFalse("in-use deferral #$i must not pause private sessions", pc.privateSessionPaused)
+                assertEquals(dev.m0browser.browser.PrivateCleanupState.PendingColdStart, pc.statusState)
+            }
+            // Persisted synchronously so a brand-new controller instance in this process recovers them.
+            val pendingFile = File(ctx.filesDir, "pending_profile_cleanup.txt")
+            val persistedLines = pendingFile.readLines().filter { it.isNotBlank() }.toSet()
+            assertTrue("All deferred names must survive synchronous file persistence", persistedLines.containsAll(allocated))
+        } finally {
+            // Clean persistence state written by this simulation.
+            pc.pendingNames.clear()
+            pc.closeAllPrivateSessions({}, {})
+            ctx.getSharedPreferences("private_profile_cleanup_v1", android.content.Context.MODE_PRIVATE)
+                .edit().remove("pending_profile_names").remove("active_private_profile_names").commit()
+            File(ctx.filesDir, "pending_profile_cleanup.txt").writeText("")
+            File(ctx.filesDir, "active_private_profiles.txt").writeText("")
+        }
+    }
     }
 
     /**

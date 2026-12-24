@@ -223,16 +223,13 @@ run_class "StorageAndRulesTest"
 
 if [ "$SUITE" = "api29" ]; then
   run_method "PrivateIsolationTest#t03_normal_privateA_sameRound_privateB_isolationMatrix"
-  run_method "PrivateLifecycleTest#t04_simulatedDeleteFailureQueuedRetriedAndNeverReused"
-  run_method "PrivateLifecycleTest#t04_simulatedMissingMultiProfileDeniesPrivateAndPreservesNormal"
+  run_class "PrivateLifecycleTest"
 elif [ "$SUITE" = "ps16k" ] || [ "$SUITE" = "arm64_smoke" ]; then
   run_method "PrivateIsolationTest#t03_normal_privateA_sameRound_privateB_isolationMatrix"
-  run_method "PrivateLifecycleTest#t04_simulatedDeleteFailureQueuedRetriedAndNeverReused"
-  run_method "PrivateLifecycleTest#t04_simulatedMissingMultiProfileDeniesPrivateAndPreservesNormal"
+  run_class "PrivateLifecycleTest"
 else
   run_class "PrivateIsolationTest"
-  run_method "PrivateLifecycleTest#t04_simulatedDeleteFailureQueuedRetriedAndNeverReused"
-  run_method "PrivateLifecycleTest#t04_simulatedMissingMultiProfileDeniesPrivateAndPreservesNormal"
+  run_class "PrivateLifecycleTest"
 fi
 
 if [ "$SUITE" = "full" ]; then

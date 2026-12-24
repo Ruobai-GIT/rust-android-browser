@@ -12,6 +12,7 @@ enum class PrivateCleanupState(val label: String) {
     Active("无痕会话进行中"),
     CleanupAccepted("无痕已关闭，站点数据清理已提交（异步落盘）"),
     AlreadyAbsent("无痕已关闭（该配置已不存在）"),
+    PendingColdStart("无痕已关闭，配置数据将在下次冷启动清理"),
     PendingRetry("旧无痕配置待清理，将在下次冷启动重试"),
     PausedNeedsUpdate("无痕清理持续失败，已暂停新无痕会话，请更新系统 WebView"),
     UnsupportedMultiProfile("当前系统 WebView 不支持多 Profile，请更新系统 WebView 后使用无痕"),
@@ -58,6 +59,11 @@ class ProfileController private constructor(
     val pendingNames: MutableSet<String> = linkedSetOf()
     private val neverReuseNames: MutableSet<String> = mutableSetOf()
     private val consecutiveFailedAttempts = linkedMapOf<String, Int>()
+    // Names that Chromium reported as in-use in THIS process. Chromium's AwBrowserContextStore keeps
+    // loaded AwBrowserContext instances alive for the entire process, so in-process retries of these
+    // names always fail with IllegalStateException("Cannot delete in-use profile ...").
+    private val deferredColdStartNames: MutableSet<String> = mutableSetOf()
+    private val activePersistedNames: MutableSet<String> = mutableSetOf()
 
     @Volatile
     var multiProfileSupported: Boolean = false
@@ -81,7 +87,7 @@ class ProfileController private constructor(
 
     private val mainHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
     private val retryRunnable = Runnable {
-        if (!autoRetryEnabled || privateSessionPaused || pendingNames.isEmpty()) return@Runnable
+        if (!autoRetryEnabled || privateSessionPaused || !hasRetryablePendingNames()) return@Runnable
         if (LooperIsMain()) retryPendingCleanupSafely()
     }
 
@@ -100,7 +106,7 @@ class ProfileController private constructor(
     private fun scheduleRetryIfNeeded() {
         if (!autoRetryEnabled) return
         mainHandler.removeCallbacks(retryRunnable)
-        if (privateSessionPaused || pendingNames.isEmpty()) return
+        if (privateSessionPaused || !hasRetryablePendingNames()) return
         val delay = 3_000L
         mainHandler.postDelayed(retryRunnable, delay)
     }
@@ -145,20 +151,58 @@ class ProfileController private constructor(
                 if (pendingNames.isNotEmpty()) {
                     statusState = PrivateCleanupState.PendingRetry
                 }
+                val activePersisted = prefs.getStringSet(KEY_ACTIVE_PROFILES, emptySet()) ?: emptySet()
+                activePersistedNames.clear()
+                activePersistedNames.addAll(activePersisted.filter { isPrivateProfileName(it) })
             } catch (t: Throwable) {
                 lastDiagnostic = "load_pending_failed:${t.javaClass.simpleName}"
             }
         }
     }
 
-    private fun persistPendingNames() {
+    private fun persistPendingNames(sync: Boolean = true) {
         // Only profile names (UUID strings) are persisted for retry; never URLs or page titles.
-        prefs.edit().putStringSet(KEY_PENDING, HashSet(pendingNames)).apply()
+        val editor = prefs.edit().putStringSet(KEY_PENDING, HashSet(pendingNames))
+        if (sync) editor.commit() else editor.apply()
         try {
-            pendingFile().writeText(if (pendingNames.isEmpty()) "" else pendingNames.joinToString("\n") + "\n")
+            writeSyncedText(pendingFile(), if (pendingNames.isEmpty()) "" else pendingNames.joinToString("\n") + "\n")
         } catch (t: Throwable) {
             lastDiagnostic = "persist_pending_file_failed:${t.javaClass.simpleName}"
         }
+    }
+
+    private fun persistActiveProfileNames(sync: Boolean = true) {
+        val editor = prefs.edit().putStringSet(KEY_ACTIVE_PROFILES, HashSet(activePersistedNames))
+        if (sync) editor.commit() else editor.apply()
+        try {
+            writeSyncedText(
+                activeFile(),
+                if (activePersistedNames.isEmpty()) "" else activePersistedNames.joinToString("\n") + "\n",
+            )
+        } catch (t: Throwable) {
+            lastDiagnostic = "persist_active_file_failed:${t.javaClass.simpleName}"
+        }
+    }
+
+    private fun writeSyncedText(file: File, text: String) {
+        java.io.FileOutputStream(file, false).use { fos ->
+            fos.write(text.toByteArray(Charsets.UTF_8))
+            fos.fd.sync()
+        }
+    }
+
+    private fun activeFile(): File = File(appContext.filesDir, ACTIVE_FILE_NAME)
+
+    private fun hasRetryablePendingNames(): Boolean = synchronized(stateLock) {
+        pendingNames.any { it !in deferredColdStartNames }
+    }
+
+    private fun isProfileInUseError(t: Throwable): Boolean {
+        // Exact Chromium message: "Cannot delete in-use profile <name>".
+        // Other IllegalStateException failures (OEM/store faults or simulated store failures)
+        // follow the failure-count / pause path below.
+        return t is IllegalStateException &&
+            (t.message?.contains("Cannot delete in-use profile", ignoreCase = true) == true)
     }
 
     fun isFeatureSupportedNow(): Boolean = featureChecker(WebViewFeature.MULTI_PROFILE)
@@ -267,6 +311,7 @@ class ProfileController private constructor(
         val accepted = mutableListOf<String>()
         val absent = mutableListOf<String>()
         val failed = mutableListOf<String>()
+        val deferred = mutableListOf<String>()
 
         // Pre-read names from getAllProfileNames() ONLY. Never getProfile(name).
         val existingNames: Set<String>? = try {
@@ -276,10 +321,17 @@ class ProfileController private constructor(
         }
 
         for (name in targets) {
+            if (name in deferredColdStartNames) {
+                // Known loaded in this process: skip in-process retry, wait for cold start.
+                deferred.add(name)
+                continue
+            }
             if (!isPrivateProfileName(name)) {
                 synchronized(stateLock) {
                     pendingNames.remove(name)
+                    activePersistedNames.remove(name)
                     persistPendingNames()
+                    persistActiveProfileNames()
                 }
                 continue
             }
@@ -288,8 +340,11 @@ class ProfileController private constructor(
                 synchronized(stateLock) {
                     pendingNames.remove(name)
                     neverReuseNames.add(name)
+                    deferredColdStartNames.remove(name)
+                    activePersistedNames.remove(name)
                     consecutiveFailedAttempts.remove(name)
                     persistPendingNames()
+                    persistActiveProfileNames()
                 }
                 absent.add(name)
                 continue
@@ -301,8 +356,11 @@ class ProfileController private constructor(
                     synchronized(stateLock) {
                         pendingNames.remove(name)
                         neverReuseNames.add(name)
+                        deferredColdStartNames.remove(name)
+                        activePersistedNames.remove(name)
                         consecutiveFailedAttempts.remove(name)
                         persistPendingNames()
+                        persistActiveProfileNames()
                     }
                     accepted.add(name)
                 } else {
@@ -310,18 +368,33 @@ class ProfileController private constructor(
                     synchronized(stateLock) {
                         pendingNames.remove(name)
                         neverReuseNames.add(name)
+                        deferredColdStartNames.remove(name)
+                        activePersistedNames.remove(name)
                         consecutiveFailedAttempts.remove(name)
                         persistPendingNames()
+                        persistActiveProfileNames()
                     }
                     absent.add(name)
                 }
-            } catch (ise: IllegalStateException) {
+            } catch (t: Throwable) {
+                if (isProfileInUseError(t)) {
+                    deferred.add(name)
+                    synchronized(stateLock) {
+                        pendingNames.add(name)
+                        deferredColdStartNames.add(name)
+                        neverReuseNames.add(name)
+                        consecutiveFailedAttempts.remove(name)
+                        if (!privateSessionPaused) statusState = PrivateCleanupState.PendingColdStart
+                        persistPendingNames()
+                    }
+                    continue
+                }
                 failed.add(name)
                 synchronized(stateLock) {
                     pendingNames.add(name)
                     neverReuseNames.add(name)
                     consecutiveFailedAttempts[name] = (consecutiveFailedAttempts[name] ?: 0) + 1
-                    if ((consecutiveFailedAttempts[name] ?: 0) >= PAUSE_THRESHOLD_FAILURES) {
+                    if (t is IllegalStateException && (consecutiveFailedAttempts[name] ?: 0) >= PAUSE_THRESHOLD_FAILURES) {
                         privateSessionPaused = true
                         statusState = PrivateCleanupState.PausedNeedsUpdate
                     } else {
@@ -329,29 +402,21 @@ class ProfileController private constructor(
                     }
                     persistPendingNames()
                 }
-            } catch (t: Throwable) {
-                failed.add(name)
-                synchronized(stateLock) {
-                    pendingNames.add(name)
-                    neverReuseNames.add(name)
-                    consecutiveFailedAttempts[name] = (consecutiveFailedAttempts[name] ?: 0) + 1
-                    statusState = PrivateCleanupState.PendingRetry
-                    persistPendingNames()
-                }
                 lastDiagnostic = "delete_profile_error:${t.javaClass.simpleName}"
             }
         }
 
         synchronized(stateLock) {
-            if (pendingNames.isEmpty()) {
-                if (!activeSessionsExistLocked() && !privateSessionPaused) {
-                    statusState = if (failed.isEmpty()) PrivateCleanupState.Idle else PrivateCleanupState.PendingRetry
+            if (!privateSessionPaused) {
+                when {
+                    activeSessionsExistLocked() -> Unit // keep Active
+                    pendingNames.any { it !in deferredColdStartNames } -> statusState = PrivateCleanupState.PendingRetry
+                    pendingNames.isNotEmpty() -> statusState = PrivateCleanupState.PendingColdStart
+                    else -> statusState = if (failed.isEmpty()) PrivateCleanupState.Idle else PrivateCleanupState.PendingRetry
                 }
-            } else if (!privateSessionPaused) {
-                statusState = PrivateCleanupState.PendingRetry
             }
         }
-        lastDiagnostic = "orphan_cleanup found=${found.size} accepted=${accepted.size} absent=${absent.size} failed=${failed.size} pending=${pendingNames.size}"
+        lastDiagnostic = "orphan_cleanup found=${found.size} accepted=${accepted.size} absent=${absent.size} deferred=${deferred.size} failed=${failed.size} pending=${pendingNames.size}"
         return OrphanCleanupReport(supported, found, accepted, absent, failed, pendingNames.toList())
     }
 
@@ -364,7 +429,9 @@ class ProfileController private constructor(
     @Throws(PrivateSessionException::class)
     fun acquireOrCreateSessionForTab(tabId: String): PrivateSession {
         // Ensure any pending retry is attempted BEFORE a new session is opened (main thread).
-        if (pendingNames.isNotEmpty()) {
+        // Profiles already known to be loaded in this process are deferred to cold start and do
+        // not block or stall new private sessions.
+        if (hasRetryablePendingNames()) {
             cleanupOrphanedProfilesOnStartup()
         }
 
@@ -393,6 +460,8 @@ class ProfileController private constructor(
             if (existing != null && !existing.closed && !pendingNames.contains(existing.profileName)) {
                 existing.openTabIds.add(tabId)
                 sessionIdByTab[tabId] = existing.sessionId
+                activePersistedNames.add(existing.profileName)
+                persistActiveProfileNames()
                 statusState = PrivateCleanupState.Active
                 notifyChanged()
                 return existing.copy(openTabIds = existing.openTabIds.toMutableSet())
@@ -412,6 +481,10 @@ class ProfileController private constructor(
             activeSession = session
             sessionIdByTab[tabId] = session.sessionId
             neverReuseNames.add(profileName)
+            activePersistedNames.add(profileName)
+            // Sync persist BEFORE WebView creation so a SIGKILL immediately after allocation
+            // leaves a durable record on disk.
+            persistActiveProfileNames(sync = true)
             statusState = PrivateCleanupState.Active
             notifyChanged()
             return session.copy(openTabIds = session.openTabIds.toMutableSet())
@@ -545,8 +618,11 @@ class ProfileController private constructor(
         } catch (t: Throwable) {
             synchronized(stateLock) {
                 pendingNames.add(profileName)
+                neverReuseNames.add(profileName)
+                activePersistedNames.remove(profileName)
                 statusState = PrivateCleanupState.PendingRetry
                 persistPendingNames()
+                persistActiveProfileNames()
             }
             return SessionCloseOutcome.ClosedSessionPendingRetry
         }
@@ -558,38 +634,54 @@ class ProfileController private constructor(
                 consecutiveFailedAttempts.remove(profileName)
                 if (accepted) {
                     pendingNames.remove(profileName)
+                    deferredColdStartNames.remove(profileName)
+                    activePersistedNames.remove(profileName)
                     statusState = PrivateCleanupState.CleanupAccepted
                     persistPendingNames()
+                    persistActiveProfileNames()
                     SessionCloseOutcome.ClosedSessionAndCleanupAccepted
                 } else {
                     // false == name does not exist -> already gone; not displayed as "wiped from disk".
                     pendingNames.remove(profileName)
+                    deferredColdStartNames.remove(profileName)
+                    activePersistedNames.remove(profileName)
                     statusState = PrivateCleanupState.AlreadyAbsent
                     persistPendingNames()
+                    persistActiveProfileNames()
                     SessionCloseOutcome.ClosedSessionAlreadyAbsent
                 }
             }
-        } catch (ise: IllegalStateException) {
+        } catch (t: Throwable) {
+            if (isProfileInUseError(t)) {
+                // Chromium holds the loaded AwBrowserContext instance until process exit; defer
+                // physical cleanup to next cold start. This is expected lifecycle behavior, NOT
+                // a cleanup failure, so it never counts toward privateSessionPaused.
+                synchronized(stateLock) {
+                    pendingNames.add(profileName)
+                    deferredColdStartNames.add(profileName)
+                    neverReuseNames.add(profileName)
+                    activePersistedNames.remove(profileName)
+                    consecutiveFailedAttempts.remove(profileName)
+                    if (!privateSessionPaused) statusState = PrivateCleanupState.PendingColdStart
+                    persistPendingNames(sync = true)
+                    persistActiveProfileNames()
+                }
+                lastDiagnostic = "delete_profile_in_use_deferred_to_cold_start"
+                return SessionCloseOutcome.ClosedSessionPendingRetry
+            }
             synchronized(stateLock) {
                 pendingNames.add(profileName)
                 neverReuseNames.add(profileName)
+                activePersistedNames.remove(profileName)
                 consecutiveFailedAttempts[profileName] = (consecutiveFailedAttempts[profileName] ?: 0) + 1
-                if ((consecutiveFailedAttempts[profileName] ?: 0) >= PAUSE_THRESHOLD_FAILURES) {
+                if (t is IllegalStateException && (consecutiveFailedAttempts[profileName] ?: 0) >= PAUSE_THRESHOLD_FAILURES) {
                     privateSessionPaused = true
                     statusState = PrivateCleanupState.PausedNeedsUpdate
                 } else {
                     statusState = PrivateCleanupState.PendingRetry
                 }
                 persistPendingNames()
-            }
-            lastDiagnostic = "delete_profile_illegal_state:queued_for_next_cold_start"
-            SessionCloseOutcome.ClosedSessionPendingRetry
-        } catch (t: Throwable) {
-            synchronized(stateLock) {
-                pendingNames.add(profileName)
-                neverReuseNames.add(profileName)
-                statusState = PrivateCleanupState.PendingRetry
-                persistPendingNames()
+                persistActiveProfileNames()
             }
             lastDiagnostic = "delete_profile_exception:${t.javaClass.simpleName}"
             SessionCloseOutcome.ClosedSessionPendingRetry
@@ -601,7 +693,11 @@ class ProfileController private constructor(
         synchronized(stateLock) {
             privateSessionPaused = false
             consecutiveFailedAttempts.clear()
-            statusState = if (pendingNames.isEmpty()) PrivateCleanupState.Idle else PrivateCleanupState.PendingRetry
+            statusState = when {
+                pendingNames.isEmpty() -> PrivateCleanupState.Idle
+                pendingNames.any { it !in deferredColdStartNames } -> PrivateCleanupState.PendingRetry
+                else -> PrivateCleanupState.PendingColdStart
+            }
         }
         notifyChanged()
     }
@@ -609,7 +705,9 @@ class ProfileController private constructor(
     companion object {
         private const val PREFS_NAME = "private_profile_cleanup_v1"
         private const val KEY_PENDING = "pending_profile_names"
+        private const val KEY_ACTIVE_PROFILES = "active_private_profile_names"
         private const val PENDING_FILE_NAME = "pending_profile_cleanup.txt"
+        private const val ACTIVE_FILE_NAME = "active_private_profiles.txt"
         private const val PAUSE_THRESHOLD_FAILURES = 3
 
         private val PRIVATE_PROFILE_REGEX = Regex(

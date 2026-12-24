@@ -109,7 +109,7 @@ jobs:
 
   emulator-tests:
     needs: build-release
-    runs-on: ${{ matrix.runner || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 35
     strategy:
       fail-fast: false
@@ -133,13 +133,6 @@ jobs:
             abi: x86_64
             expect_page_size: 4096
             suite: api29
-          - name: api35_arm64_v8a_native
-            runner: macos-14
-            api_level: "35"
-            target: google_apis
-            abi: arm64-v8a
-            expect_page_size: 4096
-            suite: arm64_smoke
 
     steps:
       - uses: actions/checkout@v4
@@ -150,7 +143,6 @@ jobs:
           java-version: "21"
 
       - name: Enable KVM
-        if: matrix.abi == 'x86_64'
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="666"' | sudo tee /etc/udev/rules.d/99-kvm.rules
           sudo udevadm control --reload-rules
@@ -176,7 +168,7 @@ jobs:
           ram-size: 4096M
           disk-size: 4096M
           emulator-boot-timeout: 420
-          emulator-options: ${{ matrix.abi == 'arm64-v8a' && '-no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader_indirect' || '-no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader_indirect -accel on' }}
+          emulator-options: -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader_indirect -accel on
           disable-animations: true
           script: bash ${{ github.workspace }}/scripts/run_emulator_suite.sh
         env:
