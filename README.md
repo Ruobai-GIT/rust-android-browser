@@ -117,7 +117,7 @@ SUITE=full EXPECT_ABI=x86_64 EXPECT_PAGE_SIZE=4096 bash scripts/run_emulator_sui
 | 矩阵 | 系统镜像 | 预期 ABI / 页大小 | 重点验证 |
 |---|---|---|---|
 | `api35_x86_64_full_suite` | Android 15 `google_apis;x86_64` | `x86_64` / 4096 B | 全套 T10、T03、T04（含真杀进程冷启动）、T01/T02、T05–T08 |
-| `api35_x86_64_ps16k` | Android 15 `google_apis_ps16k;x86_64` | `x86_64` / 16384 B | T10 在 16KB 页运行时实际加载原生库并断言 `sysconf(_SC_PAGESIZE)==16384`，以及 T03/T04 隔离 |
+| `api36_x86_64_ps16k` | Android 16 `google_apis_ps16k;x86_64` | `x86_64` / 16384 B | T10 在 16KB 页运行时实际加载原生库并断言 `sysconf(_SC_PAGESIZE)==16384` 且 `dumpsys package` 报告 `pageSizeCompat=0`（排除 Android 16 页大小兼容模式），以及 T03/T04 隔离 |
 | `api29_x86_64_no_multi_profile` | Android 10 `google_apis;x86_64` | `x86_64` / 4096 B | 旧系统/缺 `MULTI_PROFILE` 下的无痕拒绝与普通浏览保留，以及确定性模拟分支 |
 
 ## 已知限制与后续真机验证

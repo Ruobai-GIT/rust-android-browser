@@ -218,6 +218,19 @@ run_t04_kill_test() {
 # T10: minified, non-debuggable Release + JNA/UniFFI + SQLite + 16KB ELF + ABI/page-size check.
 run_class "BridgeReleaseTest" -e expectPageSize "$EXPECT_PAGE_SIZE" -e expectAbi "$EXPECT_ABI"
 
+# On API 36+, Android 16 can silently run non-16KB-aligned native libraries in "page-size compat mode"
+# instead of failing to load them. Verify our app is NOT in compat mode so 16KB support is genuine.
+sdk_int=$(adb_cmd shell getprop ro.build.version.sdk | tr -d '\r' || echo 0)
+if [[ "$sdk_int" =~ ^[0-9]+$ ]] && [ "$sdk_int" -ge 36 ]; then
+  pkg_dump="$(adb_cmd shell dumpsys package dev.m0browser 2>/dev/null || true)"
+  echo "$pkg_dump" > test-results/package-dump.txt
+  compat_val="$(echo "$pkg_dump" | grep -oE 'pageSizeCompat=[0-9]+' | head -n 1 || true)"
+  echo "PageSizeCompat check: found '$compat_val' (SDK $sdk_int)"
+  if [ "$compat_val" != "pageSizeCompat=0" ]; then
+    record_failure "Page-size compat check failed: expected pageSizeCompat=0 on API $sdk_int, got '${compat_val:-missing}'"
+  fi
+fi
+
 # T05, T06, T07, T08 + shared navigation fixtures.
 run_class "StorageAndRulesTest"
 

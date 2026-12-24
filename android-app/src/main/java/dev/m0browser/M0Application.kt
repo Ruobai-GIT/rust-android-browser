@@ -20,8 +20,11 @@ class M0Application : Application() {
     @Volatile
     var profileControllerOverride: ProfileController? = null
 
-    lateinit var profileController: ProfileController
-        private set
+    @Volatile
+    private var cachedProfileController: ProfileController? = null
+
+    val profileController: ProfileController
+        get() = ensureProfileController()
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val bridgeExecutor = Executors.newSingleThreadExecutor { r ->
@@ -54,14 +57,15 @@ class M0Application : Application() {
 
     fun ensureProfileController(): ProfileController {
         profileControllerOverride?.let { return it }
-        if (!::profileController.isInitialized) {
+        cachedProfileController?.let { return it }
+        if (cachedProfileController == null) {
             synchronized(this) {
-                if (!::profileController.isInitialized) {
-                    profileController = ProfileController.createForApp(this)
+                if (cachedProfileController == null) {
+                    cachedProfileController = ProfileController.createForApp(this)
                 }
             }
         }
-        return profileController
+        return cachedProfileController!!
     }
 
     fun getBrowserBridge(onReady: (BrowserBridge) -> Unit) {

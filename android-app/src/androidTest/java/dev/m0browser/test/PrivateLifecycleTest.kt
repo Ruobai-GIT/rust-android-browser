@@ -113,17 +113,17 @@ class PrivateLifecycleTest {
 
         // Ensure Application.onCreate startup cleanup (posted on main handler at process start) has run.
         val app = M0TestSupport.app()
+        val pc = app.ensureProfileController()
         M0TestSupport.runOnMainSync {
-            app.profileController.cleanupOrphanedProfilesOnStartup()
+            pc.cleanupOrphanedProfilesOnStartup()
         }
         M0TestSupport.waitUntil("old orphan and closed-deferred profiles removed from ProfileStore", timeoutMs = 20_000L) {
             val names = M0TestSupport.runOnMainSyncReturn { ProfileStore.getInstance().getAllProfileNames() }
             !names.contains(oldProfileName) && !names.contains(closedProfileName)
         }
-        assertTrue("Cold-start cleanup must drain persisted pending names", oldProfileName !in app.profileController.pendingNames && closedProfileName !in app.profileController.pendingNames)
+        assertTrue("Cold-start cleanup must drain persisted pending names", oldProfileName !in pc.pendingNames && closedProfileName !in pc.pendingNames)
 
         // Startup cleanup status must be honest (not "disk physically wiped").
-        val pc = app.profileController
         assertFalse(pc.statusState.label.contains("彻底擦除") || pc.statusState.label.contains("物理擦除"))
 
         // Normal cookies from before kill survived (default profile persisted).
@@ -181,6 +181,7 @@ class PrivateLifecycleTest {
             markerFile().delete()
             File(M0TestSupport.context().filesDir, "t04_profile_disk_hint.txt").delete()
         }
+    }
 
     /**
      * Regression for T04 cold-start directory rollback:
@@ -323,7 +324,6 @@ class PrivateLifecycleTest {
             File(ctx.filesDir, "pending_profile_cleanup.txt").writeText("")
             File(ctx.filesDir, "active_private_profiles.txt").writeText("")
         }
-    }
     }
 
     /**
@@ -570,7 +570,11 @@ class PrivateLifecycleTest {
     }
 
     private fun writeMarkerFile(status: String, profile: String) {
-        markerFile().writeText(if (profile.isEmpty()) status else "$status|$profile")
+        val text = if (profile.isEmpty()) status else "$status|$profile"
+        java.io.FileOutputStream(markerFile(), false).use { fos ->
+            fos.write(text.toByteArray(Charsets.UTF_8))
+            fos.fd.sync()
+        }
         markerFile().setReadable(true, true)
         markerFile().setWritable(true, true)
     }
