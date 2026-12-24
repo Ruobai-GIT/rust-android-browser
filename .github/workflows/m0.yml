@@ -56,13 +56,15 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           cargo ndk --version
 
-      - name: Setup Android SDK 35 and NDK 28.2.13676358
-        uses: android-actions/setup-android@v3
-
       - name: Install platform, build-tools and NDK
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358" "cmdline-tools;latest"
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          SDKMANAGER="$(command -v sdkmanager || ls -1 "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | tail -n 1)"
+          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
+          echo "Using SDKMANAGER=$SDKMANAGER with ANDROID_HOME=$ANDROID_HOME"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358"
 
       - name: Setup Gradle 8.13
         uses: gradle/actions/setup-gradle@v4
@@ -132,20 +134,23 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Enable KVM and install emulator system image
         run: |
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          SDKMANAGER="$(command -v sdkmanager || ls -1 "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | tail -n 1)"
+          AVDMANAGER="$(command -v avdmanager || ls -1 "$ANDROID_HOME"/cmdline-tools/*/bin/avdmanager | tail -n 1)"
+          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
+          echo "AVDMANAGER=$AVDMANAGER" >> "$GITHUB_ENV"
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="666"' | sudo tee /etc/udev/rules.d/99-kvm.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger
           sudo chmod 666 /dev/kvm || true
           ls -l /dev/kvm || true
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platform-tools" "platforms;android-35" "emulator" "cmdline-tools;latest" "${{ matrix.sdk }}"
-          echo "yes" | avdmanager create avd --force -n m0test -k "${{ matrix.sdk }}" -d "pixel_6" || \
-            echo "no" | avdmanager create avd --force -n m0test -k "${{ matrix.sdk }}"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-35" "emulator" "${{ matrix.sdk }}"
+          echo "yes" | "$AVDMANAGER" create avd --force -n m0test -k "${{ matrix.sdk }}" -d "pixel_6" || \
+            echo "no" | "$AVDMANAGER" create avd --force -n m0test -k "${{ matrix.sdk }}"
           echo "hw.keyboard=yes" >> "$HOME/.android/avd/m0test.avd/config.ini"
           echo "disk.dataPartition.size=4096M" >> "$HOME/.android/avd/m0test.avd/config.ini"
 

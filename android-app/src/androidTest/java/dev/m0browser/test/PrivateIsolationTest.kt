@@ -33,7 +33,7 @@ class PrivateIsolationTest {
                 val after = M0TestSupport.readMarkersJson(host, normalId)
                 assertTrue(after.contains("NORMAL_ONLY_T03"))
             } finally {
-                M0TestSupport.runOnMainSync { host.releaseAll() }
+                M0TestSupport.teardownHost(host)
             }
             return
         }
@@ -126,6 +126,7 @@ class PrivateIsolationTest {
             }
         } finally {
             M0TestSupport.runOnMainSync {
+                M0TestSupport.teardownHost(host)
                 host.releaseAll()
                 pc.closeAllPrivateSessions({}, {})
             }

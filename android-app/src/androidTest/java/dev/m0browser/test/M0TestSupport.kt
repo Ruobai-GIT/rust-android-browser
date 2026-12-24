@@ -82,6 +82,20 @@ object M0TestSupport {
         return Pair(activity, host)
     }
 
+    /** Closes tabs in Rust core (including private session cleanup) before releasing views. */
+    fun teardownHost(host: BrowserHost) {
+        runOnMainSync {
+            val ids = host.currentSnapshot().tabs.map { it.tabId }
+            for (tid in ids) {
+                try {
+                    host.closeTab(tid)
+                } catch (_: Throwable) {
+                }
+            }
+            host.releaseAll()
+        }
+    }
+
     fun waitUntil(label: String, timeoutMs: Long = 15_000L, predicate: () -> Boolean) {
         val deadline = SystemClock.uptimeMillis() + timeoutMs
         var lastErr: Throwable? = null

@@ -145,8 +145,7 @@ class PrivateLifecycleTest {
             )
         } finally {
             M0TestSupport.runOnMainSync {
-                host.closeAllPrivateTabs()
-                host.releaseAll()
+                M0TestSupport.teardownHost(host)
             }
             markerFile().delete()
             File(M0TestSupport.context().filesDir, "t04_profile_disk_hint.txt").delete()
@@ -165,6 +164,12 @@ class PrivateLifecycleTest {
     @Test
     fun t04_simulatedDeleteFailureQueuedRetriedAndNeverReused() {
         val ctx = M0TestSupport.context()
+        // Ensure clean persisted pending state for deterministic simulation.
+        ctx.getSharedPreferences("private_profile_cleanup_v1", android.content.Context.MODE_PRIVATE)
+            .edit().remove("pending_profile_names").apply()
+        File(ctx.filesDir, "pending_profile_cleanup.txt").writeText("")
+        M0TestSupport.app().profileController.pendingNames.clear()
+
         val fakeProfiles = java.util.Collections.synchronizedSet(mutableSetOf("Default"))
         val deletedNames = java.util.Collections.synchronizedList(mutableListOf<String>())
         val failNextDeleteWithIllegalState = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -336,7 +341,7 @@ class PrivateLifecycleTest {
             }
             assertTrue(defaultCookieBefore.contains("NORMAL_LOGIN_T04"))
         } finally {
-            M0TestSupport.runOnMainSync { hostReal.releaseAll() }
+            M0TestSupport.teardownHost(hostReal)
         }
 
         // Now run missing-capability controller: startup probe must report unsupported and private open must fail.
@@ -379,7 +384,11 @@ class PrivateLifecycleTest {
                 )
             )
         } finally {
-            M0TestSupport.runOnMainSync { host.releaseAll() }
+            M0TestSupport.teardownHost(host)
+            ctx.getSharedPreferences("private_profile_cleanup_v1", android.content.Context.MODE_PRIVATE)
+                .edit().remove("pending_profile_names").apply()
+            File(ctx.filesDir, "pending_profile_cleanup.txt").writeText("")
+            M0TestSupport.app().profileController.pendingNames.clear()
         }
     }
 
