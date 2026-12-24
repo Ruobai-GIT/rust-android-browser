@@ -110,8 +110,12 @@ install_with_retry() {
   return 1
 }
 
-APP_APK=$(find "$ROOT_DIR/apks" -name 'android-app-release.apk' -type f | head -n 1)
-TEST_APK=$(find "$ROOT_DIR/apks" -name 'android-app-release-androidTest.apk' -type f | head -n 1)
+if [ -z "${APP_APK:-}" ]; then
+  APP_APK=$(find "$ROOT_DIR/apks" -name 'android-app-release.apk' -type f | head -n 1)
+fi
+if [ -z "${TEST_APK:-}" ]; then
+  TEST_APK=$(find "$ROOT_DIR/apks" -name 'android-app-release-androidTest.apk' -type f | head -n 1)
+fi
 if [ -z "$APP_APK" ] || [ -z "$TEST_APK" ]; then
   echo "ERROR: APKs not found under $ROOT_DIR/apks; contents:"
   find "$ROOT_DIR/apks" -maxdepth 5 || true
