@@ -1,0 +1,120 @@
+name: M0 Emulator Acceptance (reuse prebuilt APKs)
+
+# Manual helper to re-run emulator acceptance against an already built `m0-apks` artifact
+# from a previous workflow run, avoiding a full Rust/NDK rebuild while iterating on device tests.
+on:
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: "Run ID of a build-release run that produced m0-apks"
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  emulator-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: api35_x86_64_full_suite
+            sdk: "system-images;android-35;google_apis;x86_64"
+            abi: x86_64
+            expect_page_size: 4096
+            suite: full
+          - name: api35_x86_64_ps16k
+            sdk: "system-images;android-35;google_apis_ps16k;x86_64"
+            abi: x86_64
+            expect_page_size: 16384
+            suite: ps16k
+          - name: api29_x86_64_no_multi_profile
+            sdk: "system-images;android-29;google_apis;x86_64"
+            abi: x86_64
+            expect_page_size: 4096
+            suite: api29
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Enable KVM and install emulator system image
+        run: |
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/emulator" >> "$GITHUB_PATH"
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          AVDMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(ls -1 "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | tail -n 1)"
+            AVDMANAGER="$(dirname "$SDKMANAGER")/avdmanager"
+          fi
+          sudo chmod 666 /dev/kvm || true
+          ls -l /dev/kvm || true
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-35" "emulator" "${{ matrix.sdk }}"
+          mkdir -p "$PWD/avd"
+          echo "no" | "$AVDMANAGER" create avd --force -n m0test -k "${{ matrix.sdk }}" -d "pixel_6" -p "$PWD/avd/m0test.avd" || \
+            echo "no" | "$AVDMANAGER" create avd --force -n m0test -k "${{ matrix.sdk }}" -p "$PWD/avd/m0test.avd"
+          ls -la "$PWD/avd/m0test.avd"
+          echo "hw.keyboard=yes" >> "$PWD/avd/m0test.avd/config.ini"
+          echo "disk.dataPartition.size=4096M" >> "$PWD/avd/m0test.avd/config.ini"
+          echo "ANDROID_AVD_HOME=$PWD/avd" >> "$GITHUB_ENV"
+
+      - name: Download prebuilt release APKs
+        uses: actions/download-artifact@v4
+        with:
+          name: m0-apks
+          path: apks
+          run-id: ${{ inputs.source_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Boot emulator and run acceptance tests
+        env:
+          EXPECT_ABI: ${{ matrix.abi }}
+          EXPECT_PAGE_SIZE: ${{ matrix.expect_page_size }}
+          SUITE: ${{ matrix.suite }}
+        run: |
+          mkdir -p test-results
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export ANDROID_AVD_HOME="$PWD/avd"
+          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          which adb emulator
+          EMULATOR="$ANDROID_HOME/emulator/emulator"
+          "$EMULATOR" -avd m0test -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader_indirect -accel on -wipe-data > emulator.log 2>&1 &
+          EMU_PID=$!
+          trap 'kill $EMU_PID 2>/dev/null || true' EXIT
+          adb devices
+          bash scripts/run_emulator_suite.sh
+
+      - name: Collect device info JSON reports
+        if: always()
+        run: |
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          mkdir -p test-results/device-info
+          FILES=$(adb shell "ls -1 /sdcard/Android/data/dev.m0browser.test/files/m0-reports/ 2>/dev/null" | tr -d '\r' || true)
+          echo "$FILES" > test-results/device-files.txt
+          for f in $FILES; do
+            adb pull "/sdcard/Android/data/dev.m0browser.test/files/m0-reports/$f" "test-results/device-info/$f" || true
+          done
+          adb logcat -d -s M0DeviceInfo:I '*:S' > test-results/m0-device-info-logcat.txt || true
+          if [ -f emulator.log ]; then cp emulator.log test-results/; fi
+          adb logcat -d -t 12000 > test-results/logcat-tail.txt || true
+
+      - name: Upload test logs and device info
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m0-test-results-${{ matrix.name }}
+          path: test-results
+          retention-days: 14

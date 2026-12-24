@@ -136,8 +136,13 @@ jobs:
 
       - name: Enable KVM and install emulator system image
         run: |
-          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_HOME}"
+          if [ -z "$ANDROID_HOME" ] || [ ! -d "$ANDROID_HOME" ]; then
+            ANDROID_HOME=/usr/local/lib/android/sdk
+          fi
           echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/emulator" >> "$GITHUB_PATH"
           SDKMANAGER="$(command -v sdkmanager || ls -1 "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | tail -n 1)"
           AVDMANAGER="$(command -v avdmanager || ls -1 "$ANDROID_HOME"/cmdline-tools/*/bin/avdmanager | tail -n 1)"
           echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
@@ -149,10 +154,13 @@ jobs:
           ls -l /dev/kvm || true
           yes | "$SDKMANAGER" --licenses > /dev/null || true
           "$SDKMANAGER" "platform-tools" "platforms;android-35" "emulator" "${{ matrix.sdk }}"
-          echo "yes" | "$AVDMANAGER" create avd --force -n m0test -k "${{ matrix.sdk }}" -d "pixel_6" || \
-            echo "no" | "$AVDMANAGER" create avd --force -n m0test -k "${{ matrix.sdk }}"
-          echo "hw.keyboard=yes" >> "$HOME/.android/avd/m0test.avd/config.ini"
-          echo "disk.dataPartition.size=4096M" >> "$HOME/.android/avd/m0test.avd/config.ini"
+          mkdir -p "$PWD/avd"
+          echo "no" | "$AVDMANAGER" create avd --force -n m0test -k "${{ matrix.sdk }}" -d "pixel_6" -p "$PWD/avd/m0test.avd" || \
+            echo "no" | "$AVDMANAGER" create avd --force -n m0test -k "${{ matrix.sdk }}" -p "$PWD/avd/m0test.avd"
+          ls -la "$PWD/avd/m0test.avd"
+          echo "hw.keyboard=yes" >> "$PWD/avd/m0test.avd/config.ini"
+          echo "disk.dataPartition.size=4096M" >> "$PWD/avd/m0test.avd/config.ini"
+          echo "ANDROID_AVD_HOME=$PWD/avd" >> "$GITHUB_ENV"
 
       - name: Download prebuilt release APKs
         uses: actions/download-artifact@v4
@@ -167,7 +175,10 @@ jobs:
           SUITE: ${{ matrix.suite }}
         run: |
           mkdir -p test-results
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export ANDROID_AVD_HOME="$PWD/avd"
           export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          which adb emulator
           EMULATOR="$ANDROID_HOME/emulator/emulator"
           "$EMULATOR" -avd m0test -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader_indirect -accel on -wipe-data > emulator.log 2>&1 &
           EMU_PID=$!
@@ -178,11 +189,12 @@ jobs:
       - name: Collect device info JSON reports
         if: always()
         run: |
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
           mkdir -p test-results/device-info
           # Test APK writes its JSON report to /sdcard/Android/data/dev.m0browser.test/files/m0-reports
           # (test APK owns that directory even though the target app is non-debuggable).
           mkdir -p test-results/device-info
-          adb shell "run-as dev.m0browser.test ls -1 files/m0-reports 2>/dev/null" > /dev/null || true
           FILES=$(adb shell "ls -1 /sdcard/Android/data/dev.m0browser.test/files/m0-reports/ 2>/dev/null" | tr -d '\r' || true)
           echo "$FILES" > test-results/device-files.txt
           for f in $FILES; do
