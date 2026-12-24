@@ -6,6 +6,8 @@ set -euo pipefail
 SUITE="${SUITE:-full}"
 EXPECT_ABI="${EXPECT_ABI:-x86_64}"
 EXPECT_PAGE_SIZE="${EXPECT_PAGE_SIZE:-4096}"
+ROOT_DIR="${GITHUB_WORKSPACE:-$PWD}"
+cd "$ROOT_DIR"
 mkdir -p test-results
 
 PKG="dev.m0browser.test/androidx.test.runner.AndroidJUnitRunner"

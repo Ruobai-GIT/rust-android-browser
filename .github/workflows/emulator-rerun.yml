@@ -66,6 +66,7 @@ jobs:
       - name: Run instrumented tests on emulator
         uses: reactivecircus/android-emulator-runner@v2.38.0
         with:
+          working-directory: ${{ github.workspace }}
           api-level: ${{ matrix.api_level }}
           target: ${{ matrix.target }}
           arch: ${{ matrix.abi }}
@@ -76,7 +77,7 @@ jobs:
           emulator-boot-timeout: 420
           emulator-options: -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader_indirect -accel on
           disable-animations: true
-          script: bash scripts/run_emulator_suite.sh
+          script: bash ${{ github.workspace }}/scripts/run_emulator_suite.sh
         env:
           EXPECT_ABI: ${{ matrix.abi }}
           EXPECT_PAGE_SIZE: ${{ matrix.expect_page_size }}
