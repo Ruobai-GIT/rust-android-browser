@@ -1,0 +1,101 @@
+package dev.m0browser
+
+import android.app.Application
+import android.os.Handler
+import android.os.Looper
+import android.webkit.WebView
+import dev.m0browser.browser.ProfileController
+import dev.m0browser.browser.core.BrowserBridge
+import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+
+class M0Application : Application() {
+    @Volatile
+    var pendingActivity: MainActivity? = null
+
+    @Volatile
+    var profileControllerOverride: ProfileController? = null
+
+    lateinit var profileController: ProfileController
+        private set
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val bridgeExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "browser-db-io").apply { isDaemon = true }
+    }
+    private val bridgeLock = Any()
+    private var sharedBridge: BrowserBridge? = null
+    private val bridgeListeners = mutableListOf<(BrowserBridge) -> Unit>()
+
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+        // Multi-profile startup cleanup runs on the main thread before any new private WebView.
+        mainHandler.post {
+            ensureProfileController().cleanupOrphanedProfilesOnStartup()
+        }
+        WebView.setWebContentsDebuggingEnabled(false)
+    }
+
+    fun ensureProfileController(): ProfileController {
+        profileControllerOverride?.let { return it }
+        if (!::profileController.isInitialized) {
+            synchronized(this) {
+                if (!::profileController.isInitialized) {
+                    profileController = ProfileController.createForApp(this)
+                }
+            }
+        }
+        return profileController
+    }
+
+    fun getBrowserBridge(onReady: (BrowserBridge) -> Unit) {
+        synchronized(bridgeLock) {
+            val existing = sharedBridge
+            if (existing != null) {
+                mainHandler.post { onReady(existing) }
+                return
+            }
+            bridgeListeners.add(onReady)
+            bridgeExecutor.execute {
+                val b = synchronized(bridgeLock) {
+                    sharedBridge ?: BrowserBridge(File(filesDir, "browser.db").absolutePath).also {
+                        sharedBridge = it
+                    }
+                }
+                val callbacks: List<(BrowserBridge) -> Unit>
+                synchronized(bridgeLock) {
+                    callbacks = bridgeListeners.toList()
+                    bridgeListeners.clear()
+                }
+                mainHandler.post {
+                    for (cb in callbacks) {
+                        cb(b)
+                    }
+                }
+            }
+        }
+    }
+
+    fun getBrowserBridgeBlocking(timeoutMs: Long = 20_000L): BrowserBridge {
+        val ref = AtomicReference<BrowserBridge>()
+        val latch = CountDownLatch(1)
+        getBrowserBridge { b ->
+            ref.set(b)
+            latch.countDown()
+        }
+        if (!latch.await(timeoutMs, TimeUnit.MILLISECONDS)) {
+            throw IllegalStateException("BrowserBridge init timed out")
+        }
+        return ref.get() ?: throw IllegalStateException("BrowserBridge init failed")
+    }
+
+    companion object {
+        @Volatile
+        var instance: M0Application? = null
+            private set
+    }
+}

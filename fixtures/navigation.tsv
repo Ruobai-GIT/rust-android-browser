@@ -1,0 +1,32 @@
+# Shared navigation and input fixtures for Rust and Android (loaded via UniFFI).
+# Columns: case_id\tsource\tengine\tinput\texpected_action\texpected_detail
+# Actions: load | search | noop | reject. Detail: URL (load/search) or reject reason (reject).
+# Input escapes: literal backslash-n and backslash-t represent control characters; backslash-backslash is a literal backslash.
+domain_path_defaults_https	address_bar	duckduckgo	example.org/a	load	https://example.org/a
+chinese_query_searches_once	address_bar	duckduckgo	安卓 Rust 浏览器	search	https://duckduckgo.com/?q=%E5%AE%89%E5%8D%93%20Rust%20%E6%B5%8F%E8%A7%88%E5%99%A8
+explicit_google_search	address_bar	google	安卓 Rust 浏览器	search	https://www.google.com/search?q=%E5%AE%89%E5%8D%93%20Rust%20%E6%B5%8F%E8%A7%88%E5%99%A8
+javascript_never_searches	address_bar	duckduckgo	javascript:alert(1)	reject	unsupported_scheme
+credentials_rejected	address_bar	duckduckgo	https://user:pass@example.org/	reject	embedded_credentials
+external_content_uri_rejected	external_view	duckduckgo	content://example/doc/1	reject	unsupported_scheme
+external_file_uri_rejected	external_view	duckduckgo	file:///sdcard/secret.txt	reject	unsupported_scheme
+external_intent_uri_rejected	external_view	duckduckgo	intent://scan/#Intent;scheme=zxing;end	reject	unsupported_scheme
+external_tel_rejected	external_view	duckduckgo	tel:10086	reject	unsupported_scheme
+external_never_searches	external_view	duckduckgo	安卓 浏览器	reject	not_web_url
+external_https_accepted	external_view	duckduckgo	https://example.org/shared	load	https://example.org/shared
+http_explicit_is_insecure_load	address_bar	duckduckgo	http://example.org/a	load	http://example.org/a
+http_port_invalid_rejected	address_bar	duckduckgo	http://example.org:99999/	reject	invalid_url
+http_non_numeric_port_rejected	address_bar	duckduckgo	http://example.org:abc/	reject	invalid_url
+control_char_newline_rejected	address_bar	duckduckgo	https://example.org/\n/admin	reject	control_characters
+control_char_tab_in_url_rejected	address_bar	duckduckgo	https://exa\tmple.org/	reject	control_characters
+blank_input_is_noop	address_bar	duckduckgo	   	noop	-
+bookmark_https_accepted	bookmark	duckduckgo	https://example.org/path	load	https://example.org/path
+restore_http_accepted_with_flag	restore	duckduckgo	http://example.org/	load	http://example.org/
+restore_credentials_rejected	restore	duckduckgo	https://u:p@example.org/	reject	embedded_credentials
+localhost_port_https_default	address_bar	duckduckgo	localhost:8080/status	load	https://localhost:8080/status
+ip_host_with_port_defaults_https	address_bar	duckduckgo	192.168.1.20:8080/path	load	https://192.168.1.20:8080/path
+tel_scheme_in_address_bar_rejected	address_bar	duckduckgo	tel:10086	reject	unsupported_scheme
+ftp_scheme_rejected_not_searched	address_bar	duckduckgo	ftp://example.org/pub	reject	unsupported_scheme
+data_scheme_rejected	address_bar	duckduckgo	data:text/html,hello	reject	unsupported_scheme
+about_scheme_rejected	address_bar	duckduckgo	about:blank	reject	unsupported_scheme
+blob_scheme_rejected	address_bar	duckduckgo	blob:https://example.org/uuid	reject	unsupported_scheme
+mailto_external_rejected	external_view	duckduckgo	mailto:test@example.org	reject	unsupported_scheme

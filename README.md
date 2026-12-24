@@ -1,0 +1,127 @@
+# Rust Android 浏览器 · M0 技术验证原型
+
+本仓库是《Rust Android 浏览器方案（v0.2）》的 **M0 技术验证原型**，重点验证方案第 10 节要求的 M0 放行项：
+
+- **T03**：普通窗口与无痕窗口在同一站点上的 Cookie、localStorage、IndexedDB、Cache API 四通道隔离。
+- **T04**：无痕会话中杀进程后的冷启动孤儿配置清理、删除失败排队重试且旧名称永不复用、缺少 `MULTI_PROFILE` 时拒绝无痕但保留普通浏览与默认 Cookie。
+- **T10**：在 **R8 混淆、非 debuggable** 的 Release APK 上加载 Rust 原生库、完成 UniFFI/JNA 往返、SQLite 持久化读写，并验证 `arm64-v8a` 与 `x86_64` 两种 ABI 的 **16 KB 内存页兼容**。
+
+同时覆盖了方案中的部分 M1/M2 前置项（T01/T02 视图预算与渲染进程恢复、T05 修订号/代次/关闭标签防迟到写入、T06 文件选择回调单次完成与上下文校验、T07 跨语言导航与历史记录规则、T08 数据库迁移备份/幂等书签/磁盘满与事务失败可见）。**T09（下载与运行时媒体权限）和 T11（内容过滤）不在 M0 范围内。**
+
+## 工程结构
+
+```
+.
+├── rust/
+│   ├── browser-core/        # URL/输入解析策略、标签状态机、视图预算、安全恢复策略（纯 Rust，可在 host 单测）
+│   ├── storage/             # rusqlite 存储层：schema v2、迁移前一致性备份、epoch/revision 保护、分页与清理事务
+│   ├── android-bridge/      # UniFFI 0.29 导出对象 BrowserBridge（cdylib + rlib）
+│   └── uniffi-bindgen/      # 调用 uniffi_bindgen 生成 Kotlin 绑定的 host 工具
+├── fixtures/
+│   └── navigation.tsv       # Rust 与 Kotlin 共享的 URL 解析样本（避免两端规则漂移）
+├── scripts/
+│   ├── check_alignment.py   # 检查 APK 内所有 .so 的 ELF PT_LOAD p_align 和 ZIP 16KB 对齐
+│   └── run_emulator_suite.sh# CI 模拟器验收脚本（按套件运行 am instrument）
+├── android-app/             # Compose + AndroidX WebKit 1.16 + JNA 5.17 的 Android 宿主与仪器测试
+└── .github/workflows/m0.yml # GitHub Actions：Rust 测试、Release 构建、三矩阵模拟器验收
+```
+
+## 关键设计点
+
+### 1. 普通 / 无痕 Profile 隔离
+
+- 普通标签使用 WebView 默认 Profile；无痕标签在 `new WebView(context)` 之后、**任何 `settings` / `WebViewClient` / `loadUrl` 之前**立即调用 `WebViewCompat.setProfile(webView, session.profileName)`。
+- 无痕 Profile 名称严格匹配 `private_<uuid4>`，同一无痕会话内的标签共享一个 Profile，跨会话使用全新名称。
+- `ProfileStore.deleteProfile(name)` 只接受 `true`（已提交删除，异步落盘）或 `false`（名称不存在）作为终态；**绝不声称物理擦除磁盘**，UI 文案如实区分“已提交清理”和“已不存在”。
+- 清理路径只调用 `ProfileStore.getAllProfileNames()` 与 `deleteProfile(name)`，**绝不调用 `getProfile()` / `getOrCreateProfile()`**，避免把待删除的 Profile 重新加载进内存导致删除失败。
+- 删不掉的名称持久化在 SharedPreferences 和 `filesDir/pending_profile_cleanup.txt` 中，启动时和新会话创建前重试；连续失败达到 3 次暂停新无痕会话并提示更新系统 WebView，普通浏览不受影响。
+
+### 2. 状态与存储一致性
+
+- Rust `TabStateMachine` 为每次导航分配单调递增 `nav_seq`，视图绑定包含 `(tab_id, view_id, nav_seq)`；过期回调与过期视图绑定一律忽略。
+- 重定向在同一 `nav_seq` 内归并，访问历史只记录最终可见确认页一次；子资源 404 忽略，主框架错误、HTTP 404 与 SSL 错误（强制 `handler.cancel()`）不写入历史。
+- 只有普通标签写入 SQLite；`clearData` 在事务内递增 `epoch`，清除后迟到的旧 `epoch` 写入被拒绝；已关闭标签只走 `UPDATE` 不会“复活”；迁移前用 SQLite Online Backup API 生成 `.pre-migration.bak`。
+- 自动恢复只针对无 userinfo、无 query/fragment 的简单 `https` URL；后台标签超出常驻视图预算（默认 3 个，低内存 1 个）时销毁视图并保留占位元数据。
+
+### 3. 16 KB 页与隐私底线
+
+- 使用 NDK `28.2.13676358` 交叉编译 `arm64-v8a` 和 `x86_64`，Release 开启 `isMinifyEnabled = true`、`isShrinkResources = true`、`isDebuggable = false`。
+- `packaging.jniLibs.useLegacyPackaging = false`：`.so` 在 APK 内不压缩并按页对齐；`scripts/check_alignment.py` 同时检查 ELF `PT_LOAD` `p_align >= 16384`、偏移同余和 ZIP local header 数据偏移 16384 对齐。
+- JNA `5.17.0` AAR 自带的 `libjnidispatch.so` 同样满足 16KB `PT_LOAD` 对齐。
+- 使用系统 `WebView` 绘制渲染：进入无痕或存在可见无痕视图时设置窗口 `FLAG_SECURE`，防止系统最近任务列表截屏泄露，返回普通浏览后清除。
+- `allowBackup="false"`，`backup_rules.xml` 与 `data_extraction_rules.xml` 全量排除；`usesCleartextTraffic="false"`，用户显式输入 http 地址时在状态栏提示明文连接风险；地址栏不使用 `rememberSaveable` 持久化用户正在输入的内容。
+
+## 本地构建
+
+### 环境依赖
+
+- JDK 17 或 21（本项目本机用 JDK 21 验证）
+- Android SDK Platform 35、Build-Tools 35.0.0、NDK `28.2.13676358`、Command-line tools
+- Rust `1.100.1`（见 `rust-toolchain.toml`），并安装目标：
+  ```bash
+  rustup target add aarch64-linux-android x86_64-linux-android --toolchain 1.100.1
+  ```
+- `cargo-ndk` **4.1.2**
+
+> **`cargo-ndk 4.1.2` 参数勘误**：方案文档中写的 `cargo ndk -p 29` 在 `cargo-ndk 4.1.2` 中 `-p` 是 Cargo 的 `--package` 短参数（会报 `error: unknown package: 29`）。指定 Android API level 必须使用 **`-P` / `--platform 29`**。本工程 `build.gradle.kts` 已使用 `--platform 29`。
+
+### 构建命令
+
+配置 `ANDROID_HOME`（或项目根目录 `local.properties` 中的 `sdk.dir`）后：
+
+```bash
+# Rust host 单元与验收测试（Linux/macOS/Windows host 均可直接跑）
+cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
+
+# 打包混淆 Release 与测试 APK（会自动交叉编译双 ABI .so、生成 UniFFI Kotlin 绑定并同步 fixtures）
+./gradlew :android-app:assembleRelease :android-app:assembleReleaseAndroidTest
+
+# 16KB 对齐静态验证
+python3 scripts/check_alignment.py --apk android-app/build/outputs/apk/release/android-app-release.apk
+"$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 android-app/build/outputs/apk/release/android-app-release.apk
+```
+
+生成的 APK：
+
+- `android-app/build/outputs/apk/release/android-app-release.apk`（R8 混淆、非 debuggable；原型为方便安装测试使用 debug keystore 签名，正式发布需替换为正式签名配置）
+- `android-app/build/outputs/apk/androidTest/release/android-app-release-androidTest.apk`
+
+### 在已连接的模拟器/真机上运行验收
+
+```bash
+adb install -r -t android-app/build/outputs/apk/release/android-app-release.apk
+adb install -r -t android-app/build/outputs/apk/androidTest/release/android-app-release-androidTest.apk
+mkdir -p apks
+cp android-app/build/outputs/apk/release/android-app-release.apk apks/
+cp android-app/build/outputs/apk/androidTest/release/android-app-release-androidTest.apk apks/
+SUITE=full EXPECT_ABI=x86_64 EXPECT_PAGE_SIZE=4096 bash scripts/run_emulator_suite.sh
+```
+
+`SUITE` 取值：
+
+- `full`：T10、T05/T06/T07/T08、T03 真实多 Profile 隔离、T04 模拟分支、T01/T02、T04 真杀进程两阶段冷启动验证。
+- `ps16k`：在 16KB 页模拟器上验证 T10（`expectPageSize=16384`）、基础规则与 T03/T04 隔离分支。
+- `api29`：在 Android 10（默认 WebView 无 `MULTI_PROFILE`）上验证缺能力时的拒绝分支与模拟分支。
+
+## GitHub Actions 覆盖矩阵
+
+工作流 `.github/workflows/m0.yml` 包含三个 Job：
+
+1. `rust-tests`：Ubuntu host 上运行 `cargo test --locked --workspace` 和 `cargo clippy -D warnings`。
+2. `build-release`：安装 NDK 28.2 与 `cargo-ndk` 4.1.2，构建 `arm64-v8a` + `x86_64` 双 ABI 混淆 Release 和测试 APK，执行 ELF 16KB + `zipalign -P 16` 检查，上传 APK 与对齐报告（Artifact `m0-apks`）。
+3. `emulator-tests`：依赖构建产物，在三个并行模拟器矩阵上安装并实测，上传测试日志、logcat 与设备信息 JSON（`m0-test-results-<matrix>`）：
+
+| 矩阵 | 系统镜像 | 预期 ABI / 页大小 | 重点验证 |
+|---|---|---|---|
+| `api35_x86_64_full_suite` | Android 15 `google_apis;x86_64` | `x86_64` / 4096 B | 全套 T10、T03、T04（含真杀进程冷启动）、T01/T02、T05–T08 |
+| `api35_x86_64_ps16k` | Android 15 `google_apis_ps16k;x86_64` | `x86_64` / 16384 B | T10 在 16KB 页运行时实际加载原生库并断言 `sysconf(_SC_PAGESIZE)==16384`，以及 T03/T04 隔离 |
+| `api29_x86_64_no_multi_profile` | Android 10 `google_apis;x86_64` | `x86_64` / 4096 B | 旧系统/缺 `MULTI_PROFILE` 下的无痕拒绝与普通浏览保留，以及确定性模拟分支 |
+
+## 已知限制与后续真机验证
+
+1. **ABI 运行覆盖**：CI Linux 模拟器全部为 `x86_64`；`arm64-v8a` 已完成交叉编译、ELF 16KB 对齐与双 ABI 打包验证，但尚未在 `arm64` 硬件或模拟器上实际运行。方案 T10 要求的“两种 ABI 均运行”仍需补充 `arm64-v8a` 真机或 Apple Silicon runner（`macos-14`）上的运行记录。
+2. **WebView 提供程序差异**：模拟器 `google_apis` 镜像自带的 Chromium WebView 版本固定；国内厂商 WebView（部分修改过 `ProfileStore` 或仍不支持 `MULTI_PROFILE`）行为可能不同，必须按方案要求在 Pixel 与至少一款国产真机上复测 T03/T04。
+3. **异步落盘非物理擦除**：`deleteProfile` 返回 `true` 仅代表删除请求被接受，磁盘残留清理由 WebView/Chromium 异步完成；原型文案与状态机均不承诺即时物理擦除。
+4. **杀进程测试边界**：T04 Phase 1 通过 `Process.killProcess(myPid())` 自杀模拟应用进程死亡（非整机断电）；杀进程前显式 `CookieManager.flush()` 确保普通窗口已确认 Cookie 持久化。
+5. **M1/M2 未完成功能**：下载管理（T09）、多窗口/分屏旋转下 TalkBack 完整遍历（T12）、内容拦截（T11）尚未实现。

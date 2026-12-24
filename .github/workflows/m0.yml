@@ -1,0 +1,197 @@
+name: M0 Build and Acceptance
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: m0-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  rust-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: clippy
+
+      - name: Run Rust unit and acceptance tests (T01/T02 policy, T05, T07, T08)
+        run: cargo test --locked --workspace --verbose
+
+      - name: Run Rust clippy on host crates
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+  build-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Install cargo-ndk 4.1.2 (prebuilt binary)
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -L --retry 3 https://github.com/bbqsrc/cargo-ndk/releases/download/v4.1.2/cargo-ndk-x86_64-unknown-linux-gnu-v4.1.2.tgz \
+            -o /tmp/cargo-ndk.tgz
+          tar -xzf /tmp/cargo-ndk.tgz -C /tmp
+          cp /tmp/cargo-ndk-x86_64-unknown-linux-gnu-v4.1.2/cargo-ndk "$HOME/.local/bin/cargo-ndk"
+          chmod +x "$HOME/.local/bin/cargo-ndk"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          cargo ndk --version
+
+      - name: Setup Android SDK 35 and NDK 28.2.13676358
+        uses: android-actions/setup-android@v3
+
+      - name: Install platform, build-tools and NDK
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358" "cmdline-tools;latest"
+
+      - name: Setup Gradle 8.13
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.13"
+          cache-read-only: false
+
+      - name: Build minified release APK and release androidTest APK
+        run: |
+          gradle --no-daemon --console=plain --stacktrace :android-app:assembleRelease :android-app:assembleReleaseAndroidTest
+          ls -l android-app/build/outputs/apk/release/ android-app/build/outputs/apk/androidTest/release/
+
+      - name: Verify 16KB ELF PT_LOAD and APK 16KB zip alignment (Python + zipalign)
+        run: |
+          mkdir -p artifacts
+          python3 scripts/check_alignment.py \
+            --apk android-app/build/outputs/apk/release/android-app-release.apk \
+            --report artifacts/alignment-release.json
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 \
+            android-app/build/outputs/apk/release/android-app-release.apk > artifacts/zipalign-release.txt
+          tail -n 5 artifacts/zipalign-release.txt
+          python3 scripts/check_alignment.py \
+            --apk android-app/build/outputs/apk/androidTest/release/android-app-release-androidTest.apk \
+            --report artifacts/alignment-test.json || true
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging \
+            android-app/build/outputs/apk/release/android-app-release.apk | head -n 10 | tee artifacts/aapt-badging.txt
+
+      - name: Upload release APKs and alignment report
+        uses: actions/upload-artifact@v4
+        with:
+          name: m0-apks
+          path: |
+            android-app/build/outputs/apk/release/android-app-release.apk
+            android-app/build/outputs/apk/androidTest/release/android-app-release-androidTest.apk
+            artifacts/alignment-release.json
+          retention-days: 14
+
+  emulator-tests:
+    needs: build-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: api35_x86_64_full_suite
+            sdk: "system-images;android-35;google_apis;x86_64"
+            abi: x86_64
+            expect_page_size: 4096
+            suite: full
+          - name: api35_x86_64_ps16k
+            sdk: "system-images;android-35;google_apis_ps16k;x86_64"
+            abi: x86_64
+            expect_page_size: 16384
+            suite: ps16k
+          - name: api29_x86_64_no_multi_profile
+            sdk: "system-images;android-29;google_apis;x86_64"
+            abi: x86_64
+            expect_page_size: 4096
+            suite: api29
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Enable KVM and install emulator system image
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="666"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger
+          sudo chmod 666 /dev/kvm || true
+          ls -l /dev/kvm || true
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platform-tools" "platforms;android-35" "emulator" "cmdline-tools;latest" "${{ matrix.sdk }}"
+          echo "yes" | avdmanager create avd --force -n m0test -k "${{ matrix.sdk }}" -d "pixel_6" || \
+            echo "no" | avdmanager create avd --force -n m0test -k "${{ matrix.sdk }}"
+          echo "hw.keyboard=yes" >> "$HOME/.android/avd/m0test.avd/config.ini"
+          echo "disk.dataPartition.size=4096M" >> "$HOME/.android/avd/m0test.avd/config.ini"
+
+      - name: Download prebuilt release APKs
+        uses: actions/download-artifact@v4
+        with:
+          name: m0-apks
+          path: apks
+
+      - name: Boot emulator and run acceptance tests
+        env:
+          EXPECT_ABI: ${{ matrix.abi }}
+          EXPECT_PAGE_SIZE: ${{ matrix.expect_page_size }}
+          SUITE: ${{ matrix.suite }}
+        run: |
+          mkdir -p test-results
+          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          EMULATOR="$ANDROID_HOME/emulator/emulator"
+          "$EMULATOR" -avd m0test -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader_indirect -accel on -wipe-data > emulator.log 2>&1 &
+          EMU_PID=$!
+          trap 'kill $EMU_PID 2>/dev/null || true' EXIT
+          adb devices
+          bash scripts/run_emulator_suite.sh
+
+      - name: Collect device info JSON reports
+        if: always()
+        run: |
+          mkdir -p test-results/device-info
+          # Test APK writes its JSON report to /sdcard/Android/data/dev.m0browser.test/files/m0-reports
+          # (test APK owns that directory even though the target app is non-debuggable).
+          mkdir -p test-results/device-info
+          adb shell "run-as dev.m0browser.test ls -1 files/m0-reports 2>/dev/null" > /dev/null || true
+          FILES=$(adb shell "ls -1 /sdcard/Android/data/dev.m0browser.test/files/m0-reports/ 2>/dev/null" | tr -d '\r' || true)
+          echo "$FILES" > test-results/device-files.txt
+          for f in $FILES; do
+            adb pull "/sdcard/Android/data/dev.m0browser.test/files/m0-reports/$f" "test-results/device-info/$f" || true
+          done
+          # Also extract logcat M0DeviceInfo lines as fallback.
+          adb logcat -d -s M0DeviceInfo:I '*:S' > test-results/m0-device-info-logcat.txt || true
+          if [ -f emulator.log ]; then cp emulator.log test-results/; fi
+          adb logcat -d -t 8000 > test-results/logcat-tail.txt || true
+
+      - name: Upload test logs and device info
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m0-test-results-${{ matrix.name }}
+          path: test-results
+          retention-days: 14

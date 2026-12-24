@@ -1,0 +1,12 @@
+/target/
+.gradle/
+**/build/
+local.properties
+.idea/
+*.iml
+.kotlin/
+android-app/src/main/generated/
+android-app/src/main/jniLibs/
+/reports/
+__pycache__/
+*.pyc

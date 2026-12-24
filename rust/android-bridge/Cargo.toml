@@ -1,0 +1,18 @@
+[package]
+name = "android-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "browser_bridge"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+browser-core = { path = "../browser-core" }
+browser-storage = { path = "../storage" }
+uniffi.workspace = true
+tempfile = "3"
+
+
+
