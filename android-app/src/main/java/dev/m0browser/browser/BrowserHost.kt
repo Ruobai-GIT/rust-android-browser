@@ -52,7 +52,13 @@ class BrowserHost(
         val webView: WebView,
         var profileName: String? = null,
         var sessionId: String? = null,
+        // Last COMMITTED top-level document URL (only advanced on commit/finish, never on an
+        // uncommitted load start). Used for HTTPS->HTTP downgrade warnings AND file-chooser topOrigin,
+        // so a pending or SSL-blocked navigation can never spoof the displayed document's origin.
         var lastTopUrl: String = "",
+        // Snapshot of lastTopUrl at the start of the current navigation round (used to preserve
+        // HTTPS->HTTP downgrade warning across onPageStarted / onPageCommitVisible / onPageFinished).
+        var navStartTopUrl: String = "",
         var destroyed: Boolean = false,
         val redirectUrls: MutableSet<String> = mutableSetOf(),
         var lastManualError: String? = null,
@@ -320,8 +326,8 @@ class BrowserHost(
                 inst.binding = newBinding
                 inst.redirectUrls.clear()
                 inst.callbackTracker.onBeginNavigation(url, newBinding.navSeq.toLong())
-                inst.lastTopUrl = url
                 inst.lastManualError = null
+                inst.navStartTopUrl = inst.lastTopUrl
                 lastSelectedLoadStartedMs = System.currentTimeMillis()
                 lastSelectedFirstPaintMs = null
                 if (bridge.snapshot().selectedTabId != tabId) {
@@ -523,7 +529,6 @@ class BrowserHost(
                     val nb = bridge.beginNavigation(inst.binding, resolvedUrl, "duckduckgo", "restore", resolvedUrl)
                     inst.binding = nb
                     inst.callbackTracker.onBeginNavigation(resolvedUrl, nb.navSeq.toLong())
-                    inst.lastTopUrl = resolvedUrl
                     lastSelectedLoadStartedMs = System.currentTimeMillis()
                     lastSelectedFirstPaintMs = null
                     webView.loadUrl(resolvedUrl)
@@ -588,6 +593,17 @@ class BrowserHost(
 
         webView.webViewClient = M0WebViewClient(tab.tabId)
         webView.webChromeClient = M0WebChromeClient(tab.tabId)
+        // Downloads are disabled in M0: never auto-save to public storage and never auto-launch
+        // external download handlers without explicit user confirmation (network security audit).
+        webView.setDownloadListener { url, _, _, mimetype, _ ->
+            val scheme = NavigationSecurityPolicy.schemeOf(url)
+            lastStatusMessage = if (scheme != "http" && scheme != "https") {
+                "已拦截非 HTTP/HTTPS 下载请求"
+            } else {
+                "已阻止自动下载文件（${mimetype ?: "未知类型"}）：M0 暂不启用下载功能"
+            }
+            emitState(lastStatusMessage)
+        }
     }
 
     private inner class M0WebViewClient(private val expectedTabId: String) : WebViewClient() {
@@ -623,8 +639,8 @@ class BrowserHost(
             if (request.isRedirect) {
                 inst.redirectUrls.add(target)
                 inst.callbackTracker.onRedirectUrl(target)
-                if (NavigationSecurityPolicy.isHttp(target) && NavigationSecurityPolicy.isHttps(inst.lastTopUrl)) {
-                    emitState(NavigationSecurityPolicy.statusForNavigation(target, inst.lastTopUrl, downgradeFromHttps = true))
+                    if (NavigationSecurityPolicy.isHttp(target) && NavigationSecurityPolicy.isHttps(inst.navStartTopUrl.ifBlank { inst.lastTopUrl })) {
+                        emitState(NavigationSecurityPolicy.statusForNavigation(target, inst.navStartTopUrl.ifBlank { inst.lastTopUrl }, downgradeFromHttps = true))
                 }
                 return false
             }
@@ -633,10 +649,10 @@ class BrowserHost(
                 inst.binding = nb
                 inst.callbackTracker.onBeginNavigation(target, nb.navSeq.toLong())
                 inst.redirectUrls.clear()
-                inst.lastTopUrl = target
                 inst.lastManualError = null
+                    inst.navStartTopUrl = inst.lastTopUrl
                 cancelPendingFileChooser()
-                emitState(NavigationSecurityPolicy.statusForNavigation(target, null))
+                    emitState(NavigationSecurityPolicy.statusForNavigation(target, inst.navStartTopUrl))
                 false
             } catch (_: Throwable) {
                 true
@@ -659,6 +675,7 @@ class BrowserHost(
                     val nb = bridge.beginNavigation(inst.binding, url, "duckduckgo", "restore", url)
                     inst.binding = nb
                     inst.callbackTracker.onImplicitLoadStarting(url, nb.navSeq.toLong())
+                        inst.navStartTopUrl = inst.lastTopUrl
                 } catch (_: Throwable) {
                     return
                 }
@@ -676,7 +693,9 @@ class BrowserHost(
                 }
                 inst.lastManualError = null
                 inst.sslErrorPending = false
-                val prevTop = inst.lastTopUrl.takeIf { NavigationSecurityPolicy.isHttps(it) || NavigationSecurityPolicy.isHttp(it) }
+                val prevTop = (inst.navStartTopUrl.ifBlank { inst.lastTopUrl }).takeIf {
+                    NavigationSecurityPolicy.isHttps(it) || NavigationSecurityPolicy.isHttp(it)
+                }
                 emitState(NavigationSecurityPolicy.statusForNavigation(url, prevTop))
             } catch (_: BridgeException) {
             }
@@ -693,7 +712,7 @@ class BrowserHost(
                     inst.lastManualError = null
                     inst.sslErrorPending = false
                     lastSelectedFirstPaintMs = System.currentTimeMillis() - lastSelectedLoadStartedMs
-                    emitState(NavigationSecurityPolicy.statusForNavigation(delta.confirmedUrl.ifBlank { url }, null))
+                    emitState(NavigationSecurityPolicy.statusForNavigation(delta.confirmedUrl.ifBlank { url }, inst.navStartTopUrl))
                 }
             } catch (_: BridgeException) {
             }
@@ -712,7 +731,7 @@ class BrowserHost(
                     val statusText = if (delta.toastCode == "ssl_error_cancelled") {
                         "证书验证失败，已中止连接"
                     } else {
-                        NavigationSecurityPolicy.statusForNavigation(topUrl, null)
+                            NavigationSecurityPolicy.statusForNavigation(topUrl, inst.navStartTopUrl)
                     }
                     emitState(statusText)
                 }

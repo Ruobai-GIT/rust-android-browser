@@ -73,10 +73,15 @@ class NavigationCallbackTracker {
             // Unowned first start (e.g. restored state or back/forward without host loadUrl call).
             return StartDecision(dispatch = false, seq = activeSeq, isRedirect = false, needsImplicitBegin = true)
         }
-        // Second distinct start inside an already-started round without host beginNavigation:
-        // ambiguous concurrent navigation -> pass isRedirect=false to core so it marks the round ambiguous.
+        // A second distinct onPageStarted inside the SAME navigation round that is NOT a late callback from
+        // a previous round (previousRoundUrls handled above) is a server-side redirect hop that WebView
+        // did not surface through shouldOverrideUrlLoading (common on API 29 WebView 74 for 301/302, and
+        // for client-side Location.replace chains). Tag it isRedirect=true so Rust core chains it into
+        // known_urls, updates confirmed_url on commit, and keeps restore_url=None per §4.3.
         lastStartedUrl = url
-        return StartDecision(dispatch = true, seq = activeSeq, isRedirect = false)
+        pendingProgrammaticUrl = null
+        activeUrls.add(url)
+        return StartDecision(dispatch = true, seq = activeSeq, isRedirect = true)
     }
 
     /**
