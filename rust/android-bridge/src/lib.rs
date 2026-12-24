@@ -315,6 +315,24 @@ impl BrowserBridge {
         }
         if insert_if_missing {
             let pos = snap.ordinal.min(i64::MAX as u64) as i64;
+            let existing_rev = inner.storage.get_tab_revision(tab_id)?;
+            if let Some(db_rev) = existing_rev {
+                // Row already exists: never INSERT OR IGNORE (which would lose higher revisions
+                // or re-insert cleared rows); advance strictly beyond the persisted revision
+                // and synchronize core memory to the committed revision.
+                let next_rev = db_rev.max(snap.revision).saturating_add(1);
+                let updated = inner.storage.save_tab_snapshot(
+                    &snap.tab_id,
+                    next_rev,
+                    inner.epoch,
+                    snap.restore_url.as_deref(),
+                    &snap.title,
+                )?;
+                if updated {
+                    inner.core.sync_persisted_revision(tab_id, next_rev);
+                }
+                return Ok(updated);
+            }
             let inserted = inner.storage.insert_tab(
                 &snap.tab_id,
                 pos,
@@ -324,24 +342,43 @@ impl BrowserBridge {
                 inner.epoch,
             )?;
             if !inserted {
-                let updated = inner.storage.save_tab_snapshot(
-                    &snap.tab_id,
-                    snap.revision.saturating_add(1),
-                    inner.epoch,
-                    snap.restore_url.as_deref(),
-                    &snap.title,
-                )?;
-                return Ok(updated);
+                // Concurrent insert race fallback: row now exists, retry strictly above its revision.
+                if let Some(db_rev) = inner.storage.get_tab_revision(tab_id)? {
+                    let next_rev = db_rev.max(snap.revision).saturating_add(1);
+                    let updated = inner.storage.save_tab_snapshot(
+                        &snap.tab_id,
+                        next_rev,
+                        inner.epoch,
+                        snap.restore_url.as_deref(),
+                        &snap.title,
+                    )?;
+                    if updated {
+                        inner.core.sync_persisted_revision(tab_id, next_rev);
+                    }
+                    return Ok(updated);
+                }
+                return Ok(false);
             }
             return Ok(true);
         }
-        Ok(inner.storage.save_tab_snapshot(
+        // Explicit snapshot save (insert_if_missing = false) never resurrects a row that was
+        // deleted by close_tab or clear_data. If the row still exists, commit at a strictly new
+        // revision and sync core memory to match the committed revision.
+        let Some(db_rev) = inner.storage.get_tab_revision(tab_id)? else {
+            return Ok(false);
+        };
+        let next_rev = db_rev.max(snap.revision).saturating_add(1);
+        let updated = inner.storage.save_tab_snapshot(
             &snap.tab_id,
-            snap.revision,
+            next_rev,
             inner.epoch,
             snap.restore_url.as_deref(),
             &snap.title,
-        )?)
+        )?;
+        if updated {
+            inner.core.sync_persisted_revision(tab_id, next_rev);
+        }
+        Ok(updated)
     }
 
     fn apply_delta_locked(
@@ -855,6 +892,54 @@ impl BrowserBridge {
                 reason_code: Some(reason.code().to_string()),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_snapshot_saves_keep_memory_and_storage_revisions_consistent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bridge.db");
+        let bridge = BrowserBridge::new(path.to_str().unwrap().to_string()).unwrap();
+        let tab_id = bridge.open_tab(0, true).unwrap().selected_tab_id.unwrap();
+        let b0 = bridge.bind_view(tab_id.clone()).unwrap();
+        let url = "https://release.test/page".to_string();
+        let b2 = bridge
+            .begin_navigation(b0, url.clone(), "duckduckgo".into(), "address_bar".into(), Some(url.clone()))
+            .unwrap();
+        bridge.apply_page_event(b2.clone(), "page_started".into(), url.clone(), "".into(), 0, false).unwrap();
+        bridge.apply_page_event(b2.clone(), "page_commit_visible".into(), url.clone(), "".into(), 0, false).unwrap();
+        let fin = bridge.apply_page_event(b2, "page_finished".into(), url, "".into(), 0, false).unwrap();
+        assert_eq!(fin.persisted_visit_count, 1);
+
+        assert!(bridge.save_tab_snapshot_now(tab_id.clone()).unwrap());
+        assert!(bridge.save_tab_snapshot_now(tab_id.clone()).unwrap());
+        assert!(bridge.save_tab_snapshot_now(tab_id.clone()).unwrap());
+
+        // Reopen from disk: title and URL persist and revision continues without rollback.
+        drop(bridge);
+        let reopened = BrowserBridge::new(path.to_str().unwrap().to_string()).unwrap();
+        assert!(reopened.save_tab_snapshot_now(tab_id).unwrap());
+        assert_eq!(reopened.list_visits("release.test".into(), None, 10).unwrap().items.len(), 1);
+    }
+
+    #[test]
+    fn clear_history_preserves_open_tabs_and_clear_saved_tabs_never_resurrects() {
+        let bridge = BrowserBridge::create_in_memory().unwrap();
+        let tab_id = bridge.open_tab(0, true).unwrap().selected_tab_id.unwrap();
+        assert!(bridge.save_tab_snapshot_now(tab_id.clone()).unwrap());
+
+        // History-only clear bumps epoch; open tab must be re-persisted under new epoch.
+        let h = bridge.clear_data(0, false).unwrap();
+        assert!(h.open_normal_tabs_kept);
+        assert!(bridge.save_tab_snapshot_now(tab_id.clone()).unwrap());
+
+        // Saved-tabs clear closes normal tabs; subsequent save_snapshot_now must NOT resurrect.
+        bridge.clear_data(1, false).unwrap();
+        assert!(!bridge.save_tab_snapshot_now(tab_id).unwrap());
     }
 }
 

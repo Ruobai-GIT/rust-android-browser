@@ -258,6 +258,19 @@ impl Storage {
         Ok(n > 0)
     }
 
+    pub fn get_tab_revision(&self, id: &str) -> Result<Option<u64>, StorageError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT revision FROM normal_tab WHERE id = ?1")?;
+        let mut rows = stmt.query(params![id])?;
+        if let Some(row) = rows.next()? {
+            let rev: i64 = row.get(0)?;
+            Ok(Some(rev.max(0) as u64))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn delete_tab(&self, id: &str) -> Result<(), StorageError> {
         self.conn
             .execute("DELETE FROM normal_tab WHERE id = ?1", params![id])?;

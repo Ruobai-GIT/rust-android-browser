@@ -14,23 +14,35 @@ PKG="dev.m0browser.test/androidx.test.runner.AndroidJUnitRunner"
 BASE="dev.m0browser.test"
 
 ADB_BIN="${ADB:-adb}"
+
+# Cross-platform timeout wrapper (Ubuntu provides `timeout`; macOS runners need a Perl fallback).
+run_with_timeout() {
+  local secs="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$secs" "$@"
+  else
+    perl -e 'my $s = shift @ARGV; alarm $s; exec @ARGV or die $!;' "$secs" "$@"
+  fi
+}
+
 adb_cmd() {
-  timeout 60 "$ADB_BIN" "$@"
+  run_with_timeout 60 "$ADB_BIN" "$@"
 }
 
 collect_reports() {
   echo "=== Collecting device reports ==="
   mkdir -p test-results/device-info
-  timeout 30 "$ADB_BIN" logcat -d -s M0DeviceInfo:I '*:S' > test-results/m0-device-info-logcat.txt 2>/dev/null || true
-  timeout 40 "$ADB_BIN" logcat -d -t 15000 > test-results/logcat-tail.txt 2>/dev/null || true
-  timeout 20 "$ADB_BIN" shell "ps -A | grep m0browser" > test-results/processes.txt 2>/dev/null || true
+  run_with_timeout 30 "$ADB_BIN" logcat -d -s M0DeviceInfo:I '*:S' > test-results/m0-device-info-logcat.txt 2>/dev/null || true
+  run_with_timeout 40 "$ADB_BIN" logcat -d -t 15000 > test-results/logcat-tail.txt 2>/dev/null || true
+  run_with_timeout 20 "$ADB_BIN" shell "ps -A | grep m0browser" > test-results/processes.txt 2>/dev/null || true
   local files
-  files=$(timeout 20 "$ADB_BIN" shell "ls -1 /sdcard/Android/data/dev.m0browser.test/files/m0-reports/ 2>/dev/null" 2>/dev/null | tr -d '\r' || true)
+  files=$(run_with_timeout 20 "$ADB_BIN" shell "ls -1 /sdcard/Android/data/dev.m0browser.test/files/m0-reports/ 2>/dev/null" 2>/dev/null | tr -d '\r' || true)
   echo "$files" > test-results/device-files.txt
   for f in $files; do
-    timeout 15 "$ADB_BIN" pull "/sdcard/Android/data/dev.m0browser.test/files/m0-reports/$f" "test-results/device-info/$f" >/dev/null 2>&1 || true
+    run_with_timeout 15 "$ADB_BIN" pull "/sdcard/Android/data/dev.m0browser.test/files/m0-reports/$f" "test-results/device-info/$f" >/dev/null 2>&1 || true
   done
-  timeout 15 "$ADB_BIN" shell "dumpsys dropbox --print data_app_anr data_app_crash 2>/dev/null | tail -n 400" > test-results/dropbox-crashes.txt 2>/dev/null || true
+  run_with_timeout 15 "$ADB_BIN" shell "dumpsys dropbox --print data_app_anr data_app_crash 2>/dev/null | tail -n 400" > test-results/dropbox-crashes.txt 2>/dev/null || true
   python3 - <<'PY' || true
 import json, pathlib
 src = pathlib.Path("test-results/m0-device-info-logcat.txt")
@@ -56,7 +68,7 @@ PY
 trap collect_reports EXIT
 
 echo "=== Waiting for emulator (adb=$ADB_BIN) ==="
-timeout 120 "$ADB_BIN" wait-for-device
+run_with_timeout 120 "$ADB_BIN" wait-for-device
 for i in $(seq 1 180); do
   BOOT=$(adb_cmd shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)
   if [ "$BOOT" = "1" ]; then break; fi
@@ -118,6 +130,8 @@ adb_cmd shell am force-stop dev.m0browser.test || true
 "$ADB_BIN" logcat -c || true
 echo "=== APKs installed, starting instrumented tests ==="
 
+FAILURES=()
+
 run_class() {
   local cls="$1"
   shift
@@ -125,13 +139,15 @@ run_class() {
   echo "=== Running $cls $* ==="
   "$ADB_BIN" logcat -c || true
   set +e
-  timeout 300 "$ADB_BIN" shell am instrument -w -e class "$BASE.$cls" "$@" "$PKG" 2>&1 | tee "$log"
+  run_with_timeout 300 "$ADB_BIN" shell am instrument -w -e class "$BASE.$cls" "$@" "$PKG" 2>&1 | tee "$log"
   local rc=${PIPESTATUS[0]}
   set -e
   if [ "$rc" -ne 0 ] || ! grep -q "OK (" "$log"; then
     echo "FAILED class $cls (exit=$rc)"
-    timeout 20 "$ADB_BIN" logcat -d -t 600 AndroidRuntime:E ActivityManager:E libc:F DEBUG:F '*:S' | tee -a "$log" || true
-    return 1
+    run_with_timeout 20 "$ADB_BIN" logcat -d -t 600 AndroidRuntime:E ActivityManager:E libc:F DEBUG:F '*:S' | tee -a "$log" || true
+    FAILURES+=("class $cls (exit=$rc)")
+    "$ADB_BIN" shell am force-stop dev.m0browser || true
+    sleep 2
   fi
 }
 
@@ -141,41 +157,19 @@ run_method() {
   echo "=== Running $fq ==="
   "$ADB_BIN" logcat -c || true
   set +e
-  timeout 300 "$ADB_BIN" shell am instrument -w -e class "$BASE.$fq" "$PKG" 2>&1 | tee "$log"
+  run_with_timeout 300 "$ADB_BIN" shell am instrument -w -e class "$BASE.$fq" "$PKG" 2>&1 | tee "$log"
   local rc=${PIPESTATUS[0]}
   set -e
   if [ "$rc" -ne 0 ] || ! grep -q "OK (" "$log"; then
     echo "FAILED method $fq (exit=$rc)"
-    timeout 20 "$ADB_BIN" logcat -d -t 600 AndroidRuntime:E ActivityManager:E libc:F DEBUG:F '*:S' | tee -a "$log" || true
-    return 1
+    run_with_timeout 20 "$ADB_BIN" logcat -d -t 600 AndroidRuntime:E ActivityManager:E libc:F DEBUG:F '*:S' | tee -a "$log" || true
+    FAILURES+=("method $fq (exit=$rc)")
+    "$ADB_BIN" shell am force-stop dev.m0browser || true
+    sleep 2
   fi
 }
 
-# T10: minified, non-debuggable Release + JNA/UniFFI + SQLite + 16KB ELF + ABI/page-size check.
-run_class "BridgeReleaseTest" -e expectPageSize "$EXPECT_PAGE_SIZE" -e expectAbi "$EXPECT_ABI"
-
-# T05, T06, T07, T08 + shared navigation fixtures.
-run_class "StorageAndRulesTest"
-
-if [ "$SUITE" = "api29" ]; then
-  # On API 29 WebView typically lacks MULTI_PROFILE; PrivateIsolationTest auto-adapts to verify
-  # explicit private refusal + normal browsing unaffected, and we also run the real private test
-  # in case the system image ships a newer WebView supporting MULTI_PROFILE.
-  run_method "PrivateIsolationTest#t03_normal_privateA_sameRound_privateB_isolationMatrix"
-  run_method "PrivateLifecycleTest#t04_simulatedDeleteFailureQueuedRetriedAndNeverReused"
-  run_method "PrivateLifecycleTest#t04_simulatedMissingMultiProfileDeniesPrivateAndPreservesNormal"
-elif [ "$SUITE" = "ps16k" ]; then
-  # On 16KB page emulator verify T03 real isolation and T04 deterministic simulations as well.
-  run_method "PrivateIsolationTest#t03_normal_privateA_sameRound_privateB_isolationMatrix"
-  run_method "PrivateLifecycleTest#t04_simulatedDeleteFailureQueuedRetriedAndNeverReused"
-  run_method "PrivateLifecycleTest#t04_simulatedMissingMultiProfileDeniesPrivateAndPreservesNormal"
-else
-  run_class "PrivateIsolationTest"
-  run_method "PrivateLifecycleTest#t04_simulatedDeleteFailureQueuedRetriedAndNeverReused"
-  run_method "PrivateLifecycleTest#t04_simulatedMissingMultiProfileDeniesPrivateAndPreservesNormal"
-fi
-
-if [ "$SUITE" = "full" ]; then
+run_t04_kill_test() {
   # T01 / T02 cold restore 20 tabs, view budget, renderer crash.
   run_class "TabRestoreAndRecoveryTest"
 
@@ -183,7 +177,7 @@ if [ "$SUITE" = "full" ]; then
   # Instrumentation connection dies with the process, so non-zero exit / lost connection is EXPECTED.
   echo "=== T04 phase 1 (expect process death) ==="
   set +e
-  timeout 120 "$ADB_BIN" shell am instrument -w -e phase 1 \
+  run_with_timeout 120 "$ADB_BIN" shell am instrument -w -e phase 1 \
     "dev.m0browser.test/$BASE.PrivateProcessKillRunner" > test-results/t04-kill-phase1.log 2>&1
   P1_RC=$?
   set -e
@@ -191,7 +185,7 @@ if [ "$SUITE" = "full" ]; then
   cat test-results/t04-kill-phase1.log
   if [ "$P1_RC" -eq 0 ] && grep -q "FAIL" test-results/t04-kill-phase1.log; then
     echo "Phase 1 reported failure"
-    exit 1
+    FAILURES+=("T04 phase 1 reported failure")
   fi
   # Confirm process is really gone before cold-starting phase 2.
   for i in $(seq 1 20); do
@@ -204,15 +198,45 @@ if [ "$SUITE" = "full" ]; then
 
   # Verify phase-1 marker file exists on device (proves kill happened AFTER markers were written, not at startup).
   set +e
-  timeout 240 "$ADB_BIN" shell am instrument -w -e phase 2 \
+  run_with_timeout 240 "$ADB_BIN" shell am instrument -w -e phase 2 \
     "dev.m0browser.test/$BASE.PrivateProcessKillRunner" 2>&1 | tee test-results/t04-kill-phase2.log
   P2_RC=${PIPESTATUS[0]}
   set -e
   cat test-results/t04-kill-phase2.log | tail -n 40
   if [ "$P2_RC" -ne 0 ] || ! grep -q "OK (" test-results/t04-kill-phase2.log; then
     echo "FAILED T04 phase 2 verification (exit=$P2_RC)"
-    exit 1
+    FAILURES+=("T04 phase 2 verification (exit=$P2_RC)")
   fi
+}
+
+# T10: minified, non-debuggable Release + JNA/UniFFI + SQLite + 16KB ELF + ABI/page-size check.
+run_class "BridgeReleaseTest" -e expectPageSize "$EXPECT_PAGE_SIZE" -e expectAbi "$EXPECT_ABI"
+
+# T05, T06, T07, T08 + shared navigation fixtures.
+run_class "StorageAndRulesTest"
+
+if [ "$SUITE" = "api29" ]; then
+  run_method "PrivateIsolationTest#t03_normal_privateA_sameRound_privateB_isolationMatrix"
+  run_method "PrivateLifecycleTest#t04_simulatedDeleteFailureQueuedRetriedAndNeverReused"
+  run_method "PrivateLifecycleTest#t04_simulatedMissingMultiProfileDeniesPrivateAndPreservesNormal"
+elif [ "$SUITE" = "ps16k" ] || [ "$SUITE" = "arm64_smoke" ]; then
+  run_method "PrivateIsolationTest#t03_normal_privateA_sameRound_privateB_isolationMatrix"
+  run_method "PrivateLifecycleTest#t04_simulatedDeleteFailureQueuedRetriedAndNeverReused"
+  run_method "PrivateLifecycleTest#t04_simulatedMissingMultiProfileDeniesPrivateAndPreservesNormal"
+else
+  run_class "PrivateIsolationTest"
+  run_method "PrivateLifecycleTest#t04_simulatedDeleteFailureQueuedRetriedAndNeverReused"
+  run_method "PrivateLifecycleTest#t04_simulatedMissingMultiProfileDeniesPrivateAndPreservesNormal"
+fi
+
+if [ "$SUITE" = "full" ]; then
+  run_t04_kill_test
+fi
+
+if [ "${#FAILURES[@]}" -gt 0 ]; then
+  echo "FAILED suites on SUITE=$SUITE (${#FAILURES[@]} failures):"
+  printf '  - %s\n' "${FAILURES[@]}"
+  exit 1
 fi
 
 echo "All instrumented tests passed for SUITE=$SUITE"

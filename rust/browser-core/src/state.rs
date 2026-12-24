@@ -294,6 +294,24 @@ impl TabStateMachine {
         self.tabs.get(tab_id).map(|e| &e.snapshot)
     }
 
+    /// Synchronizes an in-memory tab's `revision` with the value committed to storage.
+    ///
+    /// Storage's `save_tab_snapshot` only applies `WHERE stored_revision < incoming_revision`,
+    /// so after a snapshot is committed the in-memory revision must advance to that committed
+    /// value. This keeps a subsequent `save_tab_snapshot_now` from issuing a stale revision
+    /// while never lowering `revision` or resurrecting a closed/cleared tab.
+    pub fn sync_persisted_revision(&mut self, tab_id: &str, persisted_revision: u64) -> bool {
+        if let Some(entry) = self.tabs.get_mut(tab_id) {
+            if entry.snapshot.mode == TabMode::Normal {
+                if persisted_revision > entry.snapshot.revision {
+                    entry.snapshot.revision = persisted_revision;
+                }
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn snapshots(&self) -> Vec<TabSnapshot> {
         let mut list: Vec<TabSnapshot> = self
             .tabs
