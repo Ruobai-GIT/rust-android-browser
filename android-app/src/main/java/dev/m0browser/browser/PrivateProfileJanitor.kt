@@ -33,8 +33,18 @@ import java.nio.file.Path
  *        and loadedProcessInstanceId != current process instance;
  *     5) current WebView major version in verified set;
  *     6) pref_store present and VALID under strict inspection;
- *     7) target Profile N is absent from pref_store list (SIGKILL counter/list rollback) or referenced only
- *        by THIS record's exact profileName, and never referenced by any other name or non-private profile;
+ *     7) target Profile N's pref_store entry (if present) is referenced only by THIS record's exact
+ *        profileName. Physical directory deletion is NOT aborted when pref_store's async list lagged
+ *        behind the ledger (SIGKILL rollback): ownership comes from our durable ledger, not from
+ *        Chromium's unflushed list. Ambiguous ownership is sticky OWNERSHIP_UNKNOWN:
+ *        (a) pref_store maps this mapping to a DIFFERENT profile name;
+ *        (b) another ledger record also claims the same mapping;
+ *        (c) the record itself carries extra conflicting storage directories;
+ *        (d) the directory mapping itself is malformed or unsafe;
+ *        (e) record.cleanupState == DELETE_CONFIRMED but physical disk cleanup was never verified:
+ *            the ProfileStore registry entry is already gone, so only our ledger knows the directory
+ *            still belonged to a closed private session — re-queue it for disk-only verification instead
+ *            of abandoning unverified physical directories forever;
  *     8) target is not Default, is a direct child of its root, symlinks are unlinked without traversal.
  * - Ownership ledger healthy check runs before any disk write; failed ledger updates abort the sweep.
  */
@@ -392,6 +402,13 @@ object PrivateProfileJanitor {
             OwnershipCleanupState.PENDING_COLD_START,
             OwnershipCleanupState.DELETE_FAILED,
         )
+        fun isDiskCleanableRecord(r: ProfileOwnershipRecord): Boolean {
+            if (r.profileType != "PRIVATE") return false
+            if (r.cleanupState == OwnershipCleanupState.OWNERSHIP_UNKNOWN) return false
+            if (r.loadedProcessInstanceId == currentPidInstance) return false
+            return r.cleanupState in cleanableStates ||
+                (r.cleanupState == OwnershipCleanupState.DELETE_CONFIRMED && !r.diskCleanupVerified)
+        }
 
         if (inspection.isValid) {
             for (entry in inspection.entries) {
@@ -416,23 +433,51 @@ object PrivateProfileJanitor {
                         )
                     }
                     if (ok) markedUnknown.add(entry.name) else errors.add("ledger_mark_unknown_failed:${entry.name}")
-                } else if (rec.cleanupState !in cleanableStates || rec.loadedProcessInstanceId == currentPidInstance) {
+                } else if (!isDiskCleanableRecord(rec)) {
                     protectedPaths.add(entry.path)
                 }
             }
         }
 
-        // Protect EVERY mapping owned by a non-cleanable record (ACTIVE/CLOSING/DELETE_CONFIRMED/OWNERSHIP_UNKNOWN
-        // or loaded in this process), EVEN IF pref_store's async writer has not flushed it to disk yet.
+        // Protect EVERY mapping owned by a non-disk-cleanable record (ACTIVE/CLOSING/OWNERSHIP_UNKNOWN,
+        // already disk-verified, or loaded in this process), EVEN IF pref_store's async writer has not
+        // flushed it to disk yet.
         for (rec in snap.records.values) {
-            val cleanable = rec.profileType == "PRIVATE" &&
-                rec.cleanupState in cleanableStates &&
-                rec.cleanupState != OwnershipCleanupState.OWNERSHIP_UNKNOWN &&
-                rec.loadedProcessInstanceId != currentPidInstance
-            if (!cleanable) {
+            if (!isDiskCleanableRecord(rec)) {
                 rec.storageDirectories.forEach { protectedPaths.add(it) }
                 rec.cacheDirectories.forEach { protectedPaths.add(it) }
                 rec.relativeDirectoryMapping?.let { protectedPaths.add(it) }
+            }
+        }
+
+        // Ambiguity detection & sticky OWNERSHIP_UNKNOWN transition (runs BEFORE any disk deletion,
+        // regardless of whether `mapping in protectedPaths` would otherwise skip it silently).
+        for ((name, rec) in snap.records.toSortedMap()) {
+            if (rec.profileType != "PRIVATE" || rec.cleanupState == OwnershipCleanupState.OWNERSHIP_UNKNOWN) continue
+            val mapping = rec.relativeDirectoryMapping ?: continue
+            if (rec.loadedProcessInstanceId == currentPidInstance) continue
+            val extraStorage = rec.storageDirectories.filter { it != mapping }
+            if (extraStorage.isNotEmpty() || !PROFILE_DIR_REGEX.matches(mapping) || mapping == "Default") {
+                if (markOwnershipUnknown(ownership, name, "unsafe_or_conflicting_storage_mapping")) {
+                    markedUnknown.add(name)
+                } else {
+                    errors.add("ledger_mark_unknown_failed:$name")
+                }
+                protectedPaths.add(mapping)
+                continue
+            }
+            if (inspection.isValid) {
+                val refs = inspection.entries.filter { it.path == mapping }
+                // pref_store maps this exact directory to a different profile name -> true ownership conflict.
+                if (refs.size > 1 || refs.any { it.name != name }) {
+                    protectedPaths.add(mapping)
+                    protectedPaths.addAll(refs.map { it.path })
+                    if (markOwnershipUnknown(ownership, name, "mapping_owned_by_other_profile_in_pref_store")) {
+                        markedUnknown.add(name)
+                    } else {
+                        errors.add("ledger_mark_unknown_failed:$name")
+                    }
+                }
             }
         }
 
@@ -447,16 +492,16 @@ object PrivateProfileJanitor {
         val prefsDirFiles = paths.sharedPrefsDir.listFiles()?.map { it.name }.orEmpty()
 
         for ((name, rec) in snap.records.toSortedMap()) {
-            if (rec.profileType != "PRIVATE" || rec.cleanupState !in cleanableStates || rec.cleanupState == OwnershipCleanupState.OWNERSHIP_UNKNOWN) {
+            if (!isDiskCleanableRecord(rec)) {
                 continue
             }
-            if (rec.loadedProcessInstanceId == currentPidInstance || !manualDiskGateOpen) {
+            if (!manualDiskGateOpen) {
                 continue
             }
             val mapping = rec.relativeDirectoryMapping ?: continue
-            // Extra unexpected storage paths in record -> ambiguous ownership, refuse manual deletion.
-            val extraStorage = rec.storageDirectories.filter { it != mapping }
-            if (extraStorage.isNotEmpty() || !PROFILE_DIR_REGEX.matches(mapping) || mapping in protectedPaths) {
+            if (mapping in protectedPaths) {
+                // Protected by a live/unknown record's claim or non-private mapping: never touch disk.
+                // (pref_store path conflicts and malformed mappings were already marked OWNERSHIP_UNKNOWN above.)
                 continue
             }
             val refs = inspection.entries.filter { it.path == mapping }
@@ -464,16 +509,17 @@ object PrivateProfileJanitor {
                 protectedPaths.add(mapping)
                 continue
             }
-            // Cross-record uniqueness: ANY other ledger record (even a stale/closed one) claiming this mapping
+            // Cross-record uniqueness: any other non-OWNERSHIP_UNKNOWN ledger record claiming this mapping
             // creates ownership ambiguity -> never delete it under either name's authority.
             val claimedByOtherRecord = snap.records.values.any { other ->
-                other.profileName != name && (
-                    other.relativeDirectoryMapping == mapping || other.storageDirectories.contains(mapping)
-                )
+                other.profileName != name &&
+                    other.cleanupState != OwnershipCleanupState.OWNERSHIP_UNKNOWN &&
+                    (other.relativeDirectoryMapping == mapping || other.storageDirectories.contains(mapping))
             }
             if (claimedByOtherRecord) {
                 protectedPaths.add(mapping)
-                errors.add("ambiguous_shared_mapping_refused:$mapping")
+                val ok = markOwnershipUnknown(ownership, name, "ambiguous_shared_mapping_refused")
+                if (ok) markedUnknown.add(name) else errors.add("ledger_mark_unknown_failed:$name")
                 continue
             }
 
@@ -542,12 +588,13 @@ object PrivateProfileJanitor {
                 val protectedNow = mapping in protectedPaths || protectedPaths.any { it == mapping }
                 !protectedNow && pathEntryExists(dir)
             }
+            val wasRegistryConfirmed = rec.cleanupState == OwnershipCleanupState.DELETE_CONFIRMED
             val ledgerOk = ownership.update { recs, _ ->
                 val cur = recs[name] ?: return@update
                 if (cur.cleanupState == OwnershipCleanupState.OWNERSHIP_UNKNOWN) return@update
                 recs[name] = if (anyFailure || remainingOwned) {
                     cur.copy(
-                        cleanupState = if (cur.cleanupState == OwnershipCleanupState.PENDING_COLD_START)
+                        cleanupState = if (wasRegistryConfirmed || cur.cleanupState == OwnershipCleanupState.PENDING_COLD_START)
                             OwnershipCleanupState.PENDING_COLD_START else OwnershipCleanupState.DELETE_FAILED,
                         cleanupAttemptCount = cur.cleanupAttemptCount + 1,
                         lastCleanupAttemptAtMs = now,
@@ -556,6 +603,9 @@ object PrivateProfileJanitor {
                     )
                 } else {
                     cur.copy(
+                        // Preserve DELETE_CONFIRMED when registry deletion was already confirmed; otherwise keep
+                        // lifecycleState=CLOSED with DELETE_CONFIRMED only if registry has no live entry left to
+                        // manage by ProfileStore (ProfileController handles registry deletion separately).
                         cleanupAttemptCount = cur.cleanupAttemptCount + 1,
                         lastCleanupAttemptAtMs = now,
                         lastCleanupResult = "disk_directories_verified_absent",
@@ -584,6 +634,20 @@ object PrivateProfileJanitor {
                 recordsPersisted = finalSnap.healthy,
             )
         )
+    }
+
+    private fun markOwnershipUnknown(ownership: ProfileOwnershipStore, name: String, reason: String): Boolean {
+        return ownership.update { recs, _ ->
+            val cur = recs[name] ?: return@update
+            if (cur.cleanupState == OwnershipCleanupState.OWNERSHIP_UNKNOWN) return@update
+            recs[name] = cur.copy(
+                lifecycleState = OwnershipLifecycleState.CLOSED,
+                cleanupState = OwnershipCleanupState.OWNERSHIP_UNKNOWN,
+                lastCleanupAttemptAtMs = System.currentTimeMillis(),
+                lastCleanupResult = reason,
+                diskCleanupVerified = false,
+            )
+        }
     }
 
     private fun verifyDirectChild(target: File, root: File): Boolean {

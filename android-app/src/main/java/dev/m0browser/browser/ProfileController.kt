@@ -537,7 +537,13 @@ class ProfileController private constructor(
             targets = ownershipStore.snapshot().records.values
                 .filter { isPendingLedgerState(it) && it.cleanupState != OwnershipCleanupState.OWNERSHIP_UNKNOWN }
                 .map { it.profileName }
-                .filter { it !in activeNames && it !in loadedInThisProcessNames }
+                .filter {
+                    it !in activeNames &&
+                        it !in loadedInThisProcessNames &&
+                        // Never retry-delete a profile loaded in this process instance, even if another
+                        // ProfileController instance sharing this ledger owns that record.
+                        ownershipStore.getRecord(it)?.loadedProcessInstanceId != ownershipStore.processInstanceId
+                }
                 .sorted()
         }
 
@@ -561,9 +567,18 @@ class ProfileController private constructor(
             }
             val rec = ownershipStore.getRecord(name) ?: continue
             if (rec.cleanupState == OwnershipCleanupState.OWNERSHIP_UNKNOWN) continue
+            if (rec.loadedProcessInstanceId == ownershipStore.processInstanceId) {
+                deferred.add(name)
+                continue
+            }
 
             if (existingNames != null && name !in existingNames) {
-                // Verified absent from Chromium's registry: mark registry cleanup confirmed (NOT physical disk wipe).
+                // Verified absent from Chromium's registry: registry cleanup is confirmed, but physical disk
+                // cleanup is NOT yet proven. Preserve any already-known directory mapping in storageDirectories so
+                // the cold-start disk janitor (which runs before WebView init on the next launch) can verify and
+                // remove physical directories instead of abandoning them once state becomes DELETE_CONFIRMED.
+                // Do NOT touch disk here: on fresh process start we have no proven directory mapping, and on
+                // in-process close Chromium's AwBrowserContext is still loaded in memory.
                 val ok = ownershipStore.update { recs, _ ->
                     val cur = recs[name] ?: return@update
                     recs[name] = cur.copy(
@@ -571,7 +586,7 @@ class ProfileController private constructor(
                         lifecycleState = OwnershipLifecycleState.CLOSED,
                         cleanupAttemptCount = cur.cleanupAttemptCount + 1,
                         lastCleanupAttemptAtMs = nowMs(),
-                        lastCleanupResult = "registry_verified_absent_disk_verified=${cur.diskCleanupVerified}",
+                        lastCleanupResult = "registry_verified_absent_disk_pending=${cur.relativeDirectoryMapping != null}",
                     )
                 }
                 if (ok) {
