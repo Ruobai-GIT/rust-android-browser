@@ -2,6 +2,7 @@ package dev.m0browser.browser
 
 import android.content.Context
 import androidx.webkit.ProfileStore
+import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import java.io.File
 import java.util.UUID
@@ -10,10 +11,10 @@ import java.util.concurrent.CopyOnWriteArrayList
 enum class PrivateCleanupState(val label: String) {
     Idle("未开启无痕"),
     Active("无痕会话进行中"),
-    CleanupAccepted("无痕已关闭，站点数据清理已提交（异步落盘）"),
-    AlreadyAbsent("无痕已关闭（该配置已不存在）"),
+    CleanupAccepted("无痕已关闭，Profile 注册表删除已确认（部分磁盘写入可能异步完成）"),
+    AlreadyAbsent("无痕已关闭（该配置在注册表中已不存在）"),
     PendingColdStart("无痕已关闭，配置数据将在下次冷启动清理"),
-    PendingRetry("旧无痕配置待清理，将在下次冷启动重试"),
+    PendingRetry("旧无痕配置待清理，将重试清理"),
     PausedNeedsUpdate("无痕清理持续失败，已暂停新无痕会话，请更新系统 WebView"),
     UnsupportedMultiProfile("当前系统 WebView 不支持多 Profile，请更新系统 WebView 后使用无痕"),
 }
@@ -21,15 +22,32 @@ enum class PrivateCleanupState(val label: String) {
 data class PrivateSession(
     val sessionId: String,
     val profileName: String,
+    val groupId: String = sessionId,
     val openTabIds: MutableSet<String> = mutableSetOf(),
     var closed: Boolean = false,
+    var profileDirectoryMapping: String? = null,
 )
 
 class PrivateSessionException(val code: String, message: String) : Exception(message)
 
 /**
- * Owns private profile lifecycle (design doc section 5).
- * All public methods that touch ProfileStore are main-thread only.
+ * Owns private profile lifecycle backed by ProfileOwnershipStore (main-thread only for ProfileStore calls).
+ *
+ * Core invariants:
+ *  - Ownership record is persisted BEFORE a session name can ever be bound to a WebView. If persistence fails,
+ *    session creation is refused (Fail-Closed).
+ *  - A Profile instance becomes loaded in this process once WebViewCompat.setProfile succeeds. That sets
+ *    loadedProcessInstanceId = current processInstanceId in the ledger: janitor NEVER touches its disk dirs
+ *    during this process lifetime, and it never enters OwnershipCleanupState.DELETE_CONFIRMED until process exit
+ *    or verified deletion. (Chromium keeps AwBrowserContext instances alive until process exit.)
+ *  - Directory binding verification: before calling setProfile, snapshot existing Profile N directories under
+ *    app_webview; after setProfile, diff the directory set. Exactly ONE new "Profile N" directory confirms the
+ *    mapping; ZERO new directories means Chromium's rolled-back counter reused a pre-existing directory -> the
+ *    WebView is destroyed immediately WITHOUT loading any page, the dirty directory is recorded under its
+ *    ORIGINAL owner (or marked OWNERSHIP_UNKNOWN), and allocation retries with a fresh name.
+ *  - Concurrent independent sessions are supported via groupId: tabs with the same groupId share a session;
+ *    explicit openPrivateSessionGroup / newGroupForTab starts an independent concurrent group with its own Profile.
+ *  - Unknown throwables and unverified deleteProfile(false) are NEVER treated as confirmed success.
  */
 class ProfileController private constructor(
     private val appContext: Context,
@@ -39,7 +57,60 @@ class ProfileController private constructor(
     private val allProfileNamesFn: ((ProfileStore) -> List<String>)? = null,
     private val nowMs: () -> Long = System::currentTimeMillis,
     private val sessionDestroyHook: ((Set<String>) -> Unit)? = null,
+    private val ownershipStore: ProfileOwnershipStore,
+    private val webViewVersionProvider: () -> Pair<String, String> = {
+        PrivateProfileJanitor.queryWebViewPackageInfoWithoutInit(appContext)
+    },
 ) {
+    /** 7-arg constructor for simulations: isolated ownership ledger per instance to avoid test pollution. */
+    constructor(
+        appContext: Context,
+        featureChecker: (String) -> Boolean,
+        profileStoreProvider: () -> ProfileStore,
+        deleteProfileFn: (ProfileStore, String) -> Boolean,
+        allProfileNamesFn: ((ProfileStore) -> List<String>)?,
+        nowMs: () -> Long,
+        sessionDestroyHook: ((Set<String>) -> Unit)?,
+    ) : this(
+        appContext.applicationContext,
+        featureChecker,
+        profileStoreProvider,
+        deleteProfileFn,
+        allProfileNamesFn,
+        nowMs,
+        sessionDestroyHook,
+        ProfileOwnershipStore(
+            File(appContext.cacheDir, "pc_sim_ledger_${UUID.randomUUID()}")
+        ),
+        {
+            PrivateProfileJanitor.queryWebViewPackageInfoWithoutInit(appContext)
+        },
+    )
+
+    /** Constructor with explicit ownership store for deterministic tests. */
+    constructor(
+        appContext: Context,
+        featureChecker: (String) -> Boolean,
+        profileStoreProvider: () -> ProfileStore,
+        deleteProfileFn: (ProfileStore, String) -> Boolean,
+        allProfileNamesFn: ((ProfileStore) -> List<String>)?,
+        nowMs: () -> Long,
+        sessionDestroyHook: ((Set<String>) -> Unit)?,
+        ownershipStore: ProfileOwnershipStore,
+    ) : this(
+        appContext.applicationContext,
+        featureChecker,
+        profileStoreProvider,
+        deleteProfileFn,
+        allProfileNamesFn,
+        nowMs,
+        sessionDestroyHook,
+        ownershipStore,
+        {
+            PrivateProfileJanitor.queryWebViewPackageInfoWithoutInit(appContext)
+        },
+    )
+
     enum class SessionCloseOutcome {
         NoPrivateTabsClosed,
         ClosedSessionAndCleanupAccepted,
@@ -54,16 +125,20 @@ class ProfileController private constructor(
         val alreadyAbsent: List<String>,
         val failedNames: List<String>,
         val pendingRetryNames: List<String>,
+        val ownershipUnknownNames: List<String> = emptyList(),
+        val ownershipLedgerHealthy: Boolean = true,
     )
 
-    val pendingNames: MutableSet<String> = linkedSetOf()
-    private val neverReuseNames: MutableSet<String> = mutableSetOf()
+    /** Live view of pending profile names tracked in the ownership ledger (read-only copy per access). */
+    val pendingNames: MutableSet<String>
+        get() = ownershipStore.snapshot().records.values
+            .filter { r -> isPendingLedgerState(r) }
+            .map { it.profileName }
+            .toCollection(linkedSetOf())
+
     private val consecutiveFailedAttempts = linkedMapOf<String, Int>()
-    // Names that Chromium reported as in-use in THIS process. Chromium's AwBrowserContextStore keeps
-    // loaded AwBrowserContext instances alive for the entire process, so in-process retries of these
-    // names always fail with IllegalStateException("Cannot delete in-use profile ...").
-    private val deferredColdStartNames: MutableSet<String> = mutableSetOf()
-    private val activePersistedNames: MutableSet<String> = mutableSetOf()
+    private val loadedInThisProcessNames: MutableSet<String> = mutableSetOf()
+    private val verifiedDeletedThisProcessNames: MutableSet<String> = mutableSetOf()
 
     @Volatile
     var multiProfileSupported: Boolean = false
@@ -81,17 +156,16 @@ class ProfileController private constructor(
     var lastDiagnostic: String = ""
         private set
 
-    /** Enabled only for the real app controller; disabled in deterministic test instances. */
     @Volatile
     var autoRetryEnabled: Boolean = false
 
     private val mainHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
     private val retryRunnable = Runnable {
         if (!autoRetryEnabled || privateSessionPaused || !hasRetryablePendingNames()) return@Runnable
-        if (LooperIsMain()) retryPendingCleanupSafely()
+        if (isMainThread()) retryPendingCleanupSafely()
     }
 
-    private fun LooperIsMain(): Boolean = android.os.Looper.myLooper() == android.os.Looper.getMainLooper()
+    private fun isMainThread(): Boolean = android.os.Looper.myLooper() == android.os.Looper.getMainLooper()
 
     private fun retryPendingCleanupSafely() {
         try {
@@ -107,23 +181,16 @@ class ProfileController private constructor(
         if (!autoRetryEnabled) return
         mainHandler.removeCallbacks(retryRunnable)
         if (privateSessionPaused || !hasRetryablePendingNames()) return
-        val delay = 3_000L
-        mainHandler.postDelayed(retryRunnable, delay)
+        mainHandler.postDelayed(retryRunnable, 5_000L)
     }
 
     private val stateLock = Any()
-    private var activeSession: PrivateSession? = null
+    private val groupActiveSessionId = linkedMapOf<String, String>()
     private val allSessions = linkedMapOf<String, PrivateSession>()
     private val sessionIdByTab = mutableMapOf<String, String>()
+    private var defaultGroupId = "default-group"
 
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
-    private val prefs by lazy {
-        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    }
-
-    init {
-        loadPersistedPendingNames()
-    }
 
     fun addListener(listener: () -> Unit): () -> Unit {
         listeners.add(listener)
@@ -134,102 +201,42 @@ class ProfileController private constructor(
         listeners.forEach { it() }
     }
 
-    private fun pendingFile(): File = File(appContext.filesDir, PENDING_FILE_NAME)
-
-    private fun loadPersistedPendingNames() {
-        synchronized(stateLock) {
-            try {
-                val persisted = prefs.getStringSet(KEY_PENDING, emptySet()) ?: emptySet()
-                val fromFile = if (pendingFile().exists()) {
-                    pendingFile().readLines().map { it.trim() }.filter { isPrivateProfileName(it) }.toSet()
-                } else {
-                    emptySet()
-                }
-                val valid = (persisted + fromFile).filter { isPrivateProfileName(it) }
-                pendingNames.addAll(valid)
-                neverReuseNames.addAll(valid)
-                if (pendingNames.isNotEmpty()) {
-                    statusState = PrivateCleanupState.PendingRetry
-                }
-                val activePersisted = prefs.getStringSet(KEY_ACTIVE_PROFILES, emptySet()) ?: emptySet()
-                activePersistedNames.clear()
-                activePersistedNames.addAll(activePersisted.filter { isPrivateProfileName(it) })
-                if (activeFile().exists()) {
-                    activePersistedNames.addAll(
-                        activeFile().readLines().map { it.trim() }.filter { isPrivateProfileName(it) }
-                    )
-                }
-                if (activePersistedNames.isNotEmpty()) {
-                    // Profiles that were still active when the previous process died are orphans now;
-                    // include them in pendingNames (neverReuseNames already protects them).
-                    pendingNames.addAll(activePersistedNames)
-                    neverReuseNames.addAll(activePersistedNames)
-                    activePersistedNames.clear()
-                    persistPendingNames(sync = true)
-                    persistActiveProfileNames(sync = true)
-                    statusState = PrivateCleanupState.PendingRetry
-                }
-            } catch (t: Throwable) {
-                lastDiagnostic = "load_pending_failed:${t.javaClass.simpleName}"
-            }
-        }
+    private fun isPendingLedgerState(r: ProfileOwnershipRecord): Boolean {
+        return r.cleanupState == OwnershipCleanupState.PENDING_DELETE ||
+            r.cleanupState == OwnershipCleanupState.PENDING_COLD_START ||
+            r.cleanupState == OwnershipCleanupState.DELETE_FAILED
     }
-
-    private fun persistPendingNames(sync: Boolean = true) {
-        // Only profile names (UUID strings) are persisted for retry; never URLs or page titles.
-        val editor = prefs.edit().putStringSet(KEY_PENDING, HashSet(pendingNames))
-        if (sync) editor.commit() else editor.apply()
-        try {
-            writeSyncedText(pendingFile(), if (pendingNames.isEmpty()) "" else pendingNames.joinToString("\n") + "\n")
-        } catch (t: Throwable) {
-            lastDiagnostic = "persist_pending_file_failed:${t.javaClass.simpleName}"
-        }
-    }
-
-    private fun persistActiveProfileNames(sync: Boolean = true) {
-        val editor = prefs.edit().putStringSet(KEY_ACTIVE_PROFILES, HashSet(activePersistedNames))
-        if (sync) editor.commit() else editor.apply()
-        try {
-            writeSyncedText(
-                activeFile(),
-                if (activePersistedNames.isEmpty()) "" else activePersistedNames.joinToString("\n") + "\n",
-            )
-        } catch (t: Throwable) {
-            lastDiagnostic = "persist_active_file_failed:${t.javaClass.simpleName}"
-        }
-    }
-
-    private fun writeSyncedText(file: File, text: String) {
-        java.io.FileOutputStream(file, false).use { fos ->
-            fos.write(text.toByteArray(Charsets.UTF_8))
-            fos.fd.sync()
-        }
-    }
-
-    private fun activeFile(): File = File(appContext.filesDir, ACTIVE_FILE_NAME)
 
     private fun hasRetryablePendingNames(): Boolean = synchronized(stateLock) {
-        pendingNames.any { it !in deferredColdStartNames }
+        ownershipStore.snapshot().records.values.any { r ->
+            isPendingLedgerState(r) &&
+                r.cleanupState != OwnershipCleanupState.PENDING_COLD_START &&
+                r.cleanupState != OwnershipCleanupState.OWNERSHIP_UNKNOWN &&
+                r.profileName !in loadedInThisProcessNames &&
+                r.loadedProcessInstanceId != ownershipStore.processInstanceId
+        }
     }
 
     private fun isProfileInUseError(t: Throwable): Boolean {
-        // Exact Chromium message: "Cannot delete in-use profile <name>".
-        // Other IllegalStateException failures (OEM/store faults or simulated store failures)
-        // follow the failure-count / pause path below.
         return t is IllegalStateException &&
             (t.message?.contains("Cannot delete in-use profile", ignoreCase = true) == true)
     }
 
-    fun isFeatureSupportedNow(): Boolean = featureChecker(WebViewFeature.MULTI_PROFILE)
+    fun isFeatureSupportedNow(): Boolean = try { featureChecker(WebViewFeature.MULTI_PROFILE) } catch (_: Throwable) { false }
 
     fun activePrivateSession(): PrivateSession? = synchronized(stateLock) {
-        activeSession?.takeIf { !it.closed }
+        groupActiveSessionId.values.toList().asReversed().firstNotNullOfOrNull { sid ->
+            allSessions[sid]?.takeIf { !it.closed }?.let { s -> s.copy(openTabIds = s.openTabIds.toMutableSet()) }
+        }
+    }
+
+    fun activePrivateSessionForGroup(groupId: String): PrivateSession? = synchronized(stateLock) {
+        val sid = groupActiveSessionId[groupId] ?: return@synchronized null
+        allSessions[sid]?.takeIf { !it.closed }?.let { s -> s.copy(openTabIds = s.openTabIds.toMutableSet()) }
     }
 
     fun allActivePrivateSessionsSnapshot(): List<PrivateSession> = synchronized(stateLock) {
-        allSessions.values.filter { !it.closed }.map { s ->
-            s.copy(openTabIds = s.openTabIds.toMutableSet())
-        }
+        allSessions.values.filter { !it.closed }.map { s -> s.copy(openTabIds = s.openTabIds.toMutableSet()) }
     }
 
     fun allPrivateProfileNamesSnapshot(): List<String> = synchronized(stateLock) {
@@ -240,217 +247,48 @@ class ProfileController private constructor(
         allSessions[sessionId]?.openTabIds?.toSet() ?: emptySet()
     }
 
-    fun sessionIdForTab(tabId: String): String? = synchronized(stateLock) {
-        sessionIdByTab[tabId]
-    }
+    fun sessionIdForTab(tabId: String): String? = synchronized(stateLock) { sessionIdByTab[tabId] }
 
     fun profileNameForTab(tabId: String): String? = synchronized(stateLock) {
         val sid = sessionIdByTab[tabId] ?: return@synchronized null
         allSessions[sid]?.takeIf { !it.closed }?.profileName
     }
 
-    fun privateTabIdsSnapshot(): List<String> = synchronized(stateLock) {
-        sessionIdByTab.keys.toList()
+    fun privateTabIdsSnapshot(): List<String> = synchronized(stateLock) { sessionIdByTab.keys.toList() }
+
+    /** Marks a profile as loaded into Chromium AwBrowserContextStore in this process. Never unset until process exit. */
+    fun markProfileLoadedInThisProcess(profileName: String) {
+        synchronized(stateLock) {
+            loadedInThisProcessNames.add(profileName)
+            ownershipStore.update { recs, _ ->
+                val cur = recs[profileName] ?: return@update
+                recs[profileName] = cur.copy(loadedProcessInstanceId = ownershipStore.processInstanceId)
+            }
+        }
     }
 
     /**
-     * Startup / pre-creation orphan cleanup. Must run on main thread.
-     * Never calls getProfile/getOrCreateProfile (which would load Profile into memory and block deleteProfile).
-     */
-    fun cleanupOrphanedProfilesOnStartup(): OrphanCleanupReport {
-        val supported = isFeatureSupportedNow()
-        multiProfileSupported = supported
-        if (!supported) {
-            statusState = PrivateCleanupState.UnsupportedMultiProfile
-            lastDiagnostic = "multi_profile_unsupported_provider"
-            notifyChanged()
-            return OrphanCleanupReport(false, emptyList(), emptyList(), emptyList(), emptyList(), pendingNames.toList())
-        }
-
-        val store = try {
-            profileStoreProvider()
-        } catch (t: Throwable) {
-            lastDiagnostic = "profile_store_unavailable:${t.javaClass.simpleName}"
-            statusState = PrivateCleanupState.PendingRetry
-            notifyChanged()
-            return OrphanCleanupReport(true, emptyList(), emptyList(), emptyList(), listOf("profile_store"), pendingNames.toList())
-        }
-
-        val activeNames: Set<String> = synchronized(stateLock) {
-            allSessions.values.filter { !it.closed }.map { it.profileName }.toSet()
-        }
-
-        val enumerated: List<String> = try {
-            allProfileNamesFn?.invoke(store) ?: store.getAllProfileNames()
-        } catch (t: Throwable) {
-            lastDiagnostic = "enumerate_profiles_failed:${t.javaClass.simpleName}"
-            statusState = PrivateCleanupState.PendingRetry
-            notifyChanged()
-            return OrphanCleanupReport(true, emptyList(), emptyList(), emptyList(), listOf("enumerate"), pendingNames.toList())
-        }
-
-        val strictOrphans = enumerated.filter { isPrivateProfileName(it) && it !in activeNames }
-        synchronized(stateLock) {
-            pendingNames.addAll(strictOrphans)
-            neverReuseNames.addAll(strictOrphans)
-            persistPendingNames()
-        }
-
-        val report = retryPendingCleanupInternal()
-        scheduleRetryIfNeeded()
-        notifyChanged()
-        return report
-    }
-
-    private fun retryPendingCleanupInternal(): OrphanCleanupReport {
-        val supported = isFeatureSupportedNow()
-        multiProfileSupported = supported
-        if (!supported) {
-            return OrphanCleanupReport(false, pendingNames.toList(), emptyList(), emptyList(), pendingNames.toList(), pendingNames.toList())
-        }
-        val store = try {
-            profileStoreProvider()
-        } catch (t: Throwable) {
-            statusState = PrivateCleanupState.PendingRetry
-            return OrphanCleanupReport(true, pendingNames.toList(), emptyList(), emptyList(), pendingNames.toList(), pendingNames.toList())
-        }
-
-        val targets: List<String>
-        val activeNames: Set<String>
-        synchronized(stateLock) {
-            activeNames = allSessions.values.filter { !it.closed }.map { it.profileName }.toSet()
-            targets = pendingNames.filter { it !in activeNames }.toList()
-        }
-
-        val found = mutableListOf<String>()
-        val accepted = mutableListOf<String>()
-        val absent = mutableListOf<String>()
-        val failed = mutableListOf<String>()
-        val deferred = mutableListOf<String>()
-
-        // Pre-read names from getAllProfileNames() ONLY. Never getProfile(name).
-        val existingNames: Set<String>? = try {
-            (allProfileNamesFn?.invoke(store) ?: store.getAllProfileNames()).toSet()
-        } catch (t: Throwable) {
-            null
-        }
-
-        for (name in targets) {
-            if (name in deferredColdStartNames) {
-                // Known loaded in this process: skip in-process retry, wait for cold start.
-                deferred.add(name)
-                continue
-            }
-            if (!isPrivateProfileName(name)) {
-                synchronized(stateLock) {
-                    pendingNames.remove(name)
-                    activePersistedNames.remove(name)
-                    persistPendingNames()
-                    persistActiveProfileNames()
-                }
-                continue
-            }
-            // `false` from deleteProfile also means name absent; treat as clean completion.
-            if (existingNames != null && name !in existingNames) {
-                synchronized(stateLock) {
-                    pendingNames.remove(name)
-                    neverReuseNames.add(name)
-                    deferredColdStartNames.remove(name)
-                    activePersistedNames.remove(name)
-                    consecutiveFailedAttempts.remove(name)
-                    persistPendingNames()
-                    persistActiveProfileNames()
-                }
-                absent.add(name)
-                continue
-            }
-            found.add(name)
-            try {
-                val ok = deleteProfileFn(store, name)
-                if (ok) {
-                    synchronized(stateLock) {
-                        pendingNames.remove(name)
-                        neverReuseNames.add(name)
-                        deferredColdStartNames.remove(name)
-                        activePersistedNames.remove(name)
-                        consecutiveFailedAttempts.remove(name)
-                        persistPendingNames()
-                        persistActiveProfileNames()
-                    }
-                    accepted.add(name)
-                } else {
-                    // ProfileStore docs: false means profile does not exist -> already absent, safe to end.
-                    synchronized(stateLock) {
-                        pendingNames.remove(name)
-                        neverReuseNames.add(name)
-                        deferredColdStartNames.remove(name)
-                        activePersistedNames.remove(name)
-                        consecutiveFailedAttempts.remove(name)
-                        persistPendingNames()
-                        persistActiveProfileNames()
-                    }
-                    absent.add(name)
-                }
-            } catch (t: Throwable) {
-                if (isProfileInUseError(t)) {
-                    deferred.add(name)
-                    synchronized(stateLock) {
-                        pendingNames.add(name)
-                        deferredColdStartNames.add(name)
-                        neverReuseNames.add(name)
-                        consecutiveFailedAttempts.remove(name)
-                        if (!privateSessionPaused) statusState = PrivateCleanupState.PendingColdStart
-                        persistPendingNames()
-                    }
-                    continue
-                }
-                failed.add(name)
-                synchronized(stateLock) {
-                    pendingNames.add(name)
-                    neverReuseNames.add(name)
-                    consecutiveFailedAttempts[name] = (consecutiveFailedAttempts[name] ?: 0) + 1
-                    if (t is IllegalStateException && (consecutiveFailedAttempts[name] ?: 0) >= PAUSE_THRESHOLD_FAILURES) {
-                        privateSessionPaused = true
-                        statusState = PrivateCleanupState.PausedNeedsUpdate
-                    } else {
-                        statusState = PrivateCleanupState.PendingRetry
-                    }
-                    persistPendingNames()
-                }
-                lastDiagnostic = "delete_profile_error:${t.javaClass.simpleName}"
-            }
-        }
-
-        synchronized(stateLock) {
-            if (!privateSessionPaused) {
-                when {
-                    activeSessionsExistLocked() -> Unit // keep Active
-                    pendingNames.any { it !in deferredColdStartNames } -> statusState = PrivateCleanupState.PendingRetry
-                    pendingNames.isNotEmpty() -> statusState = PrivateCleanupState.PendingColdStart
-                    else -> statusState = if (failed.isEmpty()) PrivateCleanupState.Idle else PrivateCleanupState.PendingRetry
-                }
-            }
-        }
-        lastDiagnostic = "orphan_cleanup found=${found.size} accepted=${accepted.size} absent=${absent.size} deferred=${deferred.size} failed=${failed.size} pending=${pendingNames.size}"
-        return OrphanCleanupReport(supported, found, accepted, absent, failed, pendingNames.toList())
-    }
-
-    private fun activeSessionsExistLocked(): Boolean = allSessions.values.any { !it.closed }
-
-    /**
-     * Reserves a new private session in memory. Does NOT create WebView yet; BrowserHost must bind
-     * Profile via WebViewCompat.setProfile before any other configuration.
+     * Allocates (or joins an existing group session) a private session BEFORE WebView creation.
+     * Does NOT call WebViewCompat.setProfile itself; BrowserHost binds profile and then confirms mapping.
      */
     @Throws(PrivateSessionException::class)
-    fun acquireOrCreateSessionForTab(tabId: String): PrivateSession {
-        // Ensure any pending retry is attempted BEFORE a new session is opened (main thread).
-        // Profiles already known to be loaded in this process are deferred to cold start and do
-        // not block or stall new private sessions.
+    fun acquireOrCreateSessionForTab(tabId: String, groupId: String? = null): PrivateSession {
         if (hasRetryablePendingNames()) {
-            cleanupOrphanedProfilesOnStartup()
+            runCatching { cleanupOrphanedProfilesOnStartup() }
         }
-
         synchronized(stateLock) {
+            // Already registered tab (e.g. Activity recreation or selecting a background private tab):
+            // ALWAYS return its existing session, never join the current active session (prevents cross-session merge).
+            val existingSid = sessionIdByTab[tabId]
+            if (existingSid != null) {
+                val s = allSessions[existingSid]
+                if (s != null && !s.closed) {
+                    s.openTabIds.add(tabId)
+                    return s.copy(openTabIds = s.openTabIds.toMutableSet())
+                }
+            }
+
+            val effectiveGroup = groupId ?: defaultGroupId
             if (!isFeatureSupportedNow()) {
                 multiProfileSupported = false
                 statusState = PrivateCleanupState.UnsupportedMultiProfile
@@ -471,99 +309,661 @@ class ProfileController private constructor(
                 )
             }
 
-            val existing = activeSession
-            if (existing != null && !existing.closed && !pendingNames.contains(existing.profileName)) {
-                existing.openTabIds.add(tabId)
-                sessionIdByTab[tabId] = existing.sessionId
-                activePersistedNames.add(existing.profileName)
-                persistActiveProfileNames()
+            val ledger = ownershipStore.snapshot()
+            if (!ledger.healthy) {
+                statusState = PrivateCleanupState.PausedNeedsUpdate
+                lastDiagnostic = "ownership_ledger_unhealthy:${ledger.errorDetail}"
+                notifyChanged()
+                throw PrivateSessionException(
+                    "ownership_ledger_unhealthy",
+                    "无痕所有权记录校验未通过，为防止误删或数据串用已暂停新建无痕会话。请重启应用或更新 WebView。",
+                )
+            }
+
+            val activeForGroup = groupActiveSessionId[effectiveGroup]?.let { allSessions[it] }
+            if (activeForGroup != null && !activeForGroup.closed) {
+                activeForGroup.openTabIds.add(tabId)
+                sessionIdByTab[tabId] = activeForGroup.sessionId
                 statusState = PrivateCleanupState.Active
                 notifyChanged()
-                return existing.copy(openTabIds = existing.openTabIds.toMutableSet())
+                return activeForGroup.copy(openTabIds = activeForGroup.openTabIds.toMutableSet())
             }
 
             var profileName: String
+            var candidateSession: PrivateSession
+            var guard = 0
             do {
+                guard++
+                if (guard > 50) {
+                    throw PrivateSessionException("profile_name_allocation_exhausted", "无法分配未使用过的无痕 Profile 名称")
+                }
                 profileName = "private_${UUID.randomUUID()}"
-            } while (profileName in neverReuseNames || profileName in pendingNames)
+            } while (profileName in ledger.usedProfileNames)
 
-            val session = PrivateSession(
-                sessionId = UUID.randomUUID().toString(),
+            val sid = UUID.randomUUID().toString()
+            candidateSession = PrivateSession(sessionId = sid, profileName = profileName, groupId = effectiveGroup, openTabIds = mutableSetOf(tabId))
+            val (wvPkg, wvVer) = webViewVersionProvider()
+            val rec = ProfileOwnershipRecord(
                 profileName = profileName,
-                openTabIds = mutableSetOf(tabId),
+                sessionUuid = sid,
+                createdAtMs = nowMs(),
+                profileType = "PRIVATE",
+                lifecycleState = OwnershipLifecycleState.ACTIVE,
+                cleanupState = OwnershipCleanupState.ACTIVE,
+                ownerProcessInstanceId = ownershipStore.processInstanceId,
+                webViewPackage = wvPkg,
+                webViewVersion = wvVer,
+                lastCleanupResult = "allocated_before_webview",
             )
-            allSessions[session.sessionId] = session
-            activeSession = session
-            sessionIdByTab[tabId] = session.sessionId
-            neverReuseNames.add(profileName)
-            activePersistedNames.add(profileName)
-            // Sync persist BEFORE WebView creation so a SIGKILL immediately after allocation
-            // leaves a durable record on disk.
-            persistActiveProfileNames(sync = true)
+            val saved = ownershipStore.update { recs, used ->
+                if (recs.containsKey(profileName) || used.contains(profileName)) {
+                    throw IllegalStateException("profile name reuse prevented")
+                }
+                recs[profileName] = rec
+                used.add(profileName)
+            }
+            if (!saved) {
+                lastDiagnostic = "ownership_persist_failed_on_allocate"
+                throw PrivateSessionException("ownership_persist_failed", "无法持久化无痕所有权记录，已拒绝开启无痕以保护数据安全")
+            }
+            allSessions[sid] = candidateSession
+            groupActiveSessionId[effectiveGroup] = sid
+            sessionIdByTab[tabId] = sid
             statusState = PrivateCleanupState.Active
             notifyChanged()
-            return session.copy(openTabIds = session.openTabIds.toMutableSet())
+            return candidateSession.copy(openTabIds = candidateSession.openTabIds.toMutableSet())
         }
     }
 
-    /** Called if Profile binding failed on WebView creation so the tab/session bookkeeping is rolled back. */
-    fun rollbackTabRegistration(tabId: String) {
-        onTabClosed(tabId, destroyViewsHook = null)
+    /**
+     * Called by BrowserHost immediately after WebViewCompat.setProfile succeeds, passing the set of
+     * Profile N directories present in app_webview BEFORE and AFTER setProfile.
+     * Returns confirmed relative directory mapping, or null if mapping could not be safely proven.
+     */
+    fun confirmProfileBindingAndRecordMapping(tabId: String, beforeDirs: Set<String>, afterDirs: Set<String>): String? {
+        val profileName = profileNameForTab(tabId) ?: return null
+        val added = (afterDirs - beforeDirs).filter { Regex("^Profile [1-9][0-9]*$").matches(it) }
+        val removed = (beforeDirs - afterDirs).filter { Regex("^Profile [1-9][0-9]*$").matches(it) }
+        markProfileLoadedInThisProcess(profileName)
+        // Re-binding a profile whose AwBrowserContext is ALREADY instantiated in this process
+        // (e.g. Activity recreation) returns the same in-memory Entry in AwBrowserContextStore and
+        // therefore creates NO new directory (added is empty). Our ledger already holds its confirmed
+        // mapping from the first setProfile in this process: reuse it after verifying the directory exists.
+        val priorMapping = ownershipStore.getRecord(profileName)?.relativeDirectoryMapping
+        if (added.isEmpty() && priorMapping != null && priorMapping in afterDirs && removed.isEmpty()) {
+            ownershipStore.update { recs, _ ->
+                val cur = recs[profileName] ?: return@update
+                recs[profileName] = cur.copy(
+                    relativeDirectoryMapping = priorMapping,
+                    storageDirectories = (cur.storageDirectories + priorMapping).distinct(),
+                    loadedProcessInstanceId = ownershipStore.processInstanceId,
+                    lastCleanupResult = "binding_reused_existing_in_process_context_mapping",
+                )
+            }
+            synchronized(stateLock) {
+                for ((_, s) in allSessions) {
+                    if (s.profileName == profileName && !s.closed) s.profileDirectoryMapping = priorMapping
+                }
+            }
+            return priorMapping
+        }
+        if (added.size != 1 || removed.isNotEmpty()) {
+            // Ambiguous directory mapping: do NOT persist any unproven path. Keep ownership at the name level,
+            // allow ProfileStore official cleanup by name later (once process exits), block page load now.
+            ownershipStore.update { recs, _ ->
+                val cur = recs[profileName] ?: return@update
+                recs[profileName] = cur.copy(
+                    lastCleanupResult = "directory_mapping_ambiguous_added=${added.size}_removed=${removed.size}",
+                    loadedProcessInstanceId = ownershipStore.processInstanceId,
+                )
+            }
+            lastDiagnostic = "binding_dir_diff_ambiguous added=$added removed=$removed"
+            return null
+        }
+        val mapping = added.single()
+        val ok = ownershipStore.update { recs, _ ->
+            val cur = recs[profileName] ?: return@update
+            recs[profileName] = cur.copy(
+                relativeDirectoryMapping = mapping,
+                storageDirectories = (cur.storageDirectories + mapping).distinct(),
+                loadedProcessInstanceId = ownershipStore.processInstanceId,
+                lastCleanupResult = "binding_dir_confirmed",
+            )
+        }
+        if (ok) {
+            synchronized(stateLock) {
+                for ((_, s) in allSessions) {
+                    if (s.profileName == profileName && !s.closed) {
+                        s.profileDirectoryMapping = mapping
+                    }
+                }
+            }
+            return mapping
+        }
+        return null
     }
 
-    /**
-     * Called by BrowserHost after a private tab is closed and its WebView(s) are detached & destroyed.
-     * If it was the last tab of the session, closes the session and calls ProfileStore.deleteProfile.
-     */
+    /** Rolls back a newly created session whose WebView failed binding, or whose directory diff proved dirty reuse. */
+    fun rollbackTabRegistration(tabId: String) {
+        val sid = sessionIdForTab(tabId)
+        onTabClosed(tabId, destroyViewsHook = null)
+        if (sid != null) {
+            synchronized(stateLock) {
+                // If rollback left no live tabs and session already closed, ensure group active pointer cleared.
+                if (allSessions[sid]?.closed == true) {
+                    groupActiveSessionId.entries.removeAll { it.value == sid }
+                }
+            }
+        }
+    }
+
+    fun cleanupOrphanedProfilesOnStartup(): OrphanCleanupReport {
+        val supported = isFeatureSupportedNow()
+        multiProfileSupported = supported
+        if (!supported) {
+            statusState = PrivateCleanupState.UnsupportedMultiProfile
+            lastDiagnostic = "multi_profile_unsupported_provider"
+            notifyChanged()
+            return OrphanCleanupReport(false, emptyList(), emptyList(), emptyList(), emptyList(), pendingNames.toList())
+        }
+
+        // Never adopt arbitrary enumerated private_<uuid> names into deletion without an ownership record.
+        // Enumerate ONLY for diagnostics and to cross-check ledger consistency.
+        val store = try {
+            profileStoreProvider()
+        } catch (t: Throwable) {
+            lastDiagnostic = "profile_store_unavailable:${t.javaClass.simpleName}"
+            statusState = PrivateCleanupState.PendingRetry
+            notifyChanged()
+            return OrphanCleanupReport(true, emptyList(), emptyList(), emptyList(), listOf("profile_store"), pendingNames.toList())
+        }
+
+        val enumerated: List<String> = try {
+            allProfileNamesFn?.invoke(store) ?: store.getAllProfileNames()
+        } catch (t: Throwable) {
+            lastDiagnostic = "enumerate_profiles_failed:${t.javaClass.simpleName}"
+            statusState = PrivateCleanupState.PendingRetry
+            notifyChanged()
+            return OrphanCleanupReport(true, emptyList(), emptyList(), emptyList(), listOf("enumerate"), pendingNames.toList())
+        }
+
+        val snap = ownershipStore.snapshot()
+        val unknownFound = enumerated.filter { name ->
+            isPrivateProfileName(name) && snap.records[name] == null
+        }.sorted()
+        lastDiagnostic = "startup_cleanup enumeratedPrivate=${enumerated.count { isPrivateProfileName(it) }} untrackedUnknown=${unknownFound.size} ledgerHealthy=${snap.healthy}"
+
+        val report = if (!snap.healthy) {
+            OrphanCleanupReport(
+                multiProfileSupported = true,
+                foundPrivateNames = emptyList(),
+                deletedAccepted = emptyList(),
+                alreadyAbsent = emptyList(),
+                failedNames = listOf("ownership_ledger_unhealthy"),
+                pendingRetryNames = emptyList(),
+                ownershipUnknownNames = unknownFound,
+                ownershipLedgerHealthy = false,
+            )
+        } else {
+            retryPendingCleanupInternal(enumerated.toSet()).copy(ownershipUnknownNames = unknownFound, ownershipLedgerHealthy = true)
+        }
+        if (!report.ownershipLedgerHealthy) {
+            statusState = PrivateCleanupState.PausedNeedsUpdate
+        }
+        scheduleRetryIfNeeded()
+        notifyChanged()
+        return report
+    }
+
+    private fun retryPendingCleanupInternal(existingNamesArg: Set<String>? = null): OrphanCleanupReport {
+        val supported = isFeatureSupportedNow()
+        multiProfileSupported = supported
+        if (!supported) {
+            val p = pendingNames.toList()
+            return OrphanCleanupReport(false, p, emptyList(), emptyList(), p, p)
+        }
+        val store = try {
+            profileStoreProvider()
+        } catch (_: Throwable) {
+            statusState = PrivateCleanupState.PendingRetry
+            val p = pendingNames.toList()
+            return OrphanCleanupReport(true, p, emptyList(), emptyList(), p, p)
+        }
+
+        val activeNames: Set<String>
+        val targets: List<String>
+        synchronized(stateLock) {
+            activeNames = allSessions.values.filter { !it.closed }.map { it.profileName }.toSet()
+            targets = ownershipStore.snapshot().records.values
+                .filter { isPendingLedgerState(it) && it.cleanupState != OwnershipCleanupState.OWNERSHIP_UNKNOWN }
+                .map { it.profileName }
+                .filter { it !in activeNames && it !in loadedInThisProcessNames }
+                .sorted()
+        }
+
+        val found = mutableListOf<String>()
+        val accepted = mutableListOf<String>()
+        val absent = mutableListOf<String>()
+        val failed = mutableListOf<String>()
+        val deferred = mutableListOf<String>()
+
+        val existingNames: Set<String>? = try {
+            existingNamesArg ?: (allProfileNamesFn?.invoke(store) ?: store.getAllProfileNames()).toSet()
+        } catch (_: Throwable) {
+            null
+        }
+
+        for (name in targets) {
+            if (!isPrivateProfileName(name)) continue // Ledger schema forbids non-private names anyway.
+            if (name in loadedInThisProcessNames) {
+                deferred.add(name)
+                continue
+            }
+            val rec = ownershipStore.getRecord(name) ?: continue
+            if (rec.cleanupState == OwnershipCleanupState.OWNERSHIP_UNKNOWN) continue
+
+            if (existingNames != null && name !in existingNames) {
+                // Verified absent from Chromium's registry: mark registry cleanup confirmed (NOT physical disk wipe).
+                val ok = ownershipStore.update { recs, _ ->
+                    val cur = recs[name] ?: return@update
+                    recs[name] = cur.copy(
+                        cleanupState = OwnershipCleanupState.DELETE_CONFIRMED,
+                        lifecycleState = OwnershipLifecycleState.CLOSED,
+                        cleanupAttemptCount = cur.cleanupAttemptCount + 1,
+                        lastCleanupAttemptAtMs = nowMs(),
+                        lastCleanupResult = "registry_verified_absent_disk_verified=${cur.diskCleanupVerified}",
+                    )
+                }
+                if (ok) {
+                    synchronized(stateLock) { consecutiveFailedAttempts.remove(name) }
+                    absent.add(name)
+                    continue
+                } else {
+                    failed.add(name)
+                    continue
+                }
+            }
+
+            found.add(name)
+            // Persist attempt state BEFORE invoking external API so mid-call process death recovers safely.
+            ownershipStore.update { recs, _ ->
+                val cur = recs[name] ?: return@update
+                recs[name] = cur.copy(
+                    lifecycleState = OwnershipLifecycleState.CLOSED,
+                    cleanupState = OwnershipCleanupState.PENDING_DELETE,
+                    lastCleanupResult = "attempting_profile_store_delete",
+                    lastCleanupAttemptAtMs = nowMs(),
+                )
+            }
+
+            try {
+                val okFlag = deleteProfileFn(store, name)
+                val postNames: Set<String>? = try {
+                    (allProfileNamesFn?.invoke(store) ?: store.getAllProfileNames()).toSet()
+                } catch (_: Throwable) {
+                    null
+                }
+                when {
+                    okFlag && (postNames == null || name !in postNames) -> {
+                        ownershipStore.update { recs, _ ->
+                            val cur = recs[name] ?: return@update
+                            recs[name] = cur.copy(
+                                cleanupState = OwnershipCleanupState.DELETE_CONFIRMED,
+                                lifecycleState = OwnershipLifecycleState.CLOSED,
+                                cleanupAttemptCount = cur.cleanupAttemptCount + 1,
+                                lastCleanupAttemptAtMs = nowMs(),
+                                lastCleanupResult = "delete_profile_accepted",
+                            )
+                        }
+                        synchronized(stateLock) { consecutiveFailedAttempts.remove(name) }
+                        accepted.add(name)
+                    }
+                    !okFlag && postNames != null && name !in postNames -> {
+                        ownershipStore.update { recs, _ ->
+                            val cur = recs[name] ?: return@update
+                            recs[name] = cur.copy(
+                                cleanupState = OwnershipCleanupState.DELETE_CONFIRMED,
+                                lifecycleState = OwnershipLifecycleState.CLOSED,
+                                cleanupAttemptCount = cur.cleanupAttemptCount + 1,
+                                lastCleanupAttemptAtMs = nowMs(),
+                                lastCleanupResult = "delete_profile_false_verified_absent",
+                            )
+                        }
+                        synchronized(stateLock) { consecutiveFailedAttempts.remove(name) }
+                        absent.add(name)
+                    }
+                    else -> {
+                        // false but name still present OR true with contradictory presence: unknown/failed, never success.
+                        recordDeleteFailure(name, "inconsistent_delete_result_true=${okFlag}_present=${postNames?.contains(name)}", countedAsException = false)
+                        failed.add(name)
+                    }
+                }
+            } catch (t: Throwable) {
+                if (isProfileInUseError(t)) {
+                    deferred.add(name)
+                    ownershipStore.update { recs, _ ->
+                        val cur = recs[name] ?: return@update
+                        recs[name] = cur.copy(
+                            cleanupState = OwnershipCleanupState.PENDING_COLD_START,
+                            lifecycleState = OwnershipLifecycleState.CLOSED,
+                            cleanupAttemptCount = cur.cleanupAttemptCount + 1,
+                            lastCleanupAttemptAtMs = nowMs(),
+                            lastCleanupResult = "in_use_deferred_to_cold_start",
+                        )
+                    }
+                    synchronized(stateLock) {
+                        loadedInThisProcessNames.add(name)
+                        if (!privateSessionPaused) statusState = PrivateCleanupState.PendingColdStart
+                    }
+                } else {
+                    failed.add(name)
+                    recordDeleteFailure(name, "exception:${t.javaClass.simpleName}", countedAsException = true, throwable = t)
+                }
+            }
+        }
+
+        synchronized(stateLock) {
+            if (!privateSessionPaused) {
+                when {
+                    activeSessionsExistLocked() -> statusState = PrivateCleanupState.Active
+                    pendingNames.any { it !in loadedInThisProcessNames } -> statusState = PrivateCleanupState.PendingRetry
+                    pendingNames.isNotEmpty() -> statusState = PrivateCleanupState.PendingColdStart
+                    else -> statusState = if (failed.isEmpty()) PrivateCleanupState.Idle else PrivateCleanupState.PendingRetry
+                }
+            }
+        }
+        lastDiagnostic = "orphan_cleanup found=${found.size} accepted=${accepted.size} absent=${absent.size} deferred=${deferred.size} failed=${failed.size} pending=${pendingNames.size}"
+        return OrphanCleanupReport(supported, found, accepted, absent, failed, pendingNames.toList())
+    }
+
+    private fun recordDeleteFailure(name: String, reason: String, countedAsException: Boolean, throwable: Throwable? = null) {
+        val persistOk = ownershipStore.update { recs, _ ->
+            val cur = recs[name] ?: return@update
+            recs[name] = cur.copy(
+                lifecycleState = OwnershipLifecycleState.CLOSED,
+                cleanupState = OwnershipCleanupState.DELETE_FAILED,
+                cleanupAttemptCount = cur.cleanupAttemptCount + 1,
+                lastCleanupAttemptAtMs = nowMs(),
+                lastCleanupResult = reason,
+            )
+        }
+        synchronized(stateLock) {
+            val count = (consecutiveFailedAttempts[name] ?: 0) + (if (countedAsException) 1 else 0)
+            consecutiveFailedAttempts[name] = count
+            if (countedAsException && throwable is IllegalStateException && count >= PAUSE_THRESHOLD_FAILURES) {
+                privateSessionPaused = true
+                statusState = PrivateCleanupState.PausedNeedsUpdate
+            } else if (!privateSessionPaused) {
+                statusState = PrivateCleanupState.PendingRetry
+            }
+            lastDiagnostic = "delete_profile_failed:$name:$reason:ledgerSaved=$persistOk"
+        }
+    }
+
+    private fun activeSessionsExistLocked(): Boolean = allSessions.values.any { !it.closed }
+
+    /** Removes a tab from its current session and closes that session if it now has no tabs. */
+    fun releaseTabRegistrationOnly(tabId: String): String? {
+        val profileToClose: String?
+        synchronized(stateLock) {
+            val sid = sessionIdByTab.remove(tabId)
+            val s = sid?.let { allSessions[it] }
+            if (s != null) {
+                s.openTabIds.remove(tabId)
+                if (s.openTabIds.isEmpty() && !s.closed) {
+                    s.closed = true
+                    profileToClose = s.profileName
+                } else {
+                    profileToClose = null
+                }
+                groupActiveSessionId.entries.removeAll { it.value == sid }
+            } else {
+                profileToClose = null
+            }
+        }
+        if (profileToClose != null) {
+            ownershipStore.update { recs, _ ->
+                val cur = recs[profileToClose] ?: return@update
+                if (cur.cleanupState != OwnershipCleanupState.OWNERSHIP_UNKNOWN) {
+                    recs[profileToClose] = cur.copy(
+                        lifecycleState = OwnershipLifecycleState.CLOSED,
+                        cleanupState = OwnershipCleanupState.PENDING_COLD_START,
+                        lastCleanupResult = "binding_rejected_reused_dir_pending_cold_start",
+                    )
+                }
+            }
+        }
+        return profileToClose
+    }
+
+    /** Reconciles session openTabIds against the authoritative Rust core tab set after Activity recreation. */
+    fun reconcileWithOpenTabs(openTabIdsInCore: Set<String>) {
+        val emptyProfileNames = mutableListOf<String>()
+        synchronized(stateLock) {
+            for (t in sessionIdByTab.keys.toList()) {
+                if (t !in openTabIdsInCore) {
+                    val sid = sessionIdByTab.remove(t)
+                    val s = sid?.let { allSessions[it] }
+                    s?.openTabIds?.remove(t)
+                }
+            }
+            for (s in allSessions.values.filter { !it.closed }.toList()) {
+                s.openTabIds.retainAll { it in openTabIdsInCore }
+                if (s.openTabIds.isEmpty()) {
+                    s.closed = true
+                    groupActiveSessionId.entries.removeAll { it.value == s.sessionId }
+                    emptyProfileNames.add(s.profileName)
+                }
+            }
+        }
+        for (profile in emptyProfileNames) {
+            ownershipStore.update { recs, _ ->
+                val cur = recs[profile] ?: return@update
+                if (cur.cleanupState != OwnershipCleanupState.OWNERSHIP_UNKNOWN) {
+                    recs[profile] = cur.copy(
+                        lifecycleState = OwnershipLifecycleState.CLOSED,
+                        cleanupState = OwnershipCleanupState.PENDING_COLD_START,
+                        lastCleanupResult = "reconciled_no_open_core_tabs",
+                    )
+                }
+            }
+            synchronized(stateLock) { allSessions.values.removeAll { it.profileName == profile } }
+        }
+        notifyChanged()
+    }
+
     fun onTabClosed(
         tabId: String,
         destroyViewsHook: ((Set<String>) -> Unit)?,
         destroyExtraHook: ((Set<String>) -> Unit)? = null,
     ): SessionCloseOutcome {
-        val sessionToClose: PrivateSession?
+        val closingSessionId: String?
+        val idsToDestroy = mutableSetOf(tabId)
         synchronized(stateLock) {
             val sid = sessionIdByTab.remove(tabId) ?: return SessionCloseOutcome.NoPrivateTabsClosed
             val session = allSessions[sid] ?: return SessionCloseOutcome.NoPrivateTabsClosed
             session.openTabIds.remove(tabId)
-            sessionToClose = if (session.openTabIds.isEmpty() && !session.closed) {
+            closingSessionId = if (session.openTabIds.isEmpty() && !session.closed) {
                 session.closed = true
-                if (activeSession?.sessionId == sid) {
-                    activeSession = null
-                }
-                session
+                groupActiveSessionId.entries.removeAll { it.value == sid }
+                sid
             } else {
                 null
             }
-            if (sessionToClose == null) {
-                notifyChanged()
-                return SessionCloseOutcome.NoPrivateTabsClosed
-            }
+        }
+        if (closingSessionId == null) {
+            notifyChanged()
+            return SessionCloseOutcome.NoPrivateTabsClosed
+        }
+        return finishClosingSession(closingSessionId, idsToDestroy, destroyViewsHook, destroyExtraHook)
+    }
+
+    private fun closeSessionByProfileName(profileName: String): SessionCloseOutcome {
+        val sid: String
+        val idsToDestroy: Set<String>
+        synchronized(stateLock) {
+            val s = allSessions.values.firstOrNull { it.profileName == profileName && !it.closed } ?: return SessionCloseOutcome.NoPrivateTabsClosed
+            s.closed = true
+            s.openTabIds.forEach { sessionIdByTab.remove(it) }
+            idsToDestroy = s.openTabIds.toSet()
+            groupActiveSessionId.entries.removeAll { it.value == s.sessionId }
+            sid = s.sessionId
+        }
+        return finishClosingSession(sid, idsToDestroy, null, null)
+    }
+
+    private fun finishClosingSession(
+        sessionId: String,
+        idsToDestroy: Set<String>,
+        destroyViewsHook: ((Set<String>) -> Unit)?,
+        destroyExtraHook: ((Set<String>) -> Unit)?,
+    ): SessionCloseOutcome {
+        val closing = synchronized(stateLock) { allSessions[sessionId] } ?: return SessionCloseOutcome.NoPrivateTabsClosed
+
+        // Persist CLOSING before destroying views.
+        ownershipStore.update { recs, _ ->
+            val cur = recs[closing.profileName] ?: return@update
+            recs[closing.profileName] = cur.copy(lifecycleState = OwnershipLifecycleState.CLOSING, cleanupState = OwnershipCleanupState.CLOSING)
         }
 
-        val closing = sessionToClose ?: return SessionCloseOutcome.NoPrivateTabsClosed
-        val idsToDestroy = closing.openTabIds.toMutableSet().apply { add(tabId) }
+        try { sessionDestroyHook?.invoke(idsToDestroy) } catch (_: Throwable) {}
+        try { destroyViewsHook?.invoke(idsToDestroy) } catch (_: Throwable) {}
+        try { destroyExtraHook?.invoke(idsToDestroy) } catch (_: Throwable) {}
 
-        // Mark invalid FIRST, cancel async work/permissions, then destroy WebViews.
-        sessionDestroyHook?.invoke(idsToDestroy)
-        destroyViewsHook?.invoke(idsToDestroy)
-        destroyExtraHook?.invoke(idsToDestroy)
+        // Persist PENDING_DELETE (closed, not confirmed) BEFORE calling deleteProfile.
+        val closedPersisted = ownershipStore.update { recs, _ ->
+            val cur = recs[closing.profileName] ?: return@update
+            recs[closing.profileName] = cur.copy(
+                lifecycleState = OwnershipLifecycleState.CLOSED,
+                cleanupState = OwnershipCleanupState.PENDING_DELETE,
+                lastCleanupResult = "session_closed_views_destroyed_pending_profile_store_delete",
+            )
+        }
 
-        val outcome = deleteClosedSessionProfile(closing.profileName)
+        val outcome: SessionCloseOutcome = if (!closedPersisted) {
+            // Ledger persistence failed: never call deleteProfile or claim success.
+            lastDiagnostic = "ledger_persist_failed_before_delete:${closing.profileName}"
+            SessionCloseOutcome.ClosedSessionPendingRetry
+        } else {
+            attemptDeleteClosedProfile(closing.profileName)
+        }
+
         synchronized(stateLock) {
             allSessions.remove(closing.sessionId)
-            persistPendingNames()
+            for (t in idsToDestroy) {
+                if (sessionIdByTab[t] == closing.sessionId) sessionIdByTab.remove(t)
+            }
         }
         scheduleRetryIfNeeded()
         notifyChanged()
         return outcome
     }
 
-    /** "Close all private tabs" button: invalidates all sessions, destroys views, deletes all private profiles. */
+    private fun attemptDeleteClosedProfile(profileName: String): SessionCloseOutcome {
+        if (!isFeatureSupportedNow()) {
+            ownershipStore.update { recs, _ ->
+                val cur = recs[profileName] ?: return@update
+                recs[profileName] = cur.copy(cleanupState = OwnershipCleanupState.PENDING_COLD_START, lastCleanupResult = "multi_profile_unsupported_now")
+            }
+            synchronized(stateLock) { statusState = PrivateCleanupState.PendingRetry }
+            return SessionCloseOutcome.ClosedSessionPendingRetry
+        }
+        val store = try {
+            profileStoreProvider()
+        } catch (t: Throwable) {
+            recordDeleteFailure(profileName, "store_unavailable:${t.javaClass.simpleName}", countedAsException = false)
+            return SessionCloseOutcome.ClosedSessionPendingRetry
+        }
+
+        return try {
+            val accepted = deleteProfileFn(store, profileName)
+            val postNames: Set<String>? = try {
+                (allProfileNamesFn?.invoke(store) ?: store.getAllProfileNames()).toSet()
+            } catch (_: Throwable) {
+                null
+            }
+            when {
+                accepted && (postNames == null || profileName !in postNames) -> {
+                    val persisted = ownershipStore.update { recs, _ ->
+                        val cur = recs[profileName] ?: return@update
+                        recs[profileName] = cur.copy(
+                            cleanupState = OwnershipCleanupState.DELETE_CONFIRMED,
+                            lifecycleState = OwnershipLifecycleState.CLOSED,
+                            cleanupAttemptCount = cur.cleanupAttemptCount + 1,
+                            lastCleanupAttemptAtMs = nowMs(),
+                            lastCleanupResult = "delete_profile_accepted",
+                        )
+                    }
+                    synchronized(stateLock) {
+                        consecutiveFailedAttempts.remove(profileName)
+                        if (persisted) {
+                            verifiedDeletedThisProcessNames.add(profileName)
+                            statusState = PrivateCleanupState.CleanupAccepted
+                            SessionCloseOutcome.ClosedSessionAndCleanupAccepted
+                        } else {
+                            statusState = PrivateCleanupState.PendingRetry
+                            SessionCloseOutcome.ClosedSessionPendingRetry
+                        }
+                    }
+                }
+                !accepted && postNames != null && profileName !in postNames -> {
+                    ownershipStore.update { recs, _ ->
+                        val cur = recs[profileName] ?: return@update
+                        recs[profileName] = cur.copy(
+                            cleanupState = OwnershipCleanupState.DELETE_CONFIRMED,
+                            lifecycleState = OwnershipLifecycleState.CLOSED,
+                            cleanupAttemptCount = cur.cleanupAttemptCount + 1,
+                            lastCleanupAttemptAtMs = nowMs(),
+                            lastCleanupResult = "delete_profile_false_verified_absent",
+                        )
+                    }
+                    synchronized(stateLock) {
+                        verifiedDeletedThisProcessNames.add(profileName)
+                        statusState = PrivateCleanupState.AlreadyAbsent
+                    }
+                    SessionCloseOutcome.ClosedSessionAlreadyAbsent
+                }
+                else -> {
+                    // false with unknown presence, or true with name still listed -> unknown/failed, NEVER confirmed.
+                    recordDeleteFailure(
+                        profileName,
+                        "unverified_delete_false_or_still_listed_post=$postNames",
+                        countedAsException = false,
+                    )
+                    SessionCloseOutcome.ClosedSessionPendingRetry
+                }
+            }
+        } catch (t: Throwable) {
+            if (isProfileInUseError(t)) {
+                loadedInThisProcessNames.add(profileName)
+                ownershipStore.update { recs, _ ->
+                    val cur = recs[profileName] ?: return@update
+                    recs[profileName] = cur.copy(
+                        cleanupState = OwnershipCleanupState.PENDING_COLD_START,
+                        lifecycleState = OwnershipLifecycleState.CLOSED,
+                        cleanupAttemptCount = cur.cleanupAttemptCount + 1,
+                        lastCleanupAttemptAtMs = nowMs(),
+                        loadedProcessInstanceId = ownershipStore.processInstanceId,
+                        lastCleanupResult = "in_use_deferred_to_cold_start",
+                    )
+                }
+                synchronized(stateLock) {
+                    if (!privateSessionPaused) statusState = PrivateCleanupState.PendingColdStart
+                }
+                lastDiagnostic = "delete_profile_in_use_deferred_to_cold_start"
+                SessionCloseOutcome.ClosedSessionPendingRetry
+            } else {
+                recordDeleteFailure(profileName, "exception:${t.javaClass.simpleName}", countedAsException = true, throwable = t)
+                SessionCloseOutcome.ClosedSessionPendingRetry
+            }
+        }
+    }
+
     fun closeAllPrivateSessions(
         closeTabsInCore: () -> Unit,
         destroyViewsHook: (Set<String>) -> Unit,
     ): SessionCloseOutcome {
-        val sessionsToClose: List<PrivateSession>
+        val toCloseIds: List<String>
         val allTabIds: Set<String>
         synchronized(stateLock) {
             val active = allSessions.values.filter { !it.closed }
@@ -571,29 +971,34 @@ class ProfileController private constructor(
                 closeTabsInCore()
                 return SessionCloseOutcome.NoPrivateTabsClosed
             }
-            sessionsToClose = active.map { s ->
-                s.closed = true
-                s.copy(openTabIds = s.openTabIds.toMutableSet())
-            }
+            toCloseIds = active.map { it.sessionId }
             allTabIds = (active.flatMap { it.openTabIds } + sessionIdByTab.keys).toSet()
-            allSessions.values.forEach { it.closed = true }
-            activeSession = null
+            for (s in active) {
+                s.closed = true
+                s.openTabIds.forEach { sessionIdByTab.remove(it) }
+            }
             sessionIdByTab.clear()
+            groupActiveSessionId.clear()
         }
 
-        // 1. Invalidate session state, cancel callbacks/permissions, close tabs in Rust core.
-        closeTabsInCore()
+        try { closeTabsInCore() } catch (_: Throwable) {}
+        try { sessionDestroyHook?.invoke(allTabIds) } catch (_: Throwable) {}
+        try { destroyViewsHook(allTabIds) } catch (_: Throwable) {}
 
-        // 2. Destroy and detach all associated WebViews.
-        sessionDestroyHook?.invoke(allTabIds)
-        destroyViewsHook(allTabIds)
-
-        // 3. Delete profiles by name without touching Default CookieManager.
         var anyPending = false
+        var anyAccepted = false
         var allAbsent = true
-        for (s in sessionsToClose) {
-            when (deleteClosedSessionProfile(s.profileName)) {
-                SessionCloseOutcome.ClosedSessionAndCleanupAccepted -> allAbsent = false
+        for (sid in toCloseIds) {
+            val profile = synchronized(stateLock) { allSessions[sid]?.profileName } ?: continue
+            ownershipStore.update { recs, _ ->
+                val cur = recs[profile] ?: return@update
+                recs[profile] = cur.copy(lifecycleState = OwnershipLifecycleState.CLOSED, cleanupState = OwnershipCleanupState.PENDING_DELETE)
+            }
+            when (attemptDeleteClosedProfile(profile)) {
+                SessionCloseOutcome.ClosedSessionAndCleanupAccepted -> {
+                    anyAccepted = true
+                    allAbsent = false
+                }
                 SessionCloseOutcome.ClosedSessionAlreadyAbsent -> Unit
                 else -> {
                     anyPending = true
@@ -602,129 +1007,43 @@ class ProfileController private constructor(
             }
         }
         synchronized(stateLock) {
-            val it = allSessions.iterator()
-            while (it.hasNext()) {
-                if (it.next().value.closed) it.remove()
-            }
-            persistPendingNames()
+            allSessions.entries.removeAll { it.key in toCloseIds }
         }
         scheduleRetryIfNeeded()
         val result = when {
             anyPending -> SessionCloseOutcome.ClosedSessionPendingRetry
             allAbsent -> SessionCloseOutcome.ClosedSessionAlreadyAbsent
-            else -> SessionCloseOutcome.ClosedSessionAndCleanupAccepted
+            anyAccepted -> SessionCloseOutcome.ClosedSessionAndCleanupAccepted
+            else -> SessionCloseOutcome.NoPrivateTabsClosed
         }
         notifyChanged()
         return result
     }
 
-    private fun deleteClosedSessionProfile(profileName: String): SessionCloseOutcome {
-        if (!isFeatureSupportedNow()) {
-            synchronized(stateLock) {
-                pendingNames.add(profileName)
-                neverReuseNames.add(profileName)
-                statusState = PrivateCleanupState.PendingRetry
-                persistPendingNames()
-            }
-            return SessionCloseOutcome.ClosedSessionPendingRetry
-        }
-        val store = try {
-            profileStoreProvider()
-        } catch (t: Throwable) {
-            synchronized(stateLock) {
-                pendingNames.add(profileName)
-                neverReuseNames.add(profileName)
-                activePersistedNames.remove(profileName)
-                statusState = PrivateCleanupState.PendingRetry
-                persistPendingNames()
-                persistActiveProfileNames()
-            }
-            return SessionCloseOutcome.ClosedSessionPendingRetry
-        }
-
-        return try {
-            val accepted = deleteProfileFn(store, profileName)
-            synchronized(stateLock) {
-                neverReuseNames.add(profileName)
-                consecutiveFailedAttempts.remove(profileName)
-                if (accepted) {
-                    pendingNames.remove(profileName)
-                    deferredColdStartNames.remove(profileName)
-                    activePersistedNames.remove(profileName)
-                    statusState = PrivateCleanupState.CleanupAccepted
-                    persistPendingNames()
-                    persistActiveProfileNames()
-                    SessionCloseOutcome.ClosedSessionAndCleanupAccepted
-                } else {
-                    // false == name does not exist -> already gone; not displayed as "wiped from disk".
-                    pendingNames.remove(profileName)
-                    deferredColdStartNames.remove(profileName)
-                    activePersistedNames.remove(profileName)
-                    statusState = PrivateCleanupState.AlreadyAbsent
-                    persistPendingNames()
-                    persistActiveProfileNames()
-                    SessionCloseOutcome.ClosedSessionAlreadyAbsent
-                }
-            }
-        } catch (t: Throwable) {
-            if (isProfileInUseError(t)) {
-                // Chromium holds the loaded AwBrowserContext instance until process exit; defer
-                // physical cleanup to next cold start. This is expected lifecycle behavior, NOT
-                // a cleanup failure, so it never counts toward privateSessionPaused.
-                synchronized(stateLock) {
-                    pendingNames.add(profileName)
-                    deferredColdStartNames.add(profileName)
-                    neverReuseNames.add(profileName)
-                    activePersistedNames.remove(profileName)
-                    consecutiveFailedAttempts.remove(profileName)
-                    if (!privateSessionPaused) statusState = PrivateCleanupState.PendingColdStart
-                    persistPendingNames(sync = true)
-                    persistActiveProfileNames()
-                }
-                lastDiagnostic = "delete_profile_in_use_deferred_to_cold_start"
-                return SessionCloseOutcome.ClosedSessionPendingRetry
-            }
-            synchronized(stateLock) {
-                pendingNames.add(profileName)
-                neverReuseNames.add(profileName)
-                activePersistedNames.remove(profileName)
-                consecutiveFailedAttempts[profileName] = (consecutiveFailedAttempts[profileName] ?: 0) + 1
-                if (t is IllegalStateException && (consecutiveFailedAttempts[profileName] ?: 0) >= PAUSE_THRESHOLD_FAILURES) {
-                    privateSessionPaused = true
-                    statusState = PrivateCleanupState.PausedNeedsUpdate
-                } else {
-                    statusState = PrivateCleanupState.PendingRetry
-                }
-                persistPendingNames()
-                persistActiveProfileNames()
-            }
-            lastDiagnostic = "delete_profile_exception:${t.javaClass.simpleName}"
-            SessionCloseOutcome.ClosedSessionPendingRetry
-        }
+    fun retryPendingCleanupNow() {
+        retryPendingCleanupInternal()
+        notifyChanged()
     }
 
-    /** Test-only hook to simulate sustained cleanup failure recovery. */
     fun resetPauseStateForTest() {
         synchronized(stateLock) {
             privateSessionPaused = false
             consecutiveFailedAttempts.clear()
             statusState = when {
                 pendingNames.isEmpty() -> PrivateCleanupState.Idle
-                pendingNames.any { it !in deferredColdStartNames } -> PrivateCleanupState.PendingRetry
+                pendingNames.any { it !in loadedInThisProcessNames } -> PrivateCleanupState.PendingRetry
                 else -> PrivateCleanupState.PendingColdStart
             }
         }
         notifyChanged()
     }
 
-    companion object {
-        private const val PREFS_NAME = "private_profile_cleanup_v1"
-        private const val KEY_PENDING = "pending_profile_names"
-        private const val KEY_ACTIVE_PROFILES = "active_private_profile_names"
-        private const val PENDING_FILE_NAME = "pending_profile_cleanup.txt"
-        private const val ACTIVE_FILE_NAME = "active_private_profiles.txt"
-        private const val PAUSE_THRESHOLD_FAILURES = 3
+    fun ownershipStoreForInspection(): ProfileOwnershipStore = ownershipStore
 
+    fun loadedInThisProcessSnapshot(): Set<String> = synchronized(stateLock) { loadedInThisProcessNames.toSet() }
+
+    companion object {
+        private const val PAUSE_THRESHOLD_FAILURES = 3
         private val PRIVATE_PROFILE_REGEX = Regex(
             "^private_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
         )
@@ -733,25 +1052,44 @@ class ProfileController private constructor(
             name != "Default" && PRIVATE_PROFILE_REGEX.matches(name)
 
         fun createForApp(context: Context): ProfileController = ProfileController(
-            appContext = context.applicationContext,
-            featureChecker = { feature -> WebViewFeature.isFeatureSupported(feature) },
-            profileStoreProvider = { ProfileStore.getInstance() },
+            context.applicationContext,
+            { feature -> WebViewFeature.isFeatureSupported(feature) },
+            { ProfileStore.getInstance() },
+            { store, name -> store.deleteProfile(name) },
+            null,
+            System::currentTimeMillis,
+            null,
+            ProfileOwnershipStore.defaultForContext(context),
+            {
+                PrivateProfileJanitor.queryWebViewPackageInfoWithoutInit(context)
+            },
         ).apply { autoRetryEnabled = true }
 
-        /** Injectable factory for T04 simulations (missing MULTI_PROFILE, deleteProfile throwing, etc.). */
+        /** Isolated test factory: owns a unique temporary ownership directory by default to avoid cross-test pollution. */
         fun createForTest(
             context: Context,
             featureChecker: (String) -> Boolean,
             deleteProfileOverride: ((String) -> Boolean)? = null,
             profileStoreProviderOverride: (() -> ProfileStore)? = null,
+            ownershipStore: ProfileOwnershipStore? = null,
         ): ProfileController {
+            val store = ownershipStore ?: ProfileOwnershipStore(
+                File(context.cacheDir, "pc_test_ledger_${UUID.randomUUID()}")
+            )
             val provider = profileStoreProviderOverride ?: { ProfileStore.getInstance() }
             return ProfileController(
-                appContext = context.applicationContext,
-                featureChecker = featureChecker,
-                profileStoreProvider = provider,
-                deleteProfileFn = { store, name ->
-                    if (deleteProfileOverride != null) deleteProfileOverride(name) else store.deleteProfile(name)
+                context.applicationContext,
+                featureChecker,
+                provider,
+                { s, name ->
+                    if (deleteProfileOverride != null) deleteProfileOverride(name) else s.deleteProfile(name)
+                },
+                null,
+                System::currentTimeMillis,
+                null,
+                store,
+                {
+                    PrivateProfileJanitor.queryWebViewPackageInfoWithoutInit(context)
                 },
             )
         }
