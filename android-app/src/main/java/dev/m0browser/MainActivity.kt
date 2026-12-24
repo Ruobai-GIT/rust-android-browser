@@ -155,10 +155,6 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
-                    LaunchedEffect(host) {
-                        viewModel.handleExternalIntent(intent?.action, intent?.dataString)
-                    }
-
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
@@ -275,7 +271,9 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private var liveHost: BrowserHost? = null
+    private var placeholderHost: BrowserHost? = null
+    private var placeholderBridgeRef: dev.m0browser.browser.core.BrowserBridge? = null
+    private var hostReplaced: Boolean = false
 
     @Volatile
     private var realBridgeReady = false
@@ -297,50 +295,68 @@ class MainActivity : ComponentActivity() {
     private fun createOrReuseHost(): BrowserHost {
         val app = application as M0Application
         val pc = app.ensureProfileController()
-        val existing = liveHost
-        if (existing != null) return existing
         val memBridge = dev.m0browser.browser.core.BrowserBridge.createInMemory()
         val placeholder = BrowserHost(this, memBridge, pc, webContainer)
-        liveHost = placeholder
+        placeholderHost = placeholder
+        placeholderBridgeRef = memBridge
         app.getBrowserBridge { realBridge ->
             if (isFinishing || isDestroyed) return@getBrowserBridge
-            placeholder.releaseAll()
-            val realHost = BrowserHost(this, realBridge, (application as M0Application).ensureProfileController(), webContainer)
-            realHost.attachActivity(this)
-            realHost.addListener(object : BrowserHost.Listener {
-                override fun onStateChanged(
-                    snapshot: dev.m0browser.browser.core.BrowserSnapshotDto,
-                    statusMessage: String?,
-                ) {
-                    runOnUiThread { updateSecureWindowFlag(snapshot) }
-                }
-            })
-            liveHost = realHost
-            host = realHost
-            realBridgeReady = true
-            viewModel.attachHost(realHost)
+            switchHost(realBridge, app.ensureProfileController(), clearWebContainer = true)
             viewModel.handleExternalIntent(intent?.action, intent?.dataString)
-            viewModel.uiState.value
         }
-        return placeholder
+        // Return whatever is currently attached (realHost if callback ran synchronously, else placeholder).
+        return if (::host.isInitialized) host else placeholder
+    }
+
+    private fun switchHost(
+        realBridge: dev.m0browser.browser.core.BrowserBridge,
+        pc: dev.m0browser.browser.ProfileController,
+        clearWebContainer: Boolean,
+        force: Boolean = false,
+    ) {
+        if (hostReplaced && !force) return
+        if (clearWebContainer) {
+            webContainer.removeAllViews()
+        }
+        val oldRealHost: BrowserHost? = if (::host.isInitialized) host else null
+        runCatching { oldRealHost?.releaseAll() }
+        runCatching { placeholderHost?.releaseAll() }
+        placeholderHost = null
+        placeholderBridgeRef?.let { pb -> runCatching { pb.close() } }
+        placeholderBridgeRef = null
+
+        val realHost = BrowserHost(this, realBridge, pc, webContainer)
+        realHost.attachActivity(this)
+        realHost.addListener(object : BrowserHost.Listener {
+            override fun onStateChanged(
+                snapshot: dev.m0browser.browser.core.BrowserSnapshotDto,
+                statusMessage: String?,
+            ) {
+                runOnUiThread { updateSecureWindowFlag(snapshot) }
+            }
+        })
+        host = realHost
+        hostReplaced = true
+        realBridgeReady = true
+        viewModel.attachHost(realHost)
+
+        // Restore selected tab (or open a normal tab) on the new host so the screen is never blank.
+        val snap = realBridge.snapshot()
+        when {
+            snap.selectedTabId != null -> runCatching { realHost.selectTab(snap.selectedTabId!!) }
+            snap.tabs.firstOrNull { it.mode == 0u } != null ->
+                runCatching { realHost.selectTab(snap.tabs.first { it.mode == 0u }.tabId) }
+            else -> runCatching { realHost.openTab(0, selectNew = true) }
+        }
+        if (realBridge.snapshot().selectedTabId == null) {
+            runCatching { realHost.openTab(0, selectNew = true) }
+        }
     }
 
     private fun rebuildHostWithBridge(pc: dev.m0browser.browser.ProfileController) {
         (application as M0Application).getBrowserBridge { realBridge ->
             if (isFinishing || isDestroyed) return@getBrowserBridge
-            liveHost?.releaseAll()
-            val newHost = BrowserHost(this, realBridge, pc, webContainer)
-            newHost.attachActivity(this)
-            liveHost = newHost
-            host = newHost
-            realBridgeReady = true
-            viewModel.attachHost(newHost)
-            val snap = realBridge.snapshot()
-            if (snap.selectedTabId == null) {
-                newHost.openTab(0, selectNew = true)
-            } else {
-                newHost.selectTab(snap.selectedTabId!!)
-            }
+            switchHost(realBridge, pc, clearWebContainer = true, force = true)
         }
     }
 
@@ -370,21 +386,28 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        val snap = host.currentSnapshot()
+        val snap = if (::host.isInitialized) host.currentSnapshot() else return
         updateSecureWindowFlag(snap)
     }
 
     override fun onPause() {
-        host.saveNormalTabsNow()
+        if (::host.isInitialized) host.saveNormalTabsNow()
         super.onPause()
     }
 
     override fun onDestroy() {
-        host.detachActivity(this)
-        host.saveNormalTabsNow()
-        if (isFinishing) {
+        if (::host.isInitialized) {
+            host.detachActivity(this)
+            host.saveNormalTabsNow()
+            // Always release this Activity's WebViews on destroy (including rotation / config change),
+            // otherwise they stay attached to the old Activity's container and keep renderer processes alive.
+            // Rust unbindView checks viewId, so a newer Activity's bindings are never unbound by this.
             host.releaseAll()
         }
+        runCatching { placeholderHost?.releaseAll() }
+        placeholderHost = null
+        placeholderBridgeRef?.let { pb -> runCatching { pb.close() } }
+        placeholderBridgeRef = null
         if ((application as M0Application).pendingActivity === this) {
             (application as M0Application).pendingActivity = null
         }
@@ -393,7 +416,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_MODERATE) {
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_MODERATE && ::host.isInitialized) {
             host.onTrimMemory()
         }
     }

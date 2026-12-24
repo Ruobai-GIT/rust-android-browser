@@ -37,6 +37,7 @@ class AddressBarInputUiTest {
             rule.activity.isRealBridgeReadyForTest() &&
                 rule.activity.hostForTest().currentSnapshot().selectedTabId != null
         }
+        assertSelectedTabIsInRealSqliteBridge()
 
         // Make sure a normal tab (not private) is selected and clean of previous markers.
         val targetUrl = "https://appassets.androidplatform.net/test/p7.html"
@@ -181,5 +182,73 @@ class AddressBarInputUiTest {
             } catch (_: Throwable) {
             }
         }
+    }
+
+    @Test
+    fun addressBarStillWorksAfterActivityRecreation() {
+        M0TestSupport.waitUntil("real bridge ready before recreate", timeoutMs = 30_000L) {
+            rule.activity.isRealBridgeReadyForTest() &&
+                rule.activity.hostForTest().currentSnapshot().selectedTabId != null
+        }
+        assertSelectedTabIsInRealSqliteBridge()
+
+        // Simulate Activity recreation (screen rotation / dark mode toggle / locale change).
+        val scenario = rule.activityRule.scenario
+        scenario.recreate()
+        rule.waitForIdle()
+
+        M0TestSupport.waitUntil("host attached to real bridge with selected tab after recreate", timeoutMs = 20_000L) {
+            var ok = false
+            scenario.onActivity { a ->
+                ok = a.isRealBridgeReadyForTest() &&
+                    a.hostForTest().currentSnapshot().selectedTabId != null
+            }
+            ok
+        }
+        assertSelectedTabIsInRealSqliteBridge()
+
+        val targetUrl = "https://appassets.androidplatform.net/test/p6.html"
+        rule.onNodeWithContentDescription("address_bar").assertExists()
+        rule.onNodeWithContentDescription("address_bar").performClick()
+        rule.onNodeWithContentDescription("address_bar").performTextClearance()
+        rule.onNodeWithContentDescription("address_bar").performTextInput(targetUrl)
+        rule.waitForIdle()
+        rule.onNodeWithContentDescription("address_bar").assertTextEquals(targetUrl)
+        rule.onNodeWithContentDescription("address_bar").performImeAction()
+        rule.waitForIdle()
+
+        M0TestSupport.waitUntil("typed URL after recreate loads in visible WebView on real bridge", timeoutMs = 25_000L) {
+            val snapBox = arrayOfNulls<dev.m0browser.browser.core.BrowserSnapshotDto>(1)
+            val urlBox = arrayOfNulls<String>(1)
+            val visBox = BooleanArray(1)
+            scenario.onActivity { a ->
+                val host = a.hostForTest()
+                val snap = host.currentSnapshot()
+                val sel = snap.selectedTabId
+                val inst = sel?.let { host.getViewInstance(it) }
+                urlBox[0] = inst?.webView?.url
+                visBox[0] = inst != null && inst.webView.visibility == android.view.View.VISIBLE
+                snapBox[0] = snap
+            }
+            val realBridge = M0TestSupport.app().getBrowserBridgeBlocking(timeoutMs = 10_000L)
+            val sel = snapBox[0]?.selectedTabId
+            val inRealBridge = sel != null && realBridge.snapshot().tabs.any { it.tabId == sel }
+            val loaded = urlBox[0]?.startsWith(targetUrl) == true ||
+                snapBox[0]?.tabs?.firstOrNull { it.tabId == sel }?.confirmedUrl == targetUrl
+            (visBox[0] && inRealBridge && loaded) ||
+                throw AssertionError("after recreate: sel=$sel vis=${visBox[0]} url=${urlBox[0]} inRealBridge=$inRealBridge")
+        }
+    }
+
+    /** Fails if MainActivity is bound to an in-memory placeholder bridge instead of the shared SQLite bridge. */
+    private fun assertSelectedTabIsInRealSqliteBridge() {
+        val hostSnap = M0TestSupport.runOnMainSyncReturn { rule.activity.hostForTest().currentSnapshot() }
+        val sel = hostSnap.selectedTabId ?: throw AssertionError("host has no selected tab")
+        val realBridge = M0TestSupport.app().getBrowserBridgeBlocking(timeoutMs = 20_000L)
+        val realTabIds = realBridge.snapshot().tabs.map { it.tabId }.toSet()
+        assertTrue(
+            "UI host must use the real SQLite bridge (selected tab $sel not found in real bridge tabs $realTabIds)",
+            realTabIds.contains(sel),
+        )
     }
 }

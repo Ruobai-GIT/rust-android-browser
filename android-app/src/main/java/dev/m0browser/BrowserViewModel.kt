@@ -94,6 +94,12 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         }
         fileChooserListener = fcl
         h.addListener(fcl)
+        // Emit current snapshot immediately when switching hosts (e.g. after Activity recreation),
+        // so UI never stays on a stale/empty snapshot while waiting for the next event.
+        _uiState.value = _uiState.value.copy(
+            snapshot = h.currentSnapshot(),
+            statusMessage = h.lastStatusMessage ?: _uiState.value.statusMessage,
+        )
         flushPendingInput()
     }
 
