@@ -9,6 +9,8 @@ pub const CURRENT_SCHEMA_VERSION: i32 = 2;
 pub const DEFAULT_PAGE_LIMIT: u32 = 50;
 pub const MAX_PAGE_LIMIT: u32 = 200;
 
+pub type MigrationCrashHook<'a> = dyn FnMut(&'static str, &Path) + 'a;
+
 #[derive(Debug, Error)]
 pub enum StorageError {
     #[error("storage_full")]
@@ -82,13 +84,39 @@ pub struct Storage {
 
 impl Storage {
     pub fn open(path: &Path) -> Result<Self, StorageError> {
+        Self::open_with_hook(path, None)
+    }
+
+    /// Opens storage with an optional fault-injection hook used ONLY by crash-recovery tests.
+    /// Hook phases: "open_after_wal", "pre_backup_done", "mid_backup", "pre_migration_tx",
+    /// "mid_migration_tx", "post_migration_commit".
+    pub fn open_with_hook(
+        path: &Path,
+        mut hook: Option<&mut MigrationCrashHook<'_>>,
+    ) -> Result<Self, StorageError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| StorageError::Other(format!("create_dir_failed: {e}")))?;
         }
         let mut conn = Connection::open(path)?;
-        conn.busy_timeout(std::time::Duration::from_millis(2000))?;
-        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
+        conn.busy_timeout(std::time::Duration::from_millis(5_000))?;
+        // synchronous=FULL in WAL mode guarantees committed transactions survive both process SIGKILL
+        // and OS/power crashes; WAL recovery replays committed frames automatically on next open.
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;",
+        )?;
+        if let Some(h) = hook.as_deref_mut() {
+            h("open_after_wal", path);
+        }
+
+        // Reset any persistent max_page_count left behind by an interrupted test/fault-injection run.
+        let max_pages: i64 = conn
+            .pragma_query_value(None, "max_page_count", |r| r.get(0))
+            .unwrap_or(1_073_741_823);
+        if max_pages < 1_000_000 {
+            let _ = conn.execute_batch("PRAGMA max_page_count = 1073741823;");
+        }
+
         let version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if version > CURRENT_SCHEMA_VERSION {
             return Err(StorageError::MigrationFailed(
@@ -96,19 +124,75 @@ impl Storage {
             ));
         }
         if version > 0 && version < CURRENT_SCHEMA_VERSION {
-            // Create a consistent SQLite backup before any migration mutates pages (T08).
+            // Verify existing primary DB integrity before backing up.
+            let quick: String = conn
+                .query_row("PRAGMA quick_check", [], |r| r.get(0))
+                .unwrap_or_else(|_| "error".to_string());
+            if quick != "ok" {
+                return Err(StorageError::MigrationFailed("pre_migration_integrity_check_failed".to_string()));
+            }
+            // Create a consistent SQLite Online Backup before any migration mutates pages (T08).
             let backup_path = sibling_backup_path(path);
-            let mut backup_conn = Connection::open(&backup_path)?;
+            let tmp_backup = sibling_backup_tmp_path(path);
+            let _ = std::fs::remove_file(&tmp_backup);
             {
-                let backup = Backup::new(&conn, &mut backup_conn).map_err(|e| {
-                    StorageError::Other(format!("pre_migration_backup_open_failed: {e}"))
+                let mut backup_conn = Connection::open(&tmp_backup).map_err(|e| {
+                    StorageError::MigrationFailed(format!("pre_migration_backup_open_failed: {e}"))
                 })?;
-                backup.run_to_completion(100, std::time::Duration::from_millis(5), None).map_err(
-                    |e| StorageError::Other(format!("pre_migration_backup_failed: {e}")),
-                )?;
+                // Use stepwise Backup::run via backup step loop so crash tests can interrupt mid-backup.
+                use rusqlite::backup::StepResult;
+                if hook.is_some() {
+                    let backup = Backup::new(&conn, &mut backup_conn).map_err(|e| {
+                        StorageError::MigrationFailed(format!("pre_migration_backup_new_failed: {e}"))
+                    })?;
+                    let mut steps = 0u32;
+                    loop {
+                        match backup.step(8).map_err(|e| StorageError::MigrationFailed(format!("pre_migration_backup_step_failed: {e}")))? {
+                            StepResult::Done => break,
+                            StepResult::More => {
+                                steps += 1;
+                                if let Some(h) = hook.as_deref_mut() {
+                                    h("mid_backup", &tmp_backup);
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                            }
+                            StepResult::Busy | StepResult::Locked => {
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
+                            _ => break,
+                        }
+                    }
+                    let _ = steps;
+                } else {
+                    let backup = Backup::new(&conn, &mut backup_conn).map_err(|e| {
+                        StorageError::MigrationFailed(format!("pre_migration_backup_new_failed: {e}"))
+                    })?;
+                    backup.run_to_completion(32, std::time::Duration::from_millis(2), None).map_err(|e| {
+                        StorageError::MigrationFailed(format!("pre_migration_backup_failed: {e}"))
+                    })?;
+                }
+            }
+            // Validate the backup BEFORE promoting it to .bak and BEFORE migrating main DB.
+            {
+                let bconn = Connection::open(&tmp_backup).map_err(|e| {
+                    StorageError::MigrationFailed(format!("pre_migration_backup_verify_open: {e}"))
+                })?;
+                let bver: i32 = bconn.pragma_query_value(None, "user_version", |r| r.get(0)).map_err(|e| {
+                    StorageError::MigrationFailed(format!("pre_migration_backup_verify_version: {e}"))
+                })?;
+                if bver != version {
+                    let _ = std::fs::remove_file(&tmp_backup);
+                    return Err(StorageError::MigrationFailed("pre_migration_backup_version_mismatch".to_string()));
+                }
+            }
+            std::fs::rename(&tmp_backup, &backup_path).map_err(|e| {
+                StorageError::MigrationFailed(format!("pre_migration_backup_promote_failed: {e}"))
+            })?;
+            if let Some(h) = hook.as_deref_mut() {
+                h("pre_backup_done", path);
             }
         }
-        Self::migrate(&mut conn, version)?;
+        Self::migrate_with_hook(&mut conn, version, path, &mut hook)?;
         Ok(Self {
             conn,
             db_path: Some(path.to_path_buf()),
@@ -119,7 +203,7 @@ impl Storage {
     pub fn in_memory() -> Result<Self, StorageError> {
         let mut conn = Connection::open_in_memory()?;
         conn.busy_timeout(std::time::Duration::from_millis(1000))?;
-        Self::migrate(&mut conn, 0)?;
+        Self::migrate_with_hook(&mut conn, 0, Path::new(""), &mut None)?;
         Ok(Self {
             conn,
             db_path: None,
@@ -127,9 +211,17 @@ impl Storage {
         })
     }
 
-    fn migrate(conn: &mut Connection, from_version: i32) -> Result<(), StorageError> {
+    fn migrate_with_hook(
+        conn: &mut Connection,
+        from_version: i32,
+        path: &Path,
+        hook: &mut Option<&mut MigrationCrashHook<'_>>,
+    ) -> Result<(), StorageError> {
         if from_version == CURRENT_SCHEMA_VERSION {
             return Ok(());
+        }
+        if let Some(h) = hook.as_deref_mut() {
+            h("pre_migration_tx", path);
         }
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -137,14 +229,29 @@ impl Storage {
         if from_version == 0 {
             tx.execute_batch(SCHEMA_V2_SQL).map_err(StorageError::from)?;
         } else if from_version == 1 {
-            tx.execute_batch(MIGRATE_1_TO_2_SQL).map_err(StorageError::from)?;
+            // Execute step by step to allow deterministic mid-migration kill hook between DDL statements.
+            let statements = MIGRATE_1_TO_2_STATEMENTS;
+            for (idx, stmt) in statements.iter().enumerate() {
+                tx.execute_batch(stmt).map_err(StorageError::from)?;
+                if idx == 0 {
+                    if let Some(h) = hook.as_deref_mut() {
+                        h("mid_migration_tx", path);
+                    }
+                }
+            }
         } else {
             return Err(StorageError::MigrationFailed(format!(
                 "unsupported_schema_version_{from_version}"
             )));
         }
         tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
+        if let Some(h) = hook.as_deref_mut() {
+            h("before_migration_commit", path);
+        }
         tx.commit().map_err(StorageError::from)?;
+        if let Some(h) = hook.as_deref_mut() {
+            h("post_migration_commit", path);
+        }
         Ok(())
     }
 
@@ -530,6 +637,12 @@ fn sibling_backup_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+fn sibling_backup_tmp_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".pre-migration.bak.tmp");
+    PathBuf::from(name)
+}
+
 fn normalize_limit(limit: u32) -> u32 {
     if limit == 0 {
         DEFAULT_PAGE_LIMIT
@@ -633,18 +746,12 @@ CREATE TABLE bookmark (
 );
 "#;
 
-const MIGRATE_1_TO_2_SQL: &str = r#"
-ALTER TABLE normal_tab ADD COLUMN position INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE normal_tab ADD COLUMN selected INTEGER NOT NULL DEFAULT 0;
-UPDATE normal_tab SET position = rowid;
-CREATE TABLE IF NOT EXISTS visit (
-    nav_id TEXT PRIMARY KEY NOT NULL,
-    url TEXT NOT NULL,
-    title TEXT NOT NULL DEFAULT '',
-    visited_at_ms INTEGER NOT NULL,
-    epoch INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS idx_visit_time ON visit(visited_at_ms DESC, nav_id DESC);
-CREATE INDEX IF NOT EXISTS idx_bookmark_time ON bookmark(created_at_ms DESC, id DESC);
-"#;
+const MIGRATE_1_TO_2_STATEMENTS: &[&str] = &[
+    "ALTER TABLE normal_tab ADD COLUMN position INTEGER NOT NULL DEFAULT 0;",
+    "ALTER TABLE normal_tab ADD COLUMN selected INTEGER NOT NULL DEFAULT 0;",
+    "UPDATE normal_tab SET position = rowid;",
+    "CREATE TABLE IF NOT EXISTS visit (nav_id TEXT PRIMARY KEY NOT NULL, url TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', visited_at_ms INTEGER NOT NULL, epoch INTEGER NOT NULL DEFAULT 0);",
+    "CREATE INDEX IF NOT EXISTS idx_visit_time ON visit(visited_at_ms DESC, nav_id DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_bookmark_time ON bookmark(created_at_ms DESC, id DESC);",
+];
 

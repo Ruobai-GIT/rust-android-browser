@@ -118,6 +118,8 @@ pub struct StateDelta {
 struct NavRound {
     nav_id: String,
     initial_url: String,
+    known_urls: HashSet<String>,
+    saw_redirect: bool,
     commit_visible_url: Option<String>,
     failed: bool,
     ambiguous: bool,
@@ -405,16 +407,20 @@ impl TabStateMachine {
         entry.snapshot.nav_seq = entry.snapshot.nav_seq.saturating_add(1);
         let seq = entry.snapshot.nav_seq;
         entry.snapshot.loading = true;
+        let mut known = HashSet::new();
+        known.insert(clean_url.clone());
         entry.insert_round(
             seq,
             NavRound {
                 nav_id: uuid::Uuid::new_v4().to_string(),
                 initial_url: clean_url,
+                known_urls: known,
+                saw_redirect: false,
                 commit_visible_url: None,
                 failed: false,
                 ambiguous: false,
                 recorded: false,
-                user_initiated: !matches!(source, InputSource::Restore),
+                user_initiated: !matches!(source, InputSource::Restore | InputSource::InPage),
                 started_events: 0,
             },
         );
@@ -440,12 +446,9 @@ impl TabStateMachine {
         match event {
             PageEvent::PageStarted { url, is_redirect } => {
                 let clean = url.trim().to_string();
-                if binding.nav_seq > entry.snapshot.nav_seq {
+                if binding.nav_seq > entry.snapshot.nav_seq || !is_valid_web_url(&clean) {
                     return Ok(delta);
                 }
-                // WebView may emit PageStarted for in-page / non-loadUrl navigations under current seq
-                // without a preceding begin_navigation. Open a new round only when this is a new
-                // top-level start on the current view and no active (unrecorded) round matches it.
                 if !*is_redirect && binding.nav_seq == entry.snapshot.nav_seq {
                     let needs_implicit_round = match entry.rounds.get(&binding.nav_seq) {
                         None => false,
@@ -454,16 +457,21 @@ impl TabStateMachine {
                     if needs_implicit_round {
                         entry.snapshot.nav_seq = entry.snapshot.nav_seq.saturating_add(1);
                         let seq = entry.snapshot.nav_seq;
+                        let mut known = HashSet::new();
+                        known.insert(clean.clone());
                         entry.insert_round(
                             seq,
                             NavRound {
                                 nav_id: uuid::Uuid::new_v4().to_string(),
                                 initial_url: clean,
+                                known_urls: known,
+                                saw_redirect: false,
                                 commit_visible_url: None,
                                 failed: false,
                                 ambiguous: false,
                                 recorded: false,
-                                user_initiated: true,
+                                // Implicit loads have unproven origin: never mark user_initiated for auto-restore.
+                                user_initiated: false,
                                 started_events: 1,
                             },
                         );
@@ -479,30 +487,37 @@ impl TabStateMachine {
                     if !is_current_round {
                         return Ok(delta);
                     }
+                    let mut known = HashSet::new();
+                    known.insert(clean.clone());
                     entry.insert_round(
                         binding.nav_seq,
                         NavRound {
                             nav_id: uuid::Uuid::new_v4().to_string(),
                             initial_url: clean.clone(),
+                            known_urls: known,
+                            saw_redirect: false,
                             commit_visible_url: None,
                             failed: false,
                             ambiguous: false,
                             recorded: false,
-                            user_initiated: true,
+                            user_initiated: false,
                             started_events: 0,
                         },
                     );
                 }
                 if let Some(round) = entry.rounds.get_mut(&binding.nav_seq) {
                     round.started_events = round.started_events.saturating_add(1);
-                    if !*is_redirect {
-                        if round.started_events > 1 {
-                            // Two distinct non-redirect main frame loads observed inside one
-                            // navigation sequence without an intervening nav_seq bump: ownership is
-                            // ambiguous (fast A -> B without loadUrl interception), skip visit.
-                            round.ambiguous = true;
-                        }
-                        round.initial_url = clean;
+                    if *is_redirect {
+                        round.saw_redirect = true;
+                        round.known_urls.insert(clean.clone());
+                    } else if round.started_events == 1 && (round.initial_url == clean || round.initial_url.is_empty()) {
+                        round.initial_url = clean.clone();
+                        round.known_urls.insert(clean.clone());
+                    } else if round.initial_url != clean {
+                        // Distinct non-redirect loads in the same round: ownership ambiguous.
+                        round.ambiguous = true;
+                        round.saw_redirect = true;
+                        round.known_urls.insert(clean.clone());
                     }
                 }
                 if is_current_round {
@@ -511,41 +526,70 @@ impl TabStateMachine {
             }
             PageEvent::PageCommitVisible { url } => {
                 let clean = url.trim().to_string();
+                if !is_valid_web_url(&clean) {
+                    return Ok(delta);
+                }
                 if !entry.rounds.contains_key(&binding.nav_seq) {
                     if binding.nav_seq != entry.snapshot.nav_seq {
                         return Ok(delta);
                     }
+                    let mut known = HashSet::new();
+                    known.insert(clean.clone());
                     entry.insert_round(
                         binding.nav_seq,
                         NavRound {
                             nav_id: uuid::Uuid::new_v4().to_string(),
                             initial_url: clean.clone(),
+                            known_urls: known,
+                            saw_redirect: false,
                             commit_visible_url: None,
                             failed: false,
                             ambiguous: false,
                             recorded: false,
-                            user_initiated: true,
+                            user_initiated: false,
                             started_events: 1,
                         },
                     );
                 }
-                let mut confirmed_for_current = None;
+                let mut confirmed_for_current: Option<(String, Option<String>)> = None;
                 if let Some(round) = entry.rounds.get_mut(&binding.nav_seq) {
-                    if round.commit_visible_url.is_some()
-                        && round.commit_visible_url.as_deref() != Some(clean.as_str())
-                    {
-                        // Two different pages committed visible within the same round -> ambiguous.
+                    // URL must belong to this round's navigation chain (initial URL or observed redirect).
+                    let same_doc = round.initial_url.split('#').next() == clean.split('#').next();
+                    if !round.known_urls.contains(&clean) && !same_doc && round.commit_visible_url.as_deref() != Some(clean.as_str()) {
+                        // URL not part of this navigation chain: do not overwrite confirmed_url.
+                        return Ok(delta);
+                    }
+                    if round.commit_visible_url.is_some() && round.commit_visible_url.as_deref() != Some(clean.as_str()) {
                         round.ambiguous = true;
                     }
                     round.commit_visible_url = Some(clean.clone());
-                    if binding.nav_seq == entry.snapshot.nav_seq && is_valid_web_url(&clean) {
-                        confirmed_for_current = Some(clean);
+                    if binding.nav_seq == entry.snapshot.nav_seq {
+                        // Bundle restore (tryRestoreState) re-emits page_commit_visible with user_initiated=false
+                        // on the SAME already-confirmed URL: preserve its existing safe restore_url in that case.
+                        let same_confirmed_safe_restore = entry.snapshot.confirmed_url == clean
+                            && entry.snapshot.restore_url.as_deref() == Some(clean.as_str());
+                        let restore = if mode == TabMode::Normal
+                            && !round.saw_redirect
+                            && !round.ambiguous
+                            && is_safe_auto_restore_url(&clean)
+                            && (round.user_initiated || same_confirmed_safe_restore)
+                        {
+                            Some(clean.clone())
+                        } else {
+                            None
+                        };
+                        confirmed_for_current = Some((clean, restore));
                     }
                 }
-                if let Some(c) = confirmed_for_current {
-                    entry.snapshot.confirmed_url = c;
-                    entry.snapshot.revision = entry.snapshot.revision.saturating_add(1);
-                    delta.changed = true;
+                if let Some((c, restore)) = confirmed_for_current {
+                    if entry.snapshot.confirmed_url != c || entry.snapshot.restore_url != restore {
+                        entry.snapshot.confirmed_url = c;
+                        entry.snapshot.restore_url = restore;
+                        // New page committed: never display prior page's title on the new URL.
+                        entry.snapshot.title = String::new();
+                        entry.snapshot.revision = entry.snapshot.revision.saturating_add(1);
+                        delta.changed = true;
+                    }
                 }
             }
             PageEvent::PageFinished { url } => {
@@ -567,6 +611,7 @@ impl TabStateMachine {
                     if !round.recorded
                         && !round.failed
                         && !round.ambiguous
+                        && round.known_urls.contains(&clean)
                         && matches_commit
                         && mode == TabMode::Normal
                         && is_valid_web_url(&clean)
@@ -577,7 +622,7 @@ impl TabStateMachine {
                             round.nav_id.clone(),
                             binding.tab_id.clone(),
                             clean.clone(),
-                            round.user_initiated,
+                            round.user_initiated && !round.saw_redirect,
                             is_simple_https,
                         ));
                     }

@@ -10,6 +10,7 @@ pub enum InputSource {
     Bookmark,
     Restore,
     ExternalView,
+    InPage,
 }
 
 impl InputSource {
@@ -19,6 +20,7 @@ impl InputSource {
             "bookmark" => Some(Self::Bookmark),
             "restore" => Some(Self::Restore),
             "external_view" => Some(Self::ExternalView),
+            "in_page" => Some(Self::InPage),
             _ => None,
         }
     }
