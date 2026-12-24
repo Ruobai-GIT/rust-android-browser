@@ -105,23 +105,26 @@ jobs:
   emulator-tests:
     needs: build-release
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: api35_x86_64_full_suite
-            sdk: "system-images;android-35;google_apis;x86_64"
+            api_level: "35"
+            target: google_apis
             abi: x86_64
             expect_page_size: 4096
             suite: full
           - name: api35_x86_64_ps16k
-            sdk: "system-images;android-35;google_apis_ps16k;x86_64"
+            api_level: "35"
+            target: google_apis_ps16k
             abi: x86_64
             expect_page_size: 16384
             suite: ps16k
           - name: api29_x86_64_no_multi_profile
-            sdk: "system-images;android-29;google_apis;x86_64"
+            api_level: "29"
+            target: google_apis
             abi: x86_64
             expect_page_size: 4096
             suite: api29
@@ -134,33 +137,13 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Enable KVM and install emulator system image
+      - name: Enable KVM
         run: |
-          export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_HOME}"
-          if [ -z "$ANDROID_HOME" ] || [ ! -d "$ANDROID_HOME" ]; then
-            ANDROID_HOME=/usr/local/lib/android/sdk
-          fi
-          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
-          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
-          echo "$ANDROID_HOME/emulator" >> "$GITHUB_PATH"
-          SDKMANAGER="$(command -v sdkmanager || ls -1 "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | tail -n 1)"
-          AVDMANAGER="$(command -v avdmanager || ls -1 "$ANDROID_HOME"/cmdline-tools/*/bin/avdmanager | tail -n 1)"
-          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
-          echo "AVDMANAGER=$AVDMANAGER" >> "$GITHUB_ENV"
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="666"' | sudo tee /etc/udev/rules.d/99-kvm.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger
           sudo chmod 666 /dev/kvm || true
           ls -l /dev/kvm || true
-          yes | "$SDKMANAGER" --licenses > /dev/null || true
-          "$SDKMANAGER" "platform-tools" "platforms;android-35" "emulator" "${{ matrix.sdk }}"
-          mkdir -p "$PWD/avd"
-          echo "no" | "$AVDMANAGER" create avd --force -n m0test -k "${{ matrix.sdk }}" -d "pixel_6" -p "$PWD/avd/m0test.avd" || \
-            echo "no" | "$AVDMANAGER" create avd --force -n m0test -k "${{ matrix.sdk }}" -p "$PWD/avd/m0test.avd"
-          ls -la "$PWD/avd/m0test.avd"
-          echo "hw.keyboard=yes" >> "$PWD/avd/m0test.avd/config.ini"
-          echo "disk.dataPartition.size=4096M" >> "$PWD/avd/m0test.avd/config.ini"
-          echo "ANDROID_AVD_HOME=$PWD/avd" >> "$GITHUB_ENV"
 
       - name: Download prebuilt release APKs
         uses: actions/download-artifact@v4
@@ -168,42 +151,24 @@ jobs:
           name: m0-apks
           path: apks
 
-      - name: Boot emulator and run acceptance tests
+      - name: Run instrumented tests on emulator
+        uses: reactivecircus/android-emulator-runner@v2.38.0
+        with:
+          api-level: ${{ matrix.api_level }}
+          target: ${{ matrix.target }}
+          arch: ${{ matrix.abi }}
+          profile: pixel_6
+          cores: 4
+          ram-size: 4096M
+          disk-size: 4096M
+          emulator-boot-timeout: 420
+          emulator-options: -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader_indirect -accel on
+          disable-animations: true
+          script: bash scripts/run_emulator_suite.sh
         env:
           EXPECT_ABI: ${{ matrix.abi }}
           EXPECT_PAGE_SIZE: ${{ matrix.expect_page_size }}
           SUITE: ${{ matrix.suite }}
-        run: |
-          mkdir -p test-results
-          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          export ANDROID_AVD_HOME="$PWD/avd"
-          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
-          which adb emulator
-          EMULATOR="$ANDROID_HOME/emulator/emulator"
-          "$EMULATOR" -avd m0test -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader_indirect -accel on -wipe-data > emulator.log 2>&1 &
-          EMU_PID=$!
-          trap 'kill $EMU_PID 2>/dev/null || true' EXIT
-          adb devices
-          bash scripts/run_emulator_suite.sh
-
-      - name: Collect device info JSON reports
-        if: always()
-        run: |
-          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
-          mkdir -p test-results/device-info
-          # Test APK writes its JSON report to /sdcard/Android/data/dev.m0browser.test/files/m0-reports
-          # (test APK owns that directory even though the target app is non-debuggable).
-          mkdir -p test-results/device-info
-          FILES=$(adb shell "ls -1 /sdcard/Android/data/dev.m0browser.test/files/m0-reports/ 2>/dev/null" | tr -d '\r' || true)
-          echo "$FILES" > test-results/device-files.txt
-          for f in $FILES; do
-            adb pull "/sdcard/Android/data/dev.m0browser.test/files/m0-reports/$f" "test-results/device-info/$f" || true
-          done
-          # Also extract logcat M0DeviceInfo lines as fallback.
-          adb logcat -d -s M0DeviceInfo:I '*:S' > test-results/m0-device-info-logcat.txt || true
-          if [ -f emulator.log ]; then cp emulator.log test-results/; fi
-          adb logcat -d -t 8000 > test-results/logcat-tail.txt || true
 
       - name: Upload test logs and device info
         if: always()

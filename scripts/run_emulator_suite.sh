@@ -11,28 +11,93 @@ mkdir -p test-results
 PKG="dev.m0browser.test/androidx.test.runner.AndroidJUnitRunner"
 BASE="dev.m0browser.test"
 
-adb wait-for-device
+ADB_BIN="${ADB:-adb}"
+adb_cmd() {
+  timeout 60 "$ADB_BIN" "$@"
+}
+
+collect_reports() {
+  echo "=== Collecting device reports ==="
+  mkdir -p test-results/device-info
+  timeout 30 "$ADB_BIN" logcat -d -s M0DeviceInfo:I '*:S' > test-results/m0-device-info-logcat.txt 2>/dev/null || true
+  timeout 40 "$ADB_BIN" logcat -d -t 15000 > test-results/logcat-tail.txt 2>/dev/null || true
+  timeout 20 "$ADB_BIN" shell "ps -A | grep m0browser" > test-results/processes.txt 2>/dev/null || true
+  local files
+  files=$(timeout 20 "$ADB_BIN" shell "ls -1 /sdcard/Android/data/dev.m0browser.test/files/m0-reports/ 2>/dev/null" 2>/dev/null | tr -d '\r' || true)
+  echo "$files" > test-results/device-files.txt
+  for f in $files; do
+    timeout 15 "$ADB_BIN" pull "/sdcard/Android/data/dev.m0browser.test/files/m0-reports/$f" "test-results/device-info/$f" >/dev/null 2>&1 || true
+  done
+  python3 - <<'PY' || true
+import json, pathlib
+src = pathlib.Path("test-results/m0-device-info-logcat.txt")
+out = pathlib.Path("test-results/device-info")
+out.mkdir(parents=True, exist_ok=True)
+if src.exists():
+    idx = 0
+    for line in src.read_text(encoding="utf-8", errors="replace").splitlines():
+        i = line.find('{')
+        if i < 0 or 'manufacturer' not in line:
+            continue
+        raw = line[i:].strip()
+        try:
+            obj = json.loads(raw)
+        except Exception:
+            continue
+        idx += 1
+        name = f"logcat-report-{idx:03d}-{obj.get('scenario', 'info')}.json"
+        (out / name).write_text(json.dumps(obj, indent=2, ensure_ascii=False), encoding="utf-8")
+PY
+}
+
+trap collect_reports EXIT
+
+echo "=== Waiting for emulator (adb=$ADB_BIN) ==="
+timeout 120 "$ADB_BIN" wait-for-device
 for i in $(seq 1 180); do
-  BOOT=$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)
+  BOOT=$(adb_cmd shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)
   if [ "$BOOT" = "1" ]; then break; fi
   sleep 2
 done
-if [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" != "1" ]; then
+if [ "$(adb_cmd shell getprop sys.boot_completed | tr -d '\r')" != "1" ]; then
   echo "Emulator did not finish booting within timeout"
   exit 1
 fi
 
-adb shell getprop ro.build.version.sdk | tee test-results/sdk.txt
-adb shell getprop ro.product.cpu.abi | tee test-results/cpu_abi.txt
-adb shell getprop ro.build.version.release | tee test-results/release.txt
-dumpsys_out="$(adb shell dumpsys package com.google.android.webview 2>/dev/null || true)"
+adb_cmd shell getprop ro.build.version.sdk | tee test-results/sdk.txt
+adb_cmd shell getprop ro.product.cpu.abi | tee test-results/cpu_abi.txt
+adb_cmd shell getprop ro.build.version.release | tee test-results/release.txt
+echo "PAGE_SIZE=$(adb_cmd shell getconf PAGE_SIZE | tr -d '\r')" | tee test-results/page_size.txt
+dumpsys_out="$(adb_cmd shell dumpsys package com.google.android.webview 2>/dev/null || true)"
 echo "$dumpsys_out" | grep -E "versionName|versionCode" | head -n 5 | tee test-results/webview.txt || true
 
-# Ensure clean state before each matrix run.
-adb shell pm clear dev.m0browser || true
-adb shell pm clear dev.m0browser.test || true
-adb install -r -t apks/android-app-release.apk
-adb install -r -t apks/android-app-release-androidTest.apk
+# Wait for package manager service to be ready and install APKs with retry.
+for attempt in 1 2 3 4 5; do
+  if adb_cmd shell pm path android >/dev/null 2>&1; then
+    break
+  fi
+  echo "Waiting for package manager (attempt $attempt)..."
+  sleep 5
+done
+adb_cmd shell pm clear dev.m0browser || true
+adb_cmd shell pm clear dev.m0browser.test || true
+
+install_with_retry() {
+  local apk="$1"
+  for attempt in 1 2 3 4; do
+    if adb_cmd install -r -t "$apk"; then
+      return 0
+    fi
+    echo "adb install failed for $apk (attempt $attempt), retrying in 5s..."
+    sleep 5
+  done
+  echo "FAILED to install $apk after retries"
+  return 1
+}
+
+install_with_retry apks/android-app-release.apk
+install_with_retry apks/android-app-release-androidTest.apk
+echo "=== APKs installed, starting instrumented tests ==="
 
 run_class() {
   local cls="$1"
@@ -40,7 +105,7 @@ run_class() {
   local log="test-results/instrument-${cls//[^A-Za-z0-9_.]/_}.log"
   echo "=== Running $cls $* ==="
   set +e
-  timeout 240 adb shell am instrument -w "$@" -e class "$BASE.$cls" "$PKG" 2>&1 | tee "$log"
+  timeout 240 "$ADB_BIN" shell am instrument -w "$@" -e class "$BASE.$cls" "$PKG" 2>&1 | tee "$log"
   local rc=${PIPESTATUS[0]}
   set -e
   if [ "$rc" -ne 0 ] || ! grep -q "OK (" "$log"; then
@@ -54,7 +119,7 @@ run_method() {
   local log="test-results/instrument-${fq//[^A-Za-z0-9_.]/_}.log"
   echo "=== Running $fq ==="
   set +e
-  timeout 240 adb shell am instrument -w -e class "$BASE.$fq" "$PKG" 2>&1 | tee "$log"
+  timeout 240 "$ADB_BIN" shell am instrument -w -e class "$BASE.$fq" "$PKG" 2>&1 | tee "$log"
   local rc=${PIPESTATUS[0]}
   set -e
   if [ "$rc" -ne 0 ] || ! grep -q "OK (" "$log"; then
@@ -95,7 +160,7 @@ if [ "$SUITE" = "full" ]; then
   # Instrumentation connection dies with the process, so non-zero exit / lost connection is EXPECTED.
   echo "=== T04 phase 1 (expect process death) ==="
   set +e
-  timeout 120 adb shell am instrument -w -e phase 1 \
+  timeout 120 "$ADB_BIN" shell am instrument -w -e phase 1 \
     "dev.m0browser.test/$BASE.PrivateProcessKillRunner" > test-results/t04-kill-phase1.log 2>&1
   P1_RC=$?
   set -e
@@ -107,16 +172,16 @@ if [ "$SUITE" = "full" ]; then
   fi
   # Confirm process is really gone before cold-starting phase 2.
   for i in $(seq 1 20); do
-    PID=$(adb shell pidof dev.m0browser 2>/dev/null | tr -d '\r' || true)
+    PID=$("$ADB_BIN" shell pidof dev.m0browser 2>/dev/null | tr -d '\r' || true)
     if [ -z "$PID" ]; then break; fi
     sleep 1
   done
-  adb shell am force-stop dev.m0browser || true
+  "$ADB_BIN" shell am force-stop dev.m0browser || true
   sleep 3
 
   # Verify phase-1 marker file exists on device (proves kill happened AFTER markers were written, not at startup).
   set +e
-  adb shell am instrument -w -e phase 2 \
+  timeout 240 "$ADB_BIN" shell am instrument -w -e phase 2 \
     "dev.m0browser.test/$BASE.PrivateProcessKillRunner" 2>&1 | tee test-results/t04-kill-phase2.log
   P2_RC=${PIPESTATUS[0]}
   set -e
