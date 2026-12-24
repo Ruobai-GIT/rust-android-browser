@@ -133,13 +133,20 @@ class Round2ProcessDeathTest {
         val dataDir = File(ctx.applicationInfo.dataDir)
         val appWebview = File(dataDir, "app_webview")
         val arr = JSONArray()
-        appWebview.listFiles()?.sortedBy { it.name }?.forEach { f ->
+        val children = appWebview.listFiles()?.sortedBy { it.name }.orEmpty()
+        // Also report root-level entries because WebView 74 (no MULTI_PROFILE) stores Default directly
+        // inside app_webview/ without a "Default/" subdirectory.
+        val rootEntries = children.map { it.name }
+        children.forEach { f ->
             if (f.isDirectory && (f.name == "Default" || f.name.startsWith("Profile "))) {
                 val sub = f.list()?.sorted()?.take(30) ?: emptyList()
                 arr.put(JSONObject().put("name", f.name).put("entriesCount", f.list()?.size ?: 0).put("sampleEntries", JSONArray(sub)))
             }
         }
-        return JSONObject().put("dirs", arr)
+        return JSONObject()
+            .put("rootEntriesCount", children.size)
+            .put("rootEntries", JSONArray(rootEntries))
+            .put("dirs", arr)
     }
 
     private fun processNameOfSelf(): String = Application.getProcessName() ?: "unknown"
@@ -265,6 +272,30 @@ class Round2ProcessDeathTest {
             assertNotEquals("Ownership record A must not remain ACTIVE after process death", OwnershipCleanupState.ACTIVE, recA!!.cleanupState)
             assertNotEquals("Ownership record B must not remain ACTIVE after process death", OwnershipCleanupState.ACTIVE, recB!!.cleanupState)
         }
+        // Capture ownership ledger states AND WebView directory inventory AFTER cleanup ran, but BEFORE
+        // any new private session is opened in this cold-started process.
+        val ledgerStatesAfterCleanup = JSONObject().apply {
+            for ((label, name) in listOf("A" to profA, "B" to profB)) {
+                if (name.isNotEmpty()) {
+                    val r = pc.ownershipStoreForInspection().getRecord(name)
+                    put("record$label", JSONObject().apply {
+                        put("profileName", name)
+                        put("cleanupState", r?.cleanupState?.name ?: "ABSENT")
+                        put("lifecycleState", r?.lifecycleState?.name ?: "ABSENT")
+                        put("mapping", r?.relativeDirectoryMapping ?: JSONObject.NULL)
+                        put("diskCleanupVerified", r?.diskCleanupVerified ?: false)
+                        put("lastCleanupResult", r?.lastCleanupResult ?: "")
+                    })
+                }
+            }
+            put("webViewDirsAfterCleanupBeforeNewPrivate", listWebViewDirsSnapshot())
+            put("orphanARegistryAbsentAtCapture", if (multiSupportedPhase1) M0TestSupport.runOnMainSyncReturn {
+                !ProfileStore.getInstance().getAllProfileNames().contains(profA)
+            } else JSONObject.NULL)
+            put("orphanBRegistryAbsentAtCapture", if (multiSupportedPhase1) M0TestSupport.runOnMainSyncReturn {
+                !ProfileStore.getInstance().getAllProfileNames().contains(profB)
+            } else JSONObject.NULL)
+        }
 
         val (_, host) = M0TestSupport.createHostOnly(pc)
         try {
@@ -313,7 +344,9 @@ class Round2ProcessDeathTest {
                 put("cleanupStateAAfter", recA?.cleanupState?.name ?: "N/A_NO_MULTI_PROFILE")
                 put("cleanupStateBAfter", recB?.cleanupState?.name ?: "N/A_NO_MULTI_PROFILE")
                 put("multiProfileSupported", multiSupportedPhase1)
-                put("dirsAfterColdStart", listWebViewDirsSnapshot())
+                put("dirsBeforeKillFromPhase1", p1.optJSONObject("dirsBeforeKill") ?: JSONObject())
+                put("postCleanupPreNewSessionSnapshot", ledgerStatesAfterCleanup)
+                put("dirsAfterColdStartIncludingNewPrivateTab", listWebViewDirsSnapshot())
                 put("result", "PASS")
             }
             writeExternalReport("round2_main_kill_phase2_result.json", report.toString(2))
