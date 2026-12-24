@@ -140,30 +140,49 @@ object M0TestSupport {
     }
 
     fun evalJsAsyncBlocking(host: BrowserHost, tabId: String, asyncBody: String): String? {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            throw IllegalStateException("evalJsAsyncBlocking must run on a background/test thread")
+        }
+        // Chromium's evaluateJavascript does NOT await returned Promises. Store the resolved string
+        // into a temporary window property, then poll that property with a plain string expression.
+        val key = "__m0AsyncResult" + System.nanoTime()
+        val escapedKey = org.json.JSONObject.quote(key)
         val wrapped = """
-            (async () => {
-              try {
-                return String(await (async () => { $asyncBody })());
-              } catch (e) {
-                return "JSERR:" + (e && e.name ? e.name : "") + ":" + (e && e.message ? e.message : String(e));
-              }
+            (function() {
+              window[$escapedKey] = undefined;
+              (async function() {
+                try {
+                  return String(await (async () => { $asyncBody })());
+                } catch (e) {
+                  return "JSERR:" + (e && e.name ? e.name : "") + ":" + (e && e.message ? e.message : String(e));
+                }
+              })().then(function(v) { window[$escapedKey] = v; }, function(e) { window[$escapedKey] = "JSREJECT:" + e; });
+              return "started";
+            })();
+        """.trimIndent()
+        val startRaw = evalJsBlocking(host, tabId, wrapped)
+        if (startRaw == null || !startRaw.contains("started")) {
+            throw AssertionError("Failed to start async JS harness: $startRaw")
+        }
+        val deadline = SystemClock.uptimeMillis() + 20_000L
+        val pollScript = """
+            (function() {
+              var v = window[$escapedKey];
+              return typeof v === "string" ? JSON.stringify({ done: true, val: v }) : JSON.stringify({ done: false });
             })()
         """.trimIndent()
-        val callerIsMain = Looper.myLooper() == Looper.getMainLooper()
-        if (callerIsMain) {
-            throw IllegalStateException("evalJsAsyncBlocking must be called from a background/test thread, not main")
-        }
-        val box = arrayOfNulls<String>(1)
-        val latch = CountDownLatch(1)
-        runOnMainSync {
-            val inst = host.getViewInstance(tabId) ?: throw AssertionError("view not alive for $tabId")
-            inst.webView.evaluateJavascript(wrapped) { value ->
-                box[0] = value
-                latch.countDown()
+        while (SystemClock.uptimeMillis() < deadline) {
+            val raw = evalJsBlocking(host, tabId, pollScript)
+            if (raw != null && raw.contains("\\\"done\\\":true")) {
+                val inner = decodeJsStringLiteral(raw)
+                val obj = org.json.JSONObject(inner)
+                if (obj.optBoolean("done")) {
+                    return obj.optString("val", "")
+                }
             }
+            Thread.sleep(120)
         }
-        if (!latch.await(20, TimeUnit.SECONDS)) throw TimeoutException("async js timed out")
-        return box[0]
+        throw TimeoutException("async js timed out for tab $tabId (key=$key)")
     }
 
     fun waitForJsTrue(host: BrowserHost, tabId: String, expr: String, label: String, timeoutMs: Long = 20_000L) {
@@ -172,7 +191,7 @@ object M0TestSupport {
         while (SystemClock.uptimeMillis() < deadline) {
             try {
                 last = evalJsBlocking(host, tabId, "Boolean($expr)")
-                if (last == "true") return
+                if (last == "true" || last == "\"true\"") return
             } catch (_: Throwable) {
             }
             Thread.sleep(150)

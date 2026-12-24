@@ -40,7 +40,7 @@ run_class() {
   local log="test-results/instrument-${cls//[^A-Za-z0-9_.]/_}.log"
   echo "=== Running $cls $* ==="
   set +e
-  adb shell am instrument -w "$@" -e class "$BASE.$cls" "$PKG" 2>&1 | tee "$log"
+  timeout 240 adb shell am instrument -w "$@" -e class "$BASE.$cls" "$PKG" 2>&1 | tee "$log"
   local rc=${PIPESTATUS[0]}
   set -e
   if [ "$rc" -ne 0 ] || ! grep -q "OK (" "$log"; then
@@ -54,7 +54,7 @@ run_method() {
   local log="test-results/instrument-${fq//[^A-Za-z0-9_.]/_}.log"
   echo "=== Running $fq ==="
   set +e
-  adb shell am instrument -w -e class "$BASE.$fq" "$PKG" 2>&1 | tee "$log"
+  timeout 240 adb shell am instrument -w -e class "$BASE.$fq" "$PKG" 2>&1 | tee "$log"
   local rc=${PIPESTATUS[0]}
   set -e
   if [ "$rc" -ne 0 ] || ! grep -q "OK (" "$log"; then
