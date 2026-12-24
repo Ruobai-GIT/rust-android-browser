@@ -1,5 +1,7 @@
 # Rust Android 浏览器 · M0 技术验证原型
 
+> **详细进度与验收核对**：见 [`PROGRESS.md`](PROGRESS.md)（对照方案 v0.2 的 M0–M3 里程碑与 T01–T12 逐项列出已完成、部分完成与未实现项，含地址栏“输不了”根因复盘与真机验证记录）。
+
 本仓库是《Rust Android 浏览器方案（v0.2）》的 **M0 技术验证原型**，重点验证方案第 10 节要求的 M0 放行项：
 
 - **T03**：普通窗口与无痕窗口在同一站点上的 Cookie、localStorage、IndexedDB、Cache API 四通道隔离。
@@ -95,7 +97,7 @@ python3 scripts/check_alignment.py --apk android-app/build/outputs/apk/release/a
 
 生成的 APK：
 
-- `android-app/build/outputs/apk/release/android-app-release.apk`（R8 混淆、非 debuggable；原型为方便安装测试使用 debug keystore 签名，正式发布需替换为正式签名配置）
+- `android-app/build/outputs/apk/release/android-app-release.apk`（R8 混淆、非 debuggable；CI 与设置了 `M0_KEYSTORE_FILE` 的本机构建使用 GitHub Secrets 中的固定预览密钥签名，未设置时本地回退为 AGP debug keystore；正式上架发布仍需替换为正式发行签名配置与 AAB）
 - `android-app/build/outputs/apk/androidTest/release/android-app-release-androidTest.apk`
 
 ### 在已连接的模拟器/真机上运行验收
@@ -117,7 +119,7 @@ SUITE=full EXPECT_ABI=x86_64 EXPECT_PAGE_SIZE=4096 bash scripts/run_emulator_sui
 
 ## GitHub Actions 覆盖矩阵
 
-工作流 `.github/workflows/m0.yml` 包含三个 Job：
+工作流 `.github/workflows/m0.yml` 包含四个 Job：
 
 1. `rust-tests`：Ubuntu host 上运行 `cargo test --locked --workspace` 和 `cargo clippy -D warnings`。
 2. `build-release`：安装 NDK 28.2 与 `cargo-ndk` 4.1.2，构建 `arm64-v8a` + `x86_64` 双 ABI 混淆 Release 和测试 APK，执行 ELF 16KB + `zipalign -P 16` 检查，上传 APK 与对齐报告（Artifact `m0-apks`）。
