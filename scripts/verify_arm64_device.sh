@@ -18,6 +18,12 @@
 #     and dumpsys package dev.m0browser reports pageSizeCompat=0.
 set -euo pipefail
 
+# Prevent MSYS2/Git Bash on Windows from rewriting POSIX device paths (e.g. /sdcard/...) into
+# local Windows paths when invoking native adb.exe.
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) export MSYS2_ARG_CONV_EXCL="*" ;;
+esac
+
 ROOT_DIR="${GITHUB_WORKSPACE:-$PWD}"
 cd "$ROOT_DIR"
 

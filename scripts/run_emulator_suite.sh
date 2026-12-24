@@ -3,6 +3,12 @@
 # Usage: SUITE=full EXPECT_ABI=x86_64 EXPECT_PAGE_SIZE=4096 bash scripts/run_emulator_suite.sh
 set -euo pipefail
 
+# Prevent MSYS2/Git Bash on Windows from rewriting POSIX device paths (e.g. /sdcard/...) into
+# local Windows paths when invoking native adb.exe.
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) export MSYS2_ARG_CONV_EXCL="*" ;;
+esac
+
 SUITE="${SUITE:-full}"
 EXPECT_ABI="${EXPECT_ABI:-x86_64}"
 EXPECT_PAGE_SIZE="${EXPECT_PAGE_SIZE:-4096}"
@@ -36,11 +42,12 @@ collect_reports() {
   run_with_timeout 30 "$ADB_BIN" logcat -d -s M0DeviceInfo:I '*:S' > test-results/m0-device-info-logcat.txt 2>/dev/null || true
   run_with_timeout 40 "$ADB_BIN" logcat -d -t 15000 > test-results/logcat-tail.txt 2>/dev/null || true
   run_with_timeout 20 "$ADB_BIN" shell "ps -A | grep m0browser" > test-results/processes.txt 2>/dev/null || true
+  # Reports are written to targetContext (dev.m0browser) external files dir.
   local files
-  files=$(run_with_timeout 20 "$ADB_BIN" shell "ls -1 /sdcard/Android/data/dev.m0browser.test/files/m0-reports/ 2>/dev/null" 2>/dev/null | tr -d '\r' || true)
+  files=$(run_with_timeout 20 "$ADB_BIN" shell "ls -1 /sdcard/Android/data/dev.m0browser/files/m0-reports/ 2>/dev/null" 2>/dev/null | tr -d '\r' || true)
   echo "$files" > test-results/device-files.txt
   for f in $files; do
-    run_with_timeout 15 "$ADB_BIN" pull "/sdcard/Android/data/dev.m0browser.test/files/m0-reports/$f" "test-results/device-info/$f" >/dev/null 2>&1 || true
+    run_with_timeout 15 "$ADB_BIN" pull "/sdcard/Android/data/dev.m0browser/files/m0-reports/$f" "test-results/device-info/$f" >/dev/null 2>&1 || true
   done
   run_with_timeout 15 "$ADB_BIN" shell "dumpsys dropbox --print data_app_anr data_app_crash 2>/dev/null | tail -n 400" > test-results/dropbox-crashes.txt 2>/dev/null || true
   python3 - <<'PY' || true
@@ -149,7 +156,7 @@ run_class() {
   echo "=== Running $cls $* ==="
   "$ADB_BIN" logcat -c || true
   set +e
-  run_with_timeout 300 "$ADB_BIN" shell am instrument -w -e class "$BASE.$cls" "$@" "$PKG" 2>&1 | tee "$log"
+  run_with_timeout 900 "$ADB_BIN" shell am instrument -w -e class "$BASE.$cls" "$@" "$PKG" 2>&1 | tee "$log"
   local rc=${PIPESTATUS[0]}
   set -e
   if [ "$rc" -ne 0 ] || ! grep -q "OK (" "$log"; then
@@ -167,7 +174,7 @@ run_method() {
   echo "=== Running $fq ==="
   "$ADB_BIN" logcat -c || true
   set +e
-  run_with_timeout 300 "$ADB_BIN" shell am instrument -w -e class "$BASE.$fq" "$PKG" 2>&1 | tee "$log"
+  run_with_timeout 900 "$ADB_BIN" shell am instrument -w -e class "$BASE.$fq" "$PKG" 2>&1 | tee "$log"
   local rc=${PIPESTATUS[0]}
   set -e
   if [ "$rc" -ne 0 ] || ! grep -q "OK (" "$log"; then

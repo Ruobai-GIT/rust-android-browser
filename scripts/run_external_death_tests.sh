@@ -6,6 +6,12 @@
 # pre/post WebView directory inventories and ownership-ledger state transitions.
 set -euo pipefail
 
+# On Windows Git Bash (MSYS2), prevent automatic path mangling of POSIX device paths like
+# /sdcard/... into C:/Program Files/Git/sdcard/... when invoking native adb.exe.
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) export MSYS2_ARG_CONV_EXCL="*" ;;
+esac
+
 ROOT_DIR="${GITHUB_WORKSPACE:-$PWD}"
 cd "$ROOT_DIR"
 mkdir -p test-results/device-info
@@ -13,9 +19,18 @@ mkdir -p test-results/device-info
 ADB_BIN="${ADB:-adb}"
 BASE="dev.m0browser.test"
 RUNNER_MAIN="$BASE/dev.m0browser.test.Round2RealDeathRunner"
-DEVICE_REPORTS="/sdcard/Android/data/dev.m0browser.test/files/m0-reports"
+# Reports are written by the target app process (Round2ProcessDeathTest.reportDir() uses targetContext
+# = dev.m0browser), NOT the instrumentation APK package (dev.m0browser.test). Keeping both sides on the
+# exact same directory is essential — previously they mismatched and phase 1 timed out after 90s.
+DEVICE_REPORTS="/sdcard/Android/data/dev.m0browser/files/m0-reports"
 EVIDENCE_DIR="test-results/external-death-evidence"
 mkdir -p "$EVIDENCE_DIR"
+
+cleanup_external() {
+  adb_cmd shell am force-stop dev.m0browser.test >/dev/null 2>&1 || true
+  adb_cmd shell am force-stop dev.m0browser >/dev/null 2>&1 || true
+}
+trap cleanup_external EXIT
 
 run_with_timeout() {
   local secs="$1"
@@ -192,21 +207,36 @@ HOST_PID="$(echo "$PREP_JSON" | python3 -c 'import sys,json; print(json.load(sys
 # Let renderer spawn & warm up; identify renderer processes belonging to dev.m0browser ONLY.
 sleep 3
 "$ADB_BIN" logcat -d -t 8000 > "$EVIDENCE_DIR/renderer-logcat-before.txt" || true
-RENDERER_PIDS="$(python3 - "$HOST_PID" <<'PY'
-import re, sys, subprocess
+RENDERER_PIDS="$(python3 - "$HOST_PID" "$EVIDENCE_DIR/renderer-prep.json" <<'PY'
+import os, re, sys, subprocess
+import json as _json
 host_pid = sys.argv[1].strip()
 txt = open("test-results/external-death-evidence/renderer-logcat-before.txt", encoding="utf-8", errors="replace").read()
 pids = set()
-# Format: Start proc <pid>:<procname>/u0iXX for {dev.m0browser/org.chromium.content.app.SandboxedProcessService0:0}
+# 1. Primary source: ActivityManager.getRunningAppProcesses() recorded by the host itself in prep JSON.
+try:
+    prep = _json.load(open(sys.argv[2], encoding="utf-8"))
+    for pid in prep.get("rendererPidsFromActivityManager", []) or []:
+        pids.add(str(int(pid)))
+except Exception as e:
+    print(f"Warning reading prep rendererPidsFromActivityManager: {e}", file=sys.stderr)
+# 2. Supplement with logcat Start proc lines for services bound by dev.m0browser.
 for m in re.finditer(r"Start proc (\d+):[^\s]*sandboxed_process[^\s]*\s+for\s+\{dev\.m0browser/", txt):
     pids.add(m.group(1))
-# Cross-check every candidate is currently alive and NOT the host PID.
+
+adb = os.environ.get("ADB", "adb")
 alive = []
 for p in sorted(pids, key=int):
     if p == host_pid:
         continue
-    r = subprocess.run([os.environ.get("ADB", "adb"), "shell", f"test -d /proc/{p}"], capture_output=True)
-    if r.returncode == 0:
+    # Cross-check /proc/<pid>/cmdline confirms a sandboxed renderer AND is currently alive.
+    r = subprocess.run(
+        [adb, "shell", f"tr '\\0' ' ' < /proc/{p}/cmdline 2>/dev/null"],
+        capture_output=True, text=True, timeout=15,
+    )
+    cmd = r.stdout.strip()
+    if r.returncode == 0 and "sandboxed_process" in cmd:
+        print(f"Verified renderer candidate pid={p} cmdline={cmd}", file=sys.stderr)
         alive.append(p)
 print(" ".join(alive))
 PY
@@ -272,10 +302,13 @@ PY
 
 adb_cmd push test-results/external-death-evidence/round2_renderer_kill_result.json \
   "$DEVICE_REPORTS/round2_renderer_kill_result.json"
-TEST_UID="$(adb_cmd shell "stat -c %u /data/data/dev.m0browser.test" | tr -d '\r' || true)"
-if [[ "$TEST_UID" =~ ^[0-9]+$ ]]; then
-  adb_cmd shell "chown $TEST_UID:$TEST_UID $DEVICE_REPORTS/round2_renderer_kill_result.json" || true
+APP_UID="$(adb_cmd shell "stat -c %u /data/data/dev.m0browser" | tr -d '\r' || true)"
+if [[ "$APP_UID" =~ ^[0-9]+$ ]]; then
+  # Must be owned by the TARGET app (dev.m0browser), not the test package: App process reads this file.
+  adb_cmd shell "chown $APP_UID:$APP_UID $DEVICE_REPORTS $DEVICE_REPORTS/round2_renderer_kill_result.json" || true
 fi
+adb_cmd shell "chmod 0775 $DEVICE_REPORTS" || true
+adb_cmd shell "restorecon -R $DEVICE_REPORTS" >/dev/null 2>&1 || true
 adb_cmd shell "chmod 0666 $DEVICE_REPORTS/round2_renderer_kill_result.json" || true
 
 set +e
