@@ -98,6 +98,8 @@ class M0Application : Application() {
         }
     }
 
+    fun peekBrowserBridge(): BrowserBridge? = synchronized(bridgeLock) { sharedBridge }
+
     fun getBrowserBridgeBlocking(timeoutMs: Long = 20_000L): BrowserBridge {
         synchronized(bridgeLock) {
             sharedBridge?.let { return it }

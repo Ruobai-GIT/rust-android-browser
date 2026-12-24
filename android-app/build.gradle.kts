@@ -211,6 +211,7 @@ dependencies {
     androidTestImplementation("androidx.test:core:1.6.1")
     androidTestImplementation("androidx.test:rules:1.6.1")
     androidTestImplementation("androidx.test:orchestrator:1.5.1")
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
 }
 
 kotlin {

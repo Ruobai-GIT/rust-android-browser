@@ -234,6 +234,9 @@ fi
 # T05, T06, T07, T08 + shared navigation fixtures.
 run_class "StorageAndRulesTest"
 
+# End-to-end address bar UI input test (simulated IME typing + Go button).
+run_class "AddressBarInputUiTest"
+
 if [ "$SUITE" = "api29" ]; then
   run_method "PrivateIsolationTest#t03_normal_privateA_sameRound_privateB_isolationMatrix"
   run_class "PrivateLifecycleTest"

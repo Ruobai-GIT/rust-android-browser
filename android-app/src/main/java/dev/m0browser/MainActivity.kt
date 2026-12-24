@@ -23,7 +23,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -51,12 +54,18 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -68,7 +77,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var host: BrowserHost
     private lateinit var viewModel: BrowserViewModel
     private var pendingFileRequestId: Long? = null
-    private var isEditingAddress by mutableStateOf(false)
+    private var addressEditing by mutableStateOf(false)
+    private var addressValue by mutableStateOf(TextFieldValue(""))
 
     private val filePickerLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -104,6 +114,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Standard window inset handling (fitsSystemWindows keeps top status bar / bottom nav clear on API 29–35).
+        window.statusBarColor = android.graphics.Color.parseColor("#FFEBEE")
+        window.navigationBarColor = android.graphics.Color.WHITE
         (application as M0Application).pendingActivity = this
         viewModel = ViewModelProvider(this)[BrowserViewModel::class.java]
 
@@ -126,17 +139,48 @@ class MainActivity : ComponentActivity() {
             M0AppTheme {
                 Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                     val state by viewModel.uiState.collectAsState()
-                    var editingText by remember { mutableStateOf("") }
                     val config = LocalConfiguration.current
                     val isTabletLandscape = config.screenWidthDp >= 600 && config.orientation == Configuration.ORIENTATION_LANDSCAPE
+                    val selectedTab = state.snapshot?.tabs?.firstOrNull { it.tabId == state.snapshot?.selectedTabId }
+                    val selectedUrl = selectedTab?.confirmedUrl ?: ""
+                    // Sync address bar with current tab URL when not editing; when user focuses it,
+                    // pre-fill the clean URL and select all so typing immediately replaces it.
+                    LaunchedEffect(selectedTab?.tabId, selectedUrl, addressEditing) {
+                        if (!addressEditing && addressValue.text != selectedUrl) {
+                            addressValue = TextFieldValue(selectedUrl, selection = TextRange(0, selectedUrl.length))
+                        }
+                    }
 
                     LaunchedEffect(host) {
                         viewModel.handleExternalIntent(intent?.action, intent?.dataString)
                     }
 
-                    Column(modifier = Modifier.fillMaxSize()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .safeDrawingPadding()
+                            .imePadding(),
+                    ) {
+                        AddressBar(
+                            value = addressValue,
+                            isPrivate = selectedTab?.mode == 1u,
+                            isEditing = addressEditing,
+                            onValueChange = { addressValue = it },
+                            onFocusChange = { focused ->
+                                addressEditing = focused
+                                if (focused) {
+                                    val clean = selectedUrl
+                                    addressValue = TextFieldValue(clean, selection = TextRange(0, clean.length))
+                                }
+                            },
+                            onSubmit = {
+                                val textToSubmit = addressValue.text
+                                addressEditing = false
+                                viewModel.submitInput(textToSubmit)
+                            },
+                        )
                         TopStatusBar(
-                            privateSelected = state.snapshot?.tabs?.firstOrNull { it.tabId == state.snapshot?.selectedTabId }?.mode == 1u,
+                            privateSelected = selectedTab?.mode == 1u,
                             privateStatusLabel = state.privateStatusLabel,
                             statusMessage = state.statusMessage,
                         )
@@ -203,26 +247,10 @@ class MainActivity : ComponentActivity() {
                             )
                         }
 
-                        BottomBar(
-                            selectedUrl = state.snapshot?.tabs
-                                ?.firstOrNull { it.tabId == state.snapshot?.selectedTabId }
-                                ?.confirmedUrl ?: "",
-                            selectedTitle = state.snapshot?.tabs
-                                ?.firstOrNull { it.tabId == state.snapshot?.selectedTabId }
-                                ?.title ?: "",
-                            isPrivate = state.snapshot?.tabs
-                                ?.firstOrNull { it.tabId == state.snapshot?.selectedTabId }
-                                ?.mode == 1u,
+                        BottomActionBar(
+                            isPrivate = selectedTab?.mode == 1u,
                             tabCount = state.snapshot?.tabs?.size ?: 0,
                             privateCount = state.snapshot?.tabs?.count { it.mode == 1u } ?: 0,
-                            isEditing = isEditingAddress,
-                            onEditChange = { editing, value -> isEditingAddress = editing; if (editing) editingText = value },
-                            editingText = editingText,
-                            onEditingTextChange = { editingText = it },
-                            onSubmit = {
-                                isEditingAddress = false
-                                viewModel.submitInput(editingText)
-                            },
                             onBack = {
                                 if (!viewModel.back()) {
                                     finish()
@@ -369,8 +397,8 @@ class MainActivity : ComponentActivity() {
     override fun onBackPressed() {
         val st = viewModel.uiState.value
         when {
-            isEditingAddress -> {
-                isEditingAddress = false
+            addressEditing -> {
+                addressEditing = false
                 return
             }
             st.showTabsPanel -> {
@@ -431,17 +459,57 @@ private fun PlaceholderOverlay(url: String, onOpen: () -> Unit) {
 }
 
 @Composable
-private fun BottomBar(
-    selectedUrl: String,
-    selectedTitle: String,
+private fun AddressBar(
+    value: TextFieldValue,
+    isPrivate: Boolean,
+    isEditing: Boolean,
+    onValueChange: (TextFieldValue) -> Unit,
+    onFocusChange: (Boolean) -> Unit,
+    onSubmit: () -> Unit,
+) {
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val focusRequester = remember { FocusRequester() }
+    Surface(shadowElevation = 4.dp) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+        ) {
+            OutlinedTextField(
+                // TextFieldValue (not String) preserves IME composing text and cursor position,
+                // which is essential for Chinese Pinyin input and paste-then-edit.
+                value = value,
+                onValueChange = { onValueChange(it) },
+                modifier = Modifier
+                    .weight(1f)
+                    .focusRequester(focusRequester)
+                    .semantics { contentDescription = "address_bar" }
+                    .onFocusChanged { focus -> onFocusChange(focus.isFocused) },
+                singleLine = true,
+                label = null,
+                placeholder = { Text(if (isPrivate) "无痕搜索或输入网址" else "搜索或输入网址") },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                keyboardActions = KeyboardActions(onGo = {
+                    onSubmit()
+                    keyboardController?.hide()
+                }),
+            )
+            Spacer(modifier = Modifier.width(4.dp))
+            Button(
+                onClick = {
+                    onSubmit()
+                    keyboardController?.hide()
+                },
+                modifier = Modifier.semantics { contentDescription = "address_go" },
+            ) { Text("前往") }
+        }
+    }
+}
+
+@Composable
+private fun BottomActionBar(
     isPrivate: Boolean,
     tabCount: Int,
     privateCount: Int,
-    isEditing: Boolean,
-    onEditChange: (Boolean, String) -> Unit,
-    editingText: String,
-    onEditingTextChange: (String) -> Unit,
-    onSubmit: () -> Unit,
     onBack: () -> Unit,
     onReload: () -> Unit,
     onToggleTabs: () -> Unit,
@@ -453,28 +521,13 @@ private fun BottomBar(
 ) {
     Surface(shadowElevation = 6.dp) {
         Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                TextButton(onClick = onBack) { Text("后退") }
-                TextButton(onClick = onReload) { Text("刷新") }
-                OutlinedTextField(
-                    value = if (isEditing) editingText else (selectedTitle.takeIf { it.isNotBlank() && selectedUrl.isNotBlank() }?.let { "$it  ·  $selectedUrl" } ?: selectedUrl),
-                    onValueChange = { if (isEditing) onEditingTextChange(it) },
-                    modifier = Modifier.weight(1f).semantics { contentDescription = "address_bar" }.onFocusChanged { focus ->
-                        if (focus.isFocused && !isEditing) onEditChange(true, selectedUrl)
-                        if (!focus.isFocused && isEditing) onEditChange(false, editingText)
-                    },
-                    singleLine = true,
-                    placeholder = { Text(if (isPrivate) "无痕搜索或输入网址" else "搜索或输入网址") },
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                    keyboardActions = KeyboardActions(onGo = { onSubmit() }),
-                )
-                TextButton(onClick = onSubmit) { Text("前往") }
-            }
             Row(
                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                TextButton(onClick = onBack) { Text("后退") }
+                TextButton(onClick = onReload) { Text("刷新") }
                 TextButton(onClick = onToggleTabs, modifier = Modifier.semantics { contentDescription = "tabs_button" }) {
                     Text("标签($tabCount|无痕$privateCount)")
                 }

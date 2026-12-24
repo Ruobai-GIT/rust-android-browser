@@ -283,16 +283,25 @@ class BrowserHost(
         emitState(msg)
     }
 
-    fun submitAddressInput(tabId: String, input: String, engineId: String = "duckduckgo"): String {
+    fun submitAddressInput(tabId: String, input: String, engineId: String = DEFAULT_SEARCH_ENGINE_ID): String {
         ensureMainThread()
         val inst = getViewInstance(tabId) ?: ensureViewForTab(tabId)
         cancelPendingFileChooser()
 
         val decision = bridge.resolveInput(input, engineId, "address_bar")
         return when (decision.action) {
-            "noop" -> "noop"
+            "noop" -> {
+                emitState("请输入网址或搜索内容")
+                "noop"
+            }
             "reject" -> {
-                val msg = "已拒绝不安全或不支持的地址（${decision.reasonCode ?: "rejected"}）"
+                val reasonText = when (decision.reasonCode) {
+                    "unsupported_scheme" -> "不支持该协议（仅支持 http/https 或普通域名/关键词）"
+                    "embedded_credentials" -> "网址包含用户名密码，已拒绝"
+                    "control_characters" -> "包含非法控制字符"
+                    else -> decision.reasonCode ?: "rejected"
+                }
+                val msg = "已拒绝：$reasonText"
                 emitState(msg)
                 "reject:${decision.reasonCode}"
             }
@@ -307,9 +316,20 @@ class BrowserHost(
                 inst.lastManualError = null
                 lastSelectedLoadStartedMs = System.currentTimeMillis()
                 lastSelectedFirstPaintMs = null
+                if (bridge.snapshot().selectedTabId != tabId) {
+                    bridge.selectTab(tabId)
+                }
+                applyViewBudget()
+                renderSelectedTab()
+                inst.webView.requestFocus()
                 inst.webView.loadUrl(url)
-                emitState(if (decision.isHttp) "当前页面使用 HTTP 明文连接（不安全）" else lastStatusMessage)
-                "load:$url"
+                val msg = when {
+                    decision.isHttp -> "当前页面使用 HTTP 明文连接（不安全）"
+                    decision.action == "search" -> "正在搜索：${input.trim()}"
+                    else -> "正在打开：$url"
+                }
+                emitState(msg)
+                "${decision.action}:$url"
             }
             else -> "noop"
         }
@@ -562,9 +582,12 @@ class BrowserHost(
             val u = errorRequest.url.toString()
             try {
                 if (errorRequest.isForMainFrame) {
-                    inst.lastManualError = "页面加载失败（错误码 ${error.errorCode}）"
+                    val desc = error.description?.toString().orEmpty()
+                    inst.lastManualError = "页面加载失败（错误码 ${error.errorCode}${if (desc.isNotBlank()) "：$desc" else ""}）"
                     val delta = bridge.applyPageEvent(inst.binding, "main_frame_error", u, "", error.errorCode, false)
                     inst.binding = inst.binding.copy(navSeq = delta.activeNavSeq)
+                    emitState("${inst.lastManualError}，可检查网络或换用其他网址")
+                    return
                 } else {
                     bridge.applyPageEvent(inst.binding, "subresource_error", u, "", error.errorCode, false)
                 }
@@ -581,6 +604,8 @@ class BrowserHost(
                     inst.lastManualError = "服务器返回 HTTP ${errorResponse.statusCode}"
                     val delta = bridge.applyPageEvent(inst.binding, "main_frame_http_error", u, "", errorResponse.statusCode, false)
                     inst.binding = inst.binding.copy(navSeq = delta.activeNavSeq)
+                    emitState("${inst.lastManualError}：$u")
+                    return
                 } else {
                     bridge.applyPageEvent(inst.binding, "subresource_error", u, "", errorResponse.statusCode, false)
                 }
@@ -953,6 +978,9 @@ class BrowserHost(
     }
 
     companion object {
+        // DuckDuckGo is unreachable on many mainland-China networks; Bing serves search queries
+        // directly for both Chinese and English queries while explicit URLs still load directly.
+        const val DEFAULT_SEARCH_ENGINE_ID = "bing"
         private const val MAX_SAVED_BUNDLES = 10
         const val TEST_ASSET_ORIGIN = "https://appassets.androidplatform.net/test/"
     }

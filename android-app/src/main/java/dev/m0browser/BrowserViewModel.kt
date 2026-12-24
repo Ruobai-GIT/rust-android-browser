@@ -67,6 +67,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     init {
         appRef.getBrowserBridge { created ->
             _bridge.value = created
+            flushPendingInput()
             _uiState.value = _uiState.value.copy(
                 snapshot = created.snapshot(),
                 privateSupported = profileController.isFeatureSupportedNow(),
@@ -93,6 +94,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         }
         fileChooserListener = fcl
         h.addListener(fcl)
+        flushPendingInput()
     }
 
     private var fileChooserListener: BrowserHost.FileChooserListener? = null
@@ -110,10 +112,50 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun submitInput(text: String) {
-        val h = host ?: return
-        val sel = _bridge.value?.snapshot()?.selectedTabId ?: return
-        h.submitAddressInput(sel, text)
+    fun submitInput(text: String): String {
+        if (text.isBlank()) {
+            _uiState.value = _uiState.value.copy(statusMessage = "请输入网址或搜索内容")
+            return "noop"
+        }
+        val h = host
+        val realBridge = appRef.peekBrowserBridge()
+        val attachedBridge = _bridge.value
+        if (h == null || realBridge == null || attachedBridge !== realBridge) {
+            // Bridge is still initializing on its background thread: queue the input and run it
+            // immediately once ready instead of silently dropping what the user typed.
+            pendingUserInput = text.trim()
+            _uiState.value = _uiState.value.copy(statusMessage = "浏览器内核初始化中，马上为你打开…")
+            flushPendingInput()
+            return "queued"
+        }
+        val sel = _bridge.value?.snapshot()?.selectedTabId
+            ?: try {
+                h.openTab(0, selectNew = true)
+            } catch (t: Throwable) {
+                _uiState.value = _uiState.value.copy(statusMessage = "无法创建标签页：${t.message}")
+                return "error"
+            }
+        return try {
+            h.submitAddressInput(sel, text.trim(), BrowserHost.DEFAULT_SEARCH_ENGINE_ID)
+        } catch (e: dev.m0browser.browser.PrivateSessionException) {
+            _uiState.value = _uiState.value.copy(statusMessage = e.message)
+            "error"
+        }
+    }
+
+    @Volatile
+    private var pendingUserInput: String? = null
+
+    private fun flushPendingInput() {
+        if (_bridge.value == null) return
+        val queued = pendingUserInput ?: return
+        pendingUserInput = null
+        val attachedBridge = _bridge.value
+        if (appRef.peekBrowserBridge() === attachedBridge && host != null) {
+            submitInput(queued)
+        } else {
+            pendingUserInput = queued
+        }
     }
 
     fun openNewTab(privateMode: Boolean) {
