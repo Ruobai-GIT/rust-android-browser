@@ -145,8 +145,12 @@ class MainActivity : ComponentActivity() {
                     val selectedUrl = selectedTab?.confirmedUrl ?: ""
                     // Sync address bar with current tab URL when not editing; when user focuses it,
                     // pre-fill the clean URL and select all so typing immediately replaces it.
-                    LaunchedEffect(selectedTab?.tabId, selectedUrl, addressEditing) {
-                        if (!addressEditing && addressValue.text != selectedUrl) {
+                    // NOTE: `addressEditing` is intentionally NOT a key of LaunchedEffect. Losing focus
+                    // (e.g. finger touching the "前往" button on touch-down) must never overwrite the text
+                    // before the button's onClick runs on touch-up.
+                    val editingNow by androidx.compose.runtime.rememberUpdatedState(addressEditing)
+                    LaunchedEffect(selectedTab?.tabId, selectedUrl) {
+                        if (!editingNow && addressValue.text != selectedUrl) {
                             addressValue = TextFieldValue(selectedUrl, selection = TextRange(0, selectedUrl.length))
                         }
                     }
@@ -167,8 +171,9 @@ class MainActivity : ComponentActivity() {
                             isEditing = addressEditing,
                             onValueChange = { addressValue = it },
                             onFocusChange = { focused ->
+                                val gainedFocus = focused && !addressEditing
                                 addressEditing = focused
-                                if (focused) {
+                                if (gainedFocus) {
                                     val clean = selectedUrl
                                     addressValue = TextFieldValue(clean, selection = TextRange(0, clean.length))
                                 }
@@ -398,7 +403,7 @@ class MainActivity : ComponentActivity() {
         val st = viewModel.uiState.value
         when {
             addressEditing -> {
-                addressEditing = false
+                dismissAddressEditing()
                 return
             }
             st.showTabsPanel -> {
@@ -412,6 +417,16 @@ class MainActivity : ComponentActivity() {
             viewModel.back() -> return
             else -> super.onBackPressed()
         }
+    }
+
+    private fun dismissAddressEditing() {
+        val st = viewModel.uiState.value.snapshot
+        val currentUrl = st?.tabs?.firstOrNull { it.tabId == st.selectedTabId }?.confirmedUrl.orEmpty()
+        addressEditing = false
+        addressValue = TextFieldValue(currentUrl, selection = TextRange(0, currentUrl.length))
+        currentFocus?.clearFocus()
+        val imm = getSystemService(android.content.Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
+        imm?.hideSoftInputFromWindow(window.decorView.windowToken, 0)
     }
 }
 
@@ -468,6 +483,7 @@ private fun AddressBar(
     onSubmit: () -> Unit,
 ) {
     val keyboardController = LocalSoftwareKeyboardController.current
+    val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
     val focusRequester = remember { FocusRequester() }
     Surface(shadowElevation = 4.dp) {
         Row(
@@ -490,6 +506,7 @@ private fun AddressBar(
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
                 keyboardActions = KeyboardActions(onGo = {
                     onSubmit()
+                    focusManager.clearFocus(force = true)
                     keyboardController?.hide()
                 }),
             )
@@ -497,6 +514,7 @@ private fun AddressBar(
             Button(
                 onClick = {
                     onSubmit()
+                    focusManager.clearFocus(force = true)
                     keyboardController?.hide()
                 },
                 modifier = Modifier.semantics { contentDescription = "address_go" },
@@ -531,7 +549,12 @@ private fun BottomActionBar(
                 TextButton(onClick = onToggleTabs, modifier = Modifier.semantics { contentDescription = "tabs_button" }) {
                     Text("标签($tabCount|无痕$privateCount)")
                 }
-                TextButton(onClick = onOpenNormal) { Text("普通+") }
+                TextButton(
+                    onClick = {
+                        onOpenNormal()
+                    },
+                    modifier = Modifier.semantics { contentDescription = "new_normal_button" },
+                ) { Text("普通+") }
                 TextButton(onClick = onOpenPrivate, modifier = Modifier.semantics { contentDescription = "new_private_button" }) {
                     Text("🕶 无痕+")
                 }

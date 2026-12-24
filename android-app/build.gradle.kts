@@ -107,7 +107,16 @@ android {
 
     signingConfigs {
         getByName("debug") {
-            // Debug keystore is generated automatically by AGP; release test APKs use it so they can be installed.
+            // Override debug signing with the shared preview keystore when provided (e.g. CI)
+            // so release APK and androidTest APK share the same certificate and updates work across runs.
+            val previewFile = System.getenv("M0_KEYSTORE_FILE")
+            if (!previewFile.isNullOrBlank() && File(previewFile).isFile) {
+                storeFile = File(previewFile)
+                storePassword = System.getenv("M0_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("M0_KEY_ALIAS")
+                keyPassword = System.getenv("M0_KEY_PASSWORD")
+            }
+            // Otherwise debug keystore is generated automatically by AGP.
         }
     }
 

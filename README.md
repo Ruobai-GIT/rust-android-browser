@@ -8,6 +8,15 @@
 
 同时覆盖了方案中的部分 M1/M2 前置项（T01/T02 视图预算与渲染进程恢复、T05 修订号/代次/关闭标签防迟到写入、T06 文件选择回调单次完成与上下文校验、T07 跨语言导航与历史记录规则、T08 数据库迁移备份/幂等书签/磁盘满与事务失败可见）。**T09（下载与运行时媒体权限）和 T11（内容过滤）不在 M0 范围内。**
 
+## 直接安装预览版（单个 APK，无需解压）
+
+- **手机直接下载安装**：[rust-browser-m0.apk](https://github.com/Ruobai-GIT/rust-android-browser/releases/download/m0-preview/rust-browser-m0.apk)
+- **Release 页面**：[m0-preview](https://github.com/Ruobai-GIT/rust-android-browser/releases/tag/m0-preview)
+
+每次推送到 `main` 且 `rust-tests`、Release 构建与三台模拟器（API 29、API 35、API 36 16KB）验收全部通过后，CI 会自动把单个可安装 APK 以 `rust-browser-m0.apk` 发布到 `m0-preview` Release。预览包使用固定签名（GitHub Secrets 中的预览 keystore），后续版本可直接覆盖升级。
+
+> Actions 产物列表里的 `m0-apks` 是 GitHub 自动把 CI 内部产物压缩成的 `.zip`（里面除了主安装包 `android-app-release.apk` 还有仪器测试用的 `android-app-release-androidTest.apk`）。**日常安装只需要主 APK `rust-browser-m0.apk`**，不要把 `androidTest` 那个包装到手机上。
+
 ## 工程结构
 
 ```
@@ -51,7 +60,7 @@
 - `packaging.jniLibs.useLegacyPackaging = false`：`.so` 在 APK 内不压缩并按页对齐；`scripts/check_alignment.py` 同时检查 ELF `PT_LOAD` `p_align >= 16384`、偏移同余和 ZIP local header 数据偏移 16384 对齐。
 - JNA `5.17.0` AAR 自带的 `libjnidispatch.so` 同样满足 16KB `PT_LOAD` 对齐。
 - 使用系统 `WebView` 绘制渲染：进入无痕或存在可见无痕视图时设置窗口 `FLAG_SECURE`，防止系统最近任务列表截屏泄露，返回普通浏览后清除。
-- `allowBackup="false"`，`backup_rules.xml` 与 `data_extraction_rules.xml` 全量排除；`usesCleartextTraffic="false"`，用户显式输入 http 地址时在状态栏提示明文连接风险；地址栏不使用 `rememberSaveable` 持久化用户正在输入的内容。
+- `allowBackup="false"`，`backup_rules.xml` 与 `data_extraction_rules.xml` 全量排除；`usesCleartextTraffic="true"` 以按方案接受显式 `http://` 链接（WebView 混合内容仍为 `MIXED_CONTENT_NEVER_ALLOW`），加载 HTTP 时状态栏持续提示“HTTP 明文连接（不安全）”；地址栏不使用 `rememberSaveable` 持久化用户正在输入的内容。
 
 ## 本地构建
 
@@ -112,7 +121,9 @@ SUITE=full EXPECT_ABI=x86_64 EXPECT_PAGE_SIZE=4096 bash scripts/run_emulator_sui
 
 1. `rust-tests`：Ubuntu host 上运行 `cargo test --locked --workspace` 和 `cargo clippy -D warnings`。
 2. `build-release`：安装 NDK 28.2 与 `cargo-ndk` 4.1.2，构建 `arm64-v8a` + `x86_64` 双 ABI 混淆 Release 和测试 APK，执行 ELF 16KB + `zipalign -P 16` 检查，上传 APK 与对齐报告（Artifact `m0-apks`）。
-3. `emulator-tests`：依赖构建产物，在三个并行模拟器矩阵上安装并实测，上传测试日志、logcat 与设备信息 JSON（`m0-test-results-<matrix>`）：
+3. `emulator-tests`：依赖构建产物，在三个并行模拟器矩阵上安装并实测（含 `AddressBarInputUiTest` 真实输入框点击、模拟软键盘输入 URL/中文/HTTP 并提交、本地 HTTP 明文服务加载），上传测试日志、logcat 与设备信息 JSON（`m0-test-results-<matrix>`）：
+
+此外，第 4 个 Job `publish-preview-apk` 在上述全部通过后执行：校验 APK 签名证书与预览密钥一致，再把单文件 APK 以 `rust-browser-m0.apk` 发布到固定 Release `m0-preview`。
 
 | 矩阵 | 系统镜像 | 预期 ABI / 页大小 | 重点验证 |
 |---|---|---|---|

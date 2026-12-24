@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   rust-tests:
@@ -73,7 +73,20 @@ jobs:
           cache-read-only: false
 
       - name: Build minified release APK and release androidTest APK
+        env:
+          M0_KEYSTORE_BASE64: ${{ secrets.M0_KEYSTORE_BASE64 }}
+          M0_KEYSTORE_PASSWORD: ${{ secrets.M0_KEYSTORE_PASSWORD }}
+          M0_KEY_ALIAS: ${{ secrets.M0_KEY_ALIAS }}
+          M0_KEY_PASSWORD: ${{ secrets.M0_KEY_PASSWORD }}
         run: |
+          if [ -n "${M0_KEYSTORE_BASE64:-}" ]; then
+            echo "$M0_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/m0-preview.p12"
+            export M0_KEYSTORE_FILE="$RUNNER_TEMP/m0-preview.p12"
+            echo "M0_KEYSTORE_FILE=$RUNNER_TEMP/m0-preview.p12" >> "$GITHUB_ENV"
+            echo "M0_KEYSTORE_PASSWORD=$M0_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "M0_KEY_ALIAS=$M0_KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "M0_KEY_PASSWORD=$M0_KEY_PASSWORD" >> "$GITHUB_ENV"
+          fi
           gradle --no-daemon --console=plain --stacktrace :android-app:assembleRelease :android-app:assembleReleaseAndroidTest
           ls -l android-app/build/outputs/apk/release/ android-app/build/outputs/apk/androidTest/release/
 
@@ -183,3 +196,41 @@ jobs:
           name: m0-test-results-${{ matrix.name }}
           path: test-results
           retention-days: 14
+
+  publish-preview-apk:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: [rust-tests, build-release, emulator-tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: m0-apks
+          path: apks
+
+      - name: Verify preview signature and certificate SHA-256
+        run: |
+          echo "${{ secrets.M0_KEYSTORE_BASE64 }}" | base64 -d > "$RUNNER_TEMP/m0-preview.p12"
+          keytool -list -v -keystore "$RUNNER_TEMP/m0-preview.p12" -storepass "${{ secrets.M0_KEYSTORE_PASSWORD }}" -alias "${{ secrets.M0_KEY_ALIAS }}" > "$RUNNER_TEMP/cert.txt"
+          CERT_SHA256="$(grep -E 'SHA256:' "$RUNNER_TEMP/cert.txt" | head -n 1 | sed -E 's/.*SHA256:[[:space:]]*//; s/[[:space:]]//g' | tr '[:upper:]' '[:lower:]')"
+          echo "Expected signer SHA-256: $CERT_SHA256"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs apks/android-app-release.apk > "$RUNNER_TEMP/apk-certs.txt"
+          cat "$RUNNER_TEMP/apk-certs.txt"
+          grep -i "$CERT_SHA256" "$RUNNER_TEMP/apk-certs.txt"
+          cp apks/android-app-release.apk apks/rust-browser-m0.apk
+
+      - name: Publish single installable APK to GitHub Release (m0-preview)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: m0-preview
+          name: M0 预览版（可直接安装）
+          body: |
+            每次 `main` 分支 Rust 测试、Release 构建与 API 29 / 35 / 36(16KB) 模拟器验收全部通过后自动更新。
+
+            - 直接下载并安装 **`rust-browser-m0.apk`**（无需解压）。
+            - 预览版使用固定签名密钥签名，后续新版本可直接覆盖安装，无需卸载旧版。
+            - 本次提交：`${{ github.sha }}`
+          files: apks/rust-browser-m0.apk
+          fail_on_unmatched_files: true
