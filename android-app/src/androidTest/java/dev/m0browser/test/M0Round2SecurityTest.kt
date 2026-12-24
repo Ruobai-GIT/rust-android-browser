@@ -172,7 +172,8 @@ class M0Round2SecurityTest {
                 File(f.wvData, "pref_store").writeText(body)
                 val ins = PrivateProfileJanitor.inspectPrefStore(f.wvData)
                 assertEquals("input #$i must be INVALID: $body", "INVALID", ins.status)
-                val name = "private_cccccccc-cccc-4ccc-8ccc-ccccccccccc$i"
+                val suffix = "%012d".format(i)
+                val name = "private_cccccccc-cccc-4ccc-8ccc-$suffix"
                 seedOwnedClosedRecord(f.ledger, name, "Profile 8")
                 File(f.wvData, "Profile 8/x.log").apply { parentFile!!.mkdirs(); writeText("SURVIVE_FIELD_ERR_$i") }
                 val rep = PrivateProfileJanitor.sweepOnColdStart(f.paths(), f.ledger, f.opts())
@@ -239,6 +240,64 @@ class M0Round2SecurityTest {
             assertEquals("DEFAULT_COOKIE", File(f.wvData, "Default/Cookies").readText())
         } finally {
             f.cleanup()
+        }
+    }
+
+    @Test
+    fun diskCleanupSurvivesRegistryConfirmedAndUnflushedPrefStoreRollback() {
+        // Case 1: ProfileController already confirmed registry absence (state = DELETE_CONFIRMED,
+        // diskCleanupVerified = false) with a known ledger mapping; physical dirs still exist.
+        val f = newFixture()
+        try {
+            val regDone = "private_01010101-0101-4101-8101-010101010101"
+            seedOwnedClosedRecord(f.ledger, regDone, "Profile 3")
+            assertTrue(
+                f.ledger.update { recs, _ ->
+                    recs[regDone] = recs[regDone]!!.copy(
+                        cleanupState = OwnershipCleanupState.DELETE_CONFIRMED,
+                        diskCleanupVerified = false,
+                        lastCleanupResult = "registry_verified_absent_disk_pending=true",
+                    )
+                }
+            )
+            File(f.wvData, "Profile 3/leveldb").apply { mkdirs() }
+            File(f.wvData, "Profile 3/leveldb/000003.log").writeText("REG_CONFIRMED_DISK_RESIDUE")
+            File(f.wvCache, "Profile 3").apply { mkdirs() }
+            File(f.wvCache, "Profile 3/cache.bin").writeText("CACHE_RESIDUE")
+            File(f.prefs, "WebViewProfilePrefsProfile 3.xml").writeText("<map/>")
+            writeValidPrefStore(f.wvData, 10, listOf("work_named" to "Profile 9"))
+            File(f.wvData, "Profile 9").apply { mkdirs() }
+            File(f.wvData, "Profile 9/keep").writeText("WORK_NINE_KEEP")
+
+            val rep = PrivateProfileJanitor.sweepOnColdStart(f.paths(), f.ledger, f.opts())
+            assertTrue("errors=${rep.errors}", rep.errors.isEmpty())
+            assertTrue(rep.manualDiskSweepAllowed)
+            assertFalse("Physical data dir for registry-confirmed orphan must be removed", File(f.wvData, "Profile 3").exists())
+            assertFalse("Physical cache dir must be removed", File(f.wvCache, "Profile 3").exists())
+            assertFalse("Exact mapping prefs XML must be removed", File(f.prefs, "WebViewProfilePrefsProfile 3.xml").exists())
+            assertTrue(f.ledger.getRecord(regDone)!!.diskCleanupVerified)
+            assertEquals("WORK_NINE_KEEP", File(f.wvData, "Profile 9/keep").readText())
+            assertEquals("DEFAULT_COOKIE", File(f.wvData, "Default/Cookies").readText())
+        } finally {
+            f.cleanup()
+        }
+
+        // Case 2: pref_store async writer lagged (list is empty, counter rolled back to 0), but our durable
+        // ledger proves Profile 5 belonged to our closed private record (never loaded in current process).
+        val f2 = newFixture()
+        try {
+            val orphan = "private_02020202-0202-4202-8202-020202020202"
+            seedOwnedClosedRecord(f2.ledger, orphan, "Profile 5")
+            File(f2.wvData, "Profile 5").apply { mkdirs() }
+            File(f2.wvData, "Profile 5/secret.log").writeText("LAGGED_PREF_STORE_ORPHAN")
+            writeValidPrefStore(f2.wvData, 0, emptyList())
+
+            val rep2 = PrivateProfileJanitor.sweepOnColdStart(f2.paths(), f2.ledger, f2.opts())
+            assertTrue("errors=${rep2.errors}", rep2.errors.isEmpty())
+            assertFalse(File(f2.wvData, "Profile 5").exists())
+            assertEquals("DEFAULT_COOKIE", File(f2.wvData, "Default/Cookies").readText())
+        } finally {
+            f2.cleanup()
         }
     }
 
@@ -460,12 +519,15 @@ class M0Round2SecurityTest {
 
     @Test
     fun a07_activityRecreationPreservesCorrectProfileBindingWithoutDuplicateWebView() {
-        val pc = M0TestSupport.app().ensureProfileController()
-        if (!pc.isFeatureSupportedNow()) {
+        if (!androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.MULTI_PROFILE)) {
             assertFalse(androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.MULTI_PROFILE))
             M0TestSupport.writeDeviceInfo(mapOf("scenario" to "a07_capability_absent_verified", "multiProfileSupported" to false))
             return
         }
+        val app = M0TestSupport.app()
+        val pc = ProfileController.createForTest(M0TestSupport.context(), featureChecker = { true })
+        val previousOverride = app.profileControllerOverride
+        app.profileControllerOverride = pc
         val scenario = androidx.test.core.app.ActivityScenario.launch(dev.m0browser.MainActivity::class.java)
         try {
             M0TestSupport.waitUntil("initial real bridge ready", 30_000) {
@@ -484,6 +546,8 @@ class M0Round2SecurityTest {
                 assertNotNull(inst1.profileName)
                 assertEquals(inst1.viewId, host.getViewInstance(privId)!!.viewId)
                 assertNotEquals("Default", inst1.profileName)
+                assertEquals("WebView native bound profile must be the private profile", inst1.profileName,
+                    androidx.webkit.WebViewCompat.getProfile(inst1.webView).name)
                 // Re-selecting same tab creates no second WebView.
                 host.selectTab(privId)
                 assertEquals(inst1.viewId, host.getViewInstance(privId)!!.viewId)
@@ -504,10 +568,18 @@ class M0Round2SecurityTest {
                 ok
             }
             val host2 = getHostOf(scenario)
+            M0TestSupport.waitForJsTrue(
+                host2, privId,
+                "location.origin === 'https://appassets.androidplatform.net'",
+                "private tab restored on original origin after recreate",
+                timeoutMs = 20_000L,
+            )
             assertNotSame("old host must be replaced, old WebViews destroyed", hostRef, host2)
             assertEquals(0, M0TestSupport.runOnMainSyncReturn { hostRef.liveWebViewCount() })
             assertEquals("Recreated activity must have exactly one live WebView for the private tab", 1, M0TestSupport.runOnMainSyncReturn { host2.instancesSnapshot().values.count { !it.destroyed && it.tabId == privId } })
             assertTrue("Recreated private WebView must still belong to the original Profile", M0TestSupport.runOnMainSyncReturn { host2.getViewInstance(privId)!!.profileName } == profName)
+            assertEquals("Recreated WebView native Profile binding must remain the original private Profile",
+                profName, M0TestSupport.runOnMainSyncReturn { androidx.webkit.WebViewCompat.getProfile(host2.getViewInstance(privId)!!.webView).name })
             val afterMarkers = M0TestSupport.readMarkersJson(host2, privId)
             assertTrue("Private profile marker must survive Activity recreation: $afterMarkers", afterMarkers.contains("ROTATION_PRIVATE_MARK"))
             assertEquals(profName, M0TestSupport.runOnMainSyncReturn { pc.profileNameForTab(privId) })
@@ -518,7 +590,11 @@ class M0Round2SecurityTest {
             assertNotEquals(OwnershipCleanupState.ACTIVE, rec?.cleanupState)
             assertTrue(rec!!.lifecycleState == OwnershipLifecycleState.CLOSED)
         } finally {
-            scenario.close()
+            try {
+                scenario.close()
+            } finally {
+                app.profileControllerOverride = previousOverride
+            }
         }
     }
 
@@ -540,6 +616,17 @@ class M0Round2SecurityTest {
         val bStart = t.onPageStarted("https://b.test/fast", false)
         assertTrue(bStart.dispatch)
         assertEquals(2L, bStart.seq)
+        assertFalse("Initial programmatic URL must not be tagged redirect", bStart.isRedirect)
+
+        // Server 302 without shouldOverrideUrlLoading callback (API 29 WebView behavior):
+        // same-round second onPageStarted must be treated as a redirect hop in seq=2 chain, never stale.
+        val redirectHop = t.onPageStarted("https://c.test/final", false)
+        assertTrue(redirectHop.dispatch)
+        assertEquals(2L, redirectHop.seq)
+        assertTrue("Same-round unannounced 302 destination must be tagged as redirect hop", redirectHop.isRedirect)
+        assertEquals(2L, t.resolveForUrlEvent("https://c.test/final", "https://c.test/final"))
+        // The original URL of round 2 also stays in the round's redirect chain:
+        assertEquals(2L, t.resolveForUrlEvent("https://b.test/fast", "https://c.test/final"))
 
         val lateAStart = t.onPageStarted("https://a.test/slow", false)
         assertFalse("Late A onPageStarted must not dispatch under active seq", lateAStart.dispatch)

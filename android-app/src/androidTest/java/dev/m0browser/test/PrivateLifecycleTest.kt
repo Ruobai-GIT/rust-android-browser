@@ -449,6 +449,12 @@ class PrivateLifecycleTest {
         assertEquals(0, getOrCreateCalls)
         assertEquals(0, defaultDeleteAttempts)
 
+        // Real sessions only become present in ProfileStore.getAllProfileNames() once setProfile binds them
+        // (via WebView). This state-machine test bypasses WebView creation, so the simulation MUST register
+        // s1 in fakeProfiles to model "bound & listed in Chromium registry". Keep loadedProcessInstanceId unset
+        // so we exercise the synchronous deleteProfile(false) branch rather than the in-use exception branch.
+        fakeProfiles.add(s1.profileName)
+
         // Contradictory `false` while still in getAllProfileNames() must NOT be treated as AlreadyAbsent.
         contradictoryFalseNext.set(true)
         val outcomeContradictory = pc.onTabClosed("tab-p1", null)
@@ -464,6 +470,8 @@ class PrivateLifecycleTest {
                 profileName = alreadyGone,
                 sessionUuid = "44444444-4444-4444-8444-444444444444",
                 createdAtMs = 3L,
+                relativeDirectoryMapping = null,
+                storageDirectories = emptyList(),
                 lifecycleState = OwnershipLifecycleState.CLOSED,
                 cleanupState = OwnershipCleanupState.PENDING_DELETE,
                 ownerProcessInstanceId = otherProc,

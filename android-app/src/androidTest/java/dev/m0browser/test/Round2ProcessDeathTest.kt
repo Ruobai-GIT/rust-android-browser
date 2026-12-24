@@ -59,6 +59,7 @@ class Round2RealDeathRunner : AndroidJUnitRunner() {
                         out.putString("stream", "RENDERER_HOLD_READY_FOR_EXTERNAL_KILL\n")
                         sendStatus(2, out)
                         val evFile = java.io.File(
+                            // Same targetContext external dir as reportDir() and scripts/run_external_death_tests.sh.
                             androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext.getExternalFilesDir(null),
                             "m0-reports/round2_renderer_kill_result.json"
                         )
@@ -108,6 +109,8 @@ class Round2RealDeathRunner : AndroidJUnitRunner() {
 
 class Round2ProcessDeathTest {
     private fun reportDir(): File = File(
+        // MUST match scripts/run_external_death_tests.sh DEVICE_REPORTS:
+        // targetContext == dev.m0browser -> /sdcard/Android/data/dev.m0browser/files/m0-reports
         androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext.getExternalFilesDir(null),
         "m0-reports",
     ).apply { mkdirs() }
@@ -163,6 +166,9 @@ class Round2ProcessDeathTest {
             M0TestSupport.runOnMainSync { host.selectTab(normalId) }
             val bridge = M0TestSupport.app().getBrowserBridgeBlocking()
             bridge.saveBookmark(normalId)
+            // Allow Chromium async DOM storage / cookie / pref persistence workers to drain to disk BEFORE
+            // publishing readyForExternalKill=true so the external shell kills a fully-persisted state.
+            Thread.sleep(3_000L)
             val report = JSONObject().apply {
                 put("scenario", "round2_main_kill_phase1_prepared")
                 put("pid", pid)
@@ -172,26 +178,29 @@ class Round2ProcessDeathTest {
                 put("readyForExternalKill", true)
             }
             writeExternalReport("round2_main_kill_phase1.json", report.toString(2))
-            // Allow Chromium async pref_store / cookie persistence workers to drain to disk.
-            // Process termination itself is performed EXCLUSIVELY by the external shell (kill -9).
-            Thread.sleep(3_000L)
             return
         }
 
+        val secretTokenA = "PRIV_URL_SECRET_${java.util.UUID.randomUUID().toString().replace("-", "")}"
+        val secretTokenB = "PRIV_URL_SECRET_${java.util.UUID.randomUUID().toString().replace("-", "")}"
         val privA = M0TestSupport.runOnMainSyncReturn { host.openTab(1, selectNew = true, sessionGroupId = "kill-group-A") }
         val profA = M0TestSupport.runOnMainSyncReturn { pcApp.profileNameForTab(privA) }!!
-        M0TestSupport.loadUrlBlocking(host, privA, M0TestSupport.ISOLATION_URL)
+        M0TestSupport.loadUrlBlocking(host, privA, "${M0TestSupport.ORIGIN}/test/p6.html?secret=$secretTokenA")
         assertTrue("Private A durable write", writeDurableMarkers(host, privA, "SECRET_PRIVATE_A_MAIN_KILL"))
 
         val privB = M0TestSupport.runOnMainSyncReturn { host.openTab(1, selectNew = true, sessionGroupId = "kill-group-B") }
         val profB = M0TestSupport.runOnMainSyncReturn { pcApp.profileNameForTab(privB) }!!
         assertNotEquals(profA, profB)
-        M0TestSupport.loadUrlBlocking(host, privB, M0TestSupport.ISOLATION_URL)
+        M0TestSupport.loadUrlBlocking(host, privB, "${M0TestSupport.ORIGIN}/test/p7.html?secret=$secretTokenB")
         assertTrue("Private B durable write", writeDurableMarkers(host, privB, "SECRET_PRIVATE_B_MAIN_KILL"))
 
         M0TestSupport.runOnMainSync { host.selectTab(normalId) }
         val bridge = M0TestSupport.app().getBrowserBridgeBlocking()
         bridge.saveBookmark(normalId)
+
+        // Let Chromium DOM storage / cookie / pref_store background writers commit to disk before we signal
+        // readiness to the external kill harness. SIGKILL itself is still delivered by the external shell.
+        Thread.sleep(3_000L)
 
         val recA = pcApp.ownershipStoreForInspection().getRecord(profA)
         val recB = pcApp.ownershipStoreForInspection().getRecord(profB)
@@ -207,6 +216,8 @@ class Round2ProcessDeathTest {
             put("orphanProfileNameB", profB)
             put("sessionUuidA", recA!!.sessionUuid)
             put("sessionUuidB", recB!!.sessionUuid)
+            put("secretUrlTokenA", secretTokenA)
+            put("secretUrlTokenB", secretTokenB)
             put("mappingA", recA.relativeDirectoryMapping ?: JSONObject.NULL)
             put("mappingB", recB.relativeDirectoryMapping ?: JSONObject.NULL)
             put("cleanupStateABeforeKill", recA.cleanupState.name)
@@ -215,9 +226,6 @@ class Round2ProcessDeathTest {
             put("readyForExternalKill", true)
         }
         writeExternalReport("round2_main_kill_phase1.json", report.toString(2))
-        // Allow Chromium async pref_store / cookie persistence workers to drain to disk.
-        // Process termination itself is performed EXCLUSIVELY by the external shell (kill -9).
-        Thread.sleep(3_000L)
         M0TestSupport.writeDeviceInfo(
             mapOf("scenario" to "round2_main_kill_phase1_ready", "recordedPid" to pid, "processName" to procName)
         )
@@ -232,6 +240,8 @@ class Round2ProcessDeathTest {
         val oldProcName = p1.getString("processName")
         val profA = p1.optString("orphanProfileNameA", "")
         val profB = p1.optString("orphanProfileNameB", "")
+        val secretTokenA = p1.optString("secretUrlTokenA", "SECRET_PRIVATE_A_NEVER_IN_URL")
+        val secretTokenB = p1.optString("secretUrlTokenB", "SECRET_PRIVATE_B_NEVER_IN_URL")
 
         val newPid = android.os.Process.myPid()
         assertNotEquals("Cold start must be a new OS process PID", oldPid, newPid)
@@ -279,8 +289,16 @@ class Round2ProcessDeathTest {
             val bridge2 = M0TestSupport.app().getBrowserBridgeBlocking()
             val visits = bridge2.listVisits("", null, 500u).items
             assertTrue(
-                "SQLite visits must never contain private secret markers",
-                visits.none { it.title.contains("SECRET_PRIVATE") || it.url.contains("SECRET_PRIVATE") }
+                "SQLite visits must never contain private secret URL tokens",
+                visits.none {
+                    it.url.contains(secretTokenA) || it.url.contains(secretTokenB) ||
+                        it.title.contains("SECRET_PRIVATE") || it.url.contains("SECRET_PRIVATE")
+                }
+            )
+            assertTrue(
+                "Explicit query for private URL secret token must return zero rows",
+                bridge2.listVisits(secretTokenA, null, 50u).items.isEmpty() &&
+                    bridge2.listVisits(secretTokenB, null, 50u).items.isEmpty()
             )
 
             val report = JSONObject().apply {
@@ -322,8 +340,23 @@ class Round2ProcessDeathTest {
                 .put("hostPid", pid).put("processName", processNameOfSelf())
                 .put("tabId", normalTab)
                 .put("normalMarker", "RENDERER_KILL_NORMAL")
-                .put("windowReady", true).toString()
+                .put("windowReady", true)
+                .put("rendererPidsFromActivityManager", org.json.JSONArray(discoverRendererPids(pid)))
+                .toString()
         )
+    }
+
+    private fun discoverRendererPids(hostPid: Int): List<Int> {
+        val am = M0TestSupport.context().getSystemService(android.app.ActivityManager::class.java)
+        val out = sortedSetOf<Int>()
+        runCatching {
+            for (p in am.runningAppProcesses.orEmpty()) {
+                if (p.pid != hostPid && p.pid > 0 && (p.processName.contains("sandboxed_process") || p.processName.contains("SandboxedProcess"))) {
+                    out.add(p.pid)
+                }
+            }
+        }
+        return out.toList()
     }
 
     fun runRendererKillPhaseVerifyLive() {
@@ -351,8 +384,67 @@ class Round2ProcessDeathTest {
         }
 
         // Normal storage in surviving host process must still hold the marker written before renderer kill.
-        val dataDir = File(M0TestSupport.context().applicationInfo.dataDir, "app_webview/Default")
-        assertTrue("Default profile directory must still exist after renderer kill", dataDir.exists())
+        // Chromium <= M80-ish / WebView 74 (no MULTI_PROFILE) stores Default Profile directly under app_webview/,
+        // whereas newer WebView versions use app_webview/Default/. Accept either real layout, require Cookies file,
+        // AND verify through a brand-new WebView + renderer in the surviving host process that normal data is readable.
+        val rootWvDir = File(M0TestSupport.context().applicationInfo.dataDir, "app_webview")
+        val defaultDir = File(rootWvDir, "Default").takeIf { it.isDirectory } ?: rootWvDir
+        assertTrue("WebView Default data root directory must still exist after renderer kill", defaultDir.isDirectory)
+        assertTrue("Default Cookies database file must still exist after renderer kill", File(defaultDir, "Cookies").exists())
+        val box = arrayOfNulls<String>(1)
+        val verifyActivity = M0TestSupport.app().pendingActivity ?: M0TestSupport.launchReadyActivity()
+        val verifyWv = M0TestSupport.runOnMainSyncReturn {
+            val act = verifyActivity
+            val w = android.webkit.WebView(act)
+            w.settings.javaScriptEnabled = true
+            w.settings.domStorageEnabled = true
+            w.settings.databaseEnabled = true
+            val assetLoader = androidx.webkit.WebViewAssetLoader.Builder()
+                .addPathHandler("/test/", androidx.webkit.WebViewAssetLoader.PathHandler { path ->
+                    dev.m0browser.browser.TestPages.response(path)
+                })
+                .build()
+            w.webViewClient = object : android.webkit.WebViewClient() {
+                override fun shouldInterceptRequest(
+                    view: android.webkit.WebView,
+                    request: android.webkit.WebResourceRequest,
+                ): android.webkit.WebResourceResponse? = assetLoader.shouldInterceptRequest(request.url)
+            }
+            val rootView = act.window.decorView.findViewById(android.R.id.content) as android.view.ViewGroup
+            rootView.addView(w)
+            w.loadUrl("https://appassets.androidplatform.net/test/p9.html")
+            w
+        }
+        try {
+            val readDeadline = android.os.SystemClock.uptimeMillis() + 15_000L
+            var jsVal = ""
+            while (android.os.SystemClock.uptimeMillis() < readDeadline) {
+                val latch = java.util.concurrent.CountDownLatch(1)
+                M0TestSupport.runOnMainSync {
+                    verifyWv.evaluateJavascript(
+                        "JSON.stringify({origin: location.origin, url: location.href, cookie: document.cookie, ls: localStorage.getItem('m0_marker')})"
+                    ) { v -> jsVal = v.orEmpty(); latch.countDown() }
+                }
+                latch.await(2, java.util.concurrent.TimeUnit.SECONDS)
+                val raw = runCatching { org.json.JSONTokener(jsVal).nextValue() as? String }.getOrNull().orEmpty()
+                val parsed = runCatching { JSONObject(raw) }.getOrNull()
+                if (parsed != null && parsed.optString("origin") == "https://appassets.androidplatform.net" &&
+                    parsed.optString("cookie").contains(normalCookieMarker) &&
+                    parsed.optString("ls") == normalCookieMarker
+                ) {
+                    box[0] = jsVal
+                    break
+                }
+                Thread.sleep(250L)
+            }
+            assertTrue("Fresh WebView in surviving host must read normal cookie AND localStorage after renderer SIGKILL (got $jsVal)",
+                box[0] != null)
+        } finally {
+            M0TestSupport.runOnMainSync {
+                (verifyWv.parent as? android.view.ViewGroup)?.removeView(verifyWv)
+                verifyWv.destroy()
+            }
+        }
         val dirsNow = listWebViewDirsSnapshot()
 
         writeExternalReport(
