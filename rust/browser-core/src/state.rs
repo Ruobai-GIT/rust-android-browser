@@ -401,6 +401,25 @@ impl TabStateMachine {
         self.tabs.get(tab_id).and_then(|e| e.bound_view_id)
     }
 
+    /// Capture a safe first load before the Activity releases its view. An uncommitted
+    /// URL must never enter the tab's confirmed or persisted restore state.
+    pub fn initial_url_for_recreation(&self, binding: &ViewBinding) -> Option<String> {
+        self.check_current_view(binding).ok()?;
+        let entry = self.tabs.get(&binding.tab_id)?;
+        let tab = &entry.snapshot;
+        if self.selected_tab_id() != Some(binding.tab_id.as_str())
+            || tab.nav_seq != binding.nav_seq
+            || !tab.loading
+            || !tab.confirmed_url.is_empty()
+            || tab.needs_manual_retry
+        {
+            return None;
+        }
+        let round = entry.rounds.get(&binding.nav_seq)?;
+        (round.commit_visible_url.is_none() && round.can_restore(tab, &round.initial_url))
+            .then(|| round.initial_url.clone())
+    }
+
     /// Starts a new main-frame navigation round on `binding.view_id` (design doc 4.1, 4.2).
     pub fn begin_navigation(
         &mut self,

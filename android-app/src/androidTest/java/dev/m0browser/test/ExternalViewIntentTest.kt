@@ -2,65 +2,135 @@ package dev.m0browser.test
 
 import android.content.Intent
 import android.net.Uri
-import androidx.test.core.app.ActivityScenario
+import androidx.lifecycle.Lifecycle
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import dev.m0browser.MainActivity
 import dev.m0browser.browser.TestPages
 import dev.m0browser.browser.core.BrowserSnapshotDto
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 @RunWith(AndroidJUnit4::class)
 class ExternalViewIntentTest {
-    @Test
-    fun eachViewIntentOpensOneNormalTabEvenAcrossRecreation() {
-        val url = TestPages.BASE + "p${System.currentTimeMillis()}.html"
-        fun viewIntent() = Intent(Intent.ACTION_VIEW, Uri.parse(url), M0TestSupport.context(), MainActivity::class.java)
+    private fun viewIntent(url: String) =
+        Intent(Intent.ACTION_VIEW, Uri.parse(url), M0TestSupport.context(), MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
-        // Launch directly into VIEW so the real bridge has to initialize during the first request.
-        ActivityScenario.launch<MainActivity>(viewIntent()).use { scenario ->
-            fun awaitPage(expectedCopies: Int): BrowserSnapshotDto {
-                var ready: BrowserSnapshotDto? = null
-                M0TestSupport.waitUntil("$expectedCopies external tab(s) with visible $url", 30_000L) {
-                    scenario.onActivity { activity ->
-                        if (!activity.isRealBridgeReadyForTest()) return@onActivity
-                        val snap = M0TestSupport.app().peekBrowserBridge()?.snapshot() ?: return@onActivity
-                        val tab = snap.tabs.singleOrNull { it.isSelected } ?: return@onActivity
-                        val view = activity.hostForTest().getViewInstance(tab.tabId)?.webView
-                        if (tab.tabId == snap.selectedTabId && tab.mode == 0u && !tab.loading &&
-                            tab.confirmedUrl == url && view?.url == url && view.isShown &&
-                            snap.tabs.count { it.confirmedUrl == url } == expectedCopies
-                        ) ready = snap
-                    }
-                    ready != null
+    private fun activity() = requireNotNull(M0TestSupport.app().pendingActivity)
+
+    private fun recreate() {
+        val old = M0TestSupport.runOnMainSyncReturn { activity().also { it.recreate() } }
+        M0TestSupport.waitUntil("replacement Activity resumed on the real bridge", 30_000L) {
+            M0TestSupport.runOnMainSyncReturn {
+                val next = activity()
+                old.isDestroyed && next !== old && next.lifecycle.currentState == Lifecycle.State.RESUMED &&
+                    next.isRealBridgeReadyForTest()
+            }
+        }
+    }
+
+    private fun awaitPage(url: String, expectedCopies: Int): BrowserSnapshotDto {
+        lateinit var snap: BrowserSnapshotDto
+        M0TestSupport.waitUntil("$expectedCopies external tab(s) with visible $url", 30_000L) {
+            M0TestSupport.runOnMainSyncReturn {
+                val current = activity()
+                if (!current.isRealBridgeReadyForTest() || current.lifecycle.currentState != Lifecycle.State.RESUMED) {
+                    return@runOnMainSyncReturn false
                 }
-                return requireNotNull(ready)
+                snap = requireNotNull(M0TestSupport.app().peekBrowserBridge()).snapshot()
+                val tab = snap.tabs.single { it.isSelected }
+                val view = current.hostForTest().getViewInstance(tab.tabId)?.webView
+                assertEquals(snap.selectedTabId, tab.tabId)
+                assertEquals(0u, tab.mode)
+                assertFalse("still loading", tab.loading)
+                assertEquals(url, tab.confirmedUrl)
+                assertEquals(url, view?.url)
+                assertTrue("selected WebView shown", view?.isShown == true)
+                assertEquals(expectedCopies, snap.tabs.count { it.confirmedUrl == url })
+                true
             }
+        }
+        return snap
+    }
 
-            fun BrowserSnapshotDto.tabIds() = tabs.map { it.tabId }.toSet()
-            fun verifyRecreation(expectedCopies: Int): BrowserSnapshotDto {
-                val before = awaitPage(expectedCopies)
-                scenario.recreate()
-                val after = awaitPage(expectedCopies)
-                assertEquals(before.tabIds(), after.tabIds())
-                assertEquals(before.selectedTabId, after.selectedTabId)
-                return after
+    private fun BrowserSnapshotDto.tabIds() = tabs.map { it.tabId }.toSet()
+
+    private fun assertOneNewTab(before: BrowserSnapshotDto, after: BrowserSnapshotDto) {
+        val newId = requireNotNull(after.selectedTabId)
+        assertFalse(newId in before.tabIds())
+        assertEquals(before.tabIds() + newId, after.tabIds())
+    }
+
+    private fun verifyRecreation(before: BrowserSnapshotDto, url: String, expectedCopies: Int) {
+        recreate()
+        val after = awaitPage(url, expectedCopies)
+        assertEquals(before.tabIds(), after.tabIds())
+        assertEquals(before.selectedTabId, after.selectedTabId)
+    }
+
+    @Test
+    fun eachViewIntentOpensOneNormalTabEvenAcrossRecreation() {
+        val seed = System.currentTimeMillis()
+        val url = TestPages.BASE + "p$seed.html"
+        val slowPath = "p${seed + 1}.html"
+        val slowUrl = TestPages.BASE + slowPath
+        val requestReceived = CountDownLatch(1)
+        val allowResponse = CountDownLatch(1)
+        var slowTabId: String? = null
+        try {
+            // The app consumes VIEW by replacing the launch intent. Track the live Activity by identity.
+            InstrumentationRegistry.getInstrumentation().startActivitySync(
+                viewIntent(url).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TASK)
+            )
+            val cold = awaitPage(url, 1)
+            verifyRecreation(cold, url, 1)
+
+            M0TestSupport.runOnMainSync { activity().startActivity(viewIntent(url)) }
+            val warm = awaitPage(url, 2)
+            assertOneNewTab(cold, warm)
+            verifyRecreation(warm, url, 2)
+
+            TestPages.setTestResponseOverrideForInstrumentation { path ->
+                if (path.trimStart('/') == slowPath) {
+                    requestReceived.countDown()
+                    allowResponse.await(60, TimeUnit.SECONDS)
+                }
+                null // Use the normal TestPages response after the gate opens.
             }
+            M0TestSupport.runOnMainSync { activity().startActivity(viewIntent(slowUrl)) }
+            assertTrue("slow page requested", requestReceived.await(20, TimeUnit.SECONDS))
+            val pending = M0TestSupport.runOnMainSyncReturn { activity().hostForTest().currentSnapshot() }
+            assertOneNewTab(warm, pending)
+            slowTabId = pending.selectedTabId
+            val loading = pending.tabs.single { it.isSelected }
+            assertEquals(slowTabId, loading.tabId)
+            assertEquals(0u, loading.mode)
+            assertTrue(loading.loading)
+            assertTrue(loading.confirmedUrl.isBlank())
 
-            try {
-                val cold = verifyRecreation(1)
-                scenario.onActivity { it.startActivity(viewIntent()) }
-                val warm = verifyRecreation(2)
-                val newId = requireNotNull(warm.selectedTabId)
-                assertFalse(newId in cold.tabIds())
-                assertEquals(cold.tabIds() + newId, warm.tabIds())
-            } finally {
-                scenario.onActivity { activity ->
-                    val host = activity.hostForTest()
-                    host.currentSnapshot().tabs.filter { it.confirmedUrl == url }.forEach { host.closeTab(it.tabId) }
+            recreate()
+            allowResponse.countDown()
+            val loaded = awaitPage(slowUrl, 1)
+            assertEquals(slowTabId, loaded.selectedTabId)
+            assertEquals(pending.tabIds(), loaded.tabIds())
+        } finally {
+            allowResponse.countDown()
+            TestPages.setTestResponseOverrideForInstrumentation(null)
+            M0TestSupport.runOnMainSync {
+                val current = M0TestSupport.app().pendingActivity ?: return@runOnMainSync
+                try {
+                    val host = current.hostForTest()
+                    host.currentSnapshot().tabs.filter {
+                        it.confirmedUrl == url || it.confirmedUrl == slowUrl || it.tabId == slowTabId
+                    }.forEach { host.closeTab(it.tabId) }
+                } finally {
+                    current.finish()
                 }
             }
         }

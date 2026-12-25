@@ -12,6 +12,7 @@ import dev.m0browser.browser.core.BookmarkDto
 import dev.m0browser.browser.core.BridgeException
 import dev.m0browser.browser.core.BrowserBridge
 import dev.m0browser.browser.core.BrowserSnapshotDto
+import dev.m0browser.browser.core.ViewBindingDto
 import dev.m0browser.browser.core.VisitRowDto
 import dev.m0browser.ui.TabPreviews
 import kotlinx.coroutines.Job
@@ -57,6 +58,8 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     val uiState: StateFlow<BrowserUiState> = _uiState
 
     private var host: BrowserHost? = null
+    private data class PendingInput(val text: String, val previousBinding: ViewBindingDto? = null)
+    private var pendingInput: PendingInput? = null
     private var libraryJob: Job? = null
     internal val previews = TabPreviews()
 
@@ -138,17 +141,13 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
             return "noop"
         }
         val h = host
-        val realBridge = appRef.peekBrowserBridge()
-        val attachedBridge = _bridge.value
-        if (h == null || realBridge == null || attachedBridge !== realBridge || h.bridgeForLifecycleCheck() !== realBridge) {
-            // Bridge is still initializing on its background thread: queue the input and run it
-            // immediately once ready instead of silently dropping what the user typed.
-            pendingUserInput = text.trim()
+        if (h == null) {
+            // Only the real host is attached, so the UI never waits on the database lock.
+            pendingInput = PendingInput(text.trim())
             _uiState.value = _uiState.value.copy(statusMessage = "浏览器内核初始化中，马上为你打开…")
-            flushPendingInput()
             return "queued"
         }
-        val sel = _bridge.value?.snapshot()?.selectedTabId
+        val sel = h.currentSnapshot().selectedTabId
             ?: try {
                 h.openTab(0, selectNew = true)
             } catch (t: Throwable) {
@@ -163,19 +162,25 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    @Volatile
-    private var pendingUserInput: String? = null
+    fun retainInitialNavigation(current: BrowserHost) {
+        if (current !== host || pendingInput != null) return
+        // Unbinding the old WebView discards its navigation round. Ask Rust while that
+        // binding is still current, and keep the approved first load only in this ViewModel.
+        val binding = current.getSelectedViewInstance()?.binding ?: return
+        val url = current.bridgeForLifecycleCheck().initialUrlForRecreation(binding) ?: return
+        pendingInput = PendingInput(url, binding)
+    }
 
     private fun flushPendingInput() {
-        if (_bridge.value == null) return
-        val queued = pendingUserInput ?: return
-        pendingUserInput = null
-        val attachedBridge = _bridge.value
-        if (appRef.peekBrowserBridge() === attachedBridge && host?.bridgeForLifecycleCheck() === attachedBridge) {
-            submitInput(queued)
-        } else {
-            pendingUserInput = queued
+        val queued = pendingInput ?: return
+        pendingInput = null
+        val previous = queued.previousBinding
+        if (previous != null) {
+            val tab = uiState.value.selectedTab ?: return
+            if (tab.tabId != previous.tabId || tab.navSeq != previous.navSeq || tab.mode != 0u ||
+                tab.loading || tab.confirmedUrl.isNotEmpty() || tab.needsManualRetry) return
         }
+        submitInput(queued.text)
     }
 
     fun openNewTab(privateMode: Boolean, newSessionGroup: Boolean = false): Boolean {

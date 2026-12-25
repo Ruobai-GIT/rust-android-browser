@@ -249,6 +249,9 @@ class MainActivity : ComponentActivity() {
             val pc = app.ensureProfileController()
             val realBridge = app.peekBrowserBridge()
             val attachedToRealBridge = realBridge != null && host.bridgeForLifecycleCheck() === realBridge
+            if (isChangingConfigurations && attachedToRealBridge) {
+                viewModel.retainInitialNavigation(host)
+            }
             if (isFinishing && !isChangingConfigurations && attachedToRealBridge) {
                 // User left the browser screen on the real bridge: close private sessions explicitly so they
                 // never resurrect from the process-shared Rust core on next launch. Never close on a placeholder bridge.

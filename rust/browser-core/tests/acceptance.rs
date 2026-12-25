@@ -66,6 +66,60 @@ fn complete_load(sm: &mut TabStateMachine, b0: &ViewBinding, url: &str, title: &
 }
 
 #[test]
+fn recreation_reads_only_the_current_uncommitted_first_load() {
+    let mut sm = TabStateMachine::new();
+    let (tab, view) = open_bound_tab(&mut sm, TabMode::Normal);
+    let url = "https://start.test/page";
+    let old = sm.begin_navigation(&view, url, "duckduckgo", InputSource::ExternalView, None).unwrap();
+    let current = sm.begin_navigation(&old, url, "duckduckgo", InputSource::ExternalView, None).unwrap();
+    let before = sm.snapshots();
+    assert_eq!(sm.initial_url_for_recreation(&current).as_deref(), Some(url));
+    assert_eq!(sm.snapshots(), before);
+    assert_eq!(sm.initial_url_for_recreation(&old), None);
+    let stale = ViewBinding { view_id: current.view_id + 1, ..current.clone() };
+    assert_eq!(sm.initial_url_for_recreation(&stale), None);
+
+    sm.open_tab(TabMode::Normal);
+    assert_eq!(sm.initial_url_for_recreation(&current), None);
+    sm.select_tab(&tab).unwrap();
+    sm.apply_page_event(&current, &PageEvent::PageStarted { url: url.into(), is_redirect: false }).unwrap();
+    assert_eq!(sm.initial_url_for_recreation(&current).as_deref(), Some(url));
+    sm.apply_page_event(&current, &PageEvent::PageCommitVisible { url: url.into() }).unwrap();
+    assert_eq!(sm.initial_url_for_recreation(&current), None);
+    let next = sm.begin_navigation(&current, url, "duckduckgo", InputSource::AddressBar, None).unwrap();
+    assert_eq!(sm.initial_url_for_recreation(&next), None);
+}
+
+#[test]
+fn recreation_rejects_private_unsafe_and_ambiguous_loads() {
+    let mut sm = TabStateMachine::new();
+    let url = "https://start.test/page";
+    for (mode, source, target) in [
+        (TabMode::Private, InputSource::AddressBar, url),
+        (TabMode::Normal, InputSource::Restore, url),
+        (TabMode::Normal, InputSource::InPage, url),
+        (TabMode::Normal, InputSource::ExternalView, "http://start.test/"),
+        (TabMode::Normal, InputSource::ExternalView, "https://start.test/?a=1"),
+        (TabMode::Normal, InputSource::ExternalView, "https://start.test/#section"),
+    ] {
+        let (_, view) = open_bound_tab(&mut sm, mode);
+        let binding = sm.begin_navigation(&view, target, "duckduckgo", source, None).unwrap();
+        assert_eq!(sm.initial_url_for_recreation(&binding), None, "{mode:?} {source:?} {target}");
+    }
+    let (_, view) = open_bound_tab(&mut sm, TabMode::Normal);
+    for event in [
+        PageEvent::PageStarted { url: url.into(), is_redirect: true },
+        PageEvent::PageStarted { url: "https://other.test/".into(), is_redirect: false },
+        PageEvent::SslError { url: url.into() },
+        PageEvent::CancelLoading,
+    ] {
+        let binding = sm.begin_navigation(&view, url, "duckduckgo", InputSource::AddressBar, None).unwrap();
+        sm.apply_page_event(&binding, &event).unwrap();
+        assert_eq!(sm.initial_url_for_recreation(&binding), None, "{event:?}");
+    }
+}
+
+#[test]
 fn closing_a_normal_tab_never_selects_a_private_page() {
     let mut sm = TabStateMachine::new();
     let first = sm.open_tab(TabMode::Normal);

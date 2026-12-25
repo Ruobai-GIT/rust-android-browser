@@ -58,7 +58,13 @@ internal fun SafariBrowser(
     val configuration = LocalConfiguration.current
     val wide = configuration.screenWidthDp >= 700 && configuration.screenWidthDp > configuration.screenHeightDp
     var sheet by remember(tab?.tabId) { mutableStateOf<Sheet?>(null) }
-    var draft by remember(tab?.tabId) { mutableStateOf<TextFieldValue?>(null) }
+    // A user can begin typing before SQLite has selected the first normal tab. Transfer
+    // the complete IME state once, then isolate edits by tab as usual.
+    val startupDraft = remember { mutableStateOf<TextFieldValue?>(null) }
+    var draft by remember(tab?.tabId) {
+        if (tab == null) startupDraft else mutableStateOf(startupDraft.value.takeUnless { privateMode })
+    }
+    if (tab != null && startupDraft.value != null) SideEffect { startupDraft.value = null }
     val focus = LocalFocusManager.current
     val ime = LocalSoftwareKeyboardController.current
     fun endEdit() {

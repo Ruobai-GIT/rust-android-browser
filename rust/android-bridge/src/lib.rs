@@ -580,6 +580,11 @@ impl BrowserBridge {
         inner.core.unbind_view(&tab_id)
     }
 
+    pub fn initial_url_for_recreation(&self, binding: ViewBindingDto) -> Option<String> {
+        let inner = self.inner.lock().expect("bridge mutex poisoned");
+        inner.core.initial_url_for_recreation(&binding.to_core())
+    }
+
     /// Begins a host-initiated navigation (address bar, bookmark, restore).
     /// Returns updated binding (with new nav_seq) when a load/search was accepted.
     pub fn begin_navigation(
