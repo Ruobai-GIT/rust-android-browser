@@ -52,7 +52,9 @@ internal fun SafariTabOverview(
         onDispose { previewChanged(false) }
     }
     fun dismiss() {
-        if (state.selectedTab == null && !model.openNewTab(false)) return
+        // The normal grid can also be opened while a private tab is selected underneath it.
+        val needsStartPage = state.selectedTab == null || (!privateGroup && tabs.isEmpty())
+        if (needsStartPage && !model.openNewTab(false)) return
         model.toggleTabsPanel(false)
     }
     fun newTab(isolated: Boolean = false) {

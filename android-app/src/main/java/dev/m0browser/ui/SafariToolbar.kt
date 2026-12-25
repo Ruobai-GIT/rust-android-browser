@@ -50,7 +50,7 @@ import dev.m0browser.browser.NavigationSecurityPolicy
 internal fun SafariToolbar(state: BrowserUiState, model: BrowserViewModel) {
     val tab = state.selectedTab
     val privateMode = tab?.mode == 1u
-    val url = tab?.confirmedUrl.orEmpty()
+    val url = state.activePage?.confirmedUrl
     val context = LocalContext.current
     val count = state.tabs.count { it.mode == tab?.mode }
     val colors = MaterialTheme.colorScheme
@@ -63,7 +63,7 @@ internal fun SafariToolbar(state: BrowserUiState, model: BrowserViewModel) {
             GlyphButton(SafariIcons.Back, "后退", Modifier.testTag("back"), state.canGoBack) { model.back() }
             GlyphButton(SafariIcons.Forward, "前进", Modifier.testTag("forward"), state.canGoForward) { model.forward() }
             GlyphButton(SafariIcons.Share, "分享网页", Modifier.testTag("share"),
-                enabled = NavigationSecurityPolicy.isWebUrl(url) && state.pageError == null, size = 25.dp) {
+                enabled = url != null, size = 25.dp) {
                 val send = Intent(Intent.ACTION_SEND).apply {
                     type = "text/plain"
                     putExtra(Intent.EXTRA_TEXT, url)
@@ -173,7 +173,7 @@ internal fun PageMenu(state: BrowserUiState, model: BrowserViewModel, onDismiss:
             if (!privateMode && state.pageError == null) {
                 SheetAction(if (bookmark == null) "添加到收藏夹" else "已在收藏夹中",
                     if (bookmark == null) SafariIcons.Bookmark else SafariIcons.Check,
-                    Modifier.testTag("save_bookmark"), enabled = bookmark == null) {
+                    Modifier.testTag("save_bookmark"), enabled = state.activePage != null && bookmark == null) {
                     model.saveBookmark()
                     onDismiss()
                 }

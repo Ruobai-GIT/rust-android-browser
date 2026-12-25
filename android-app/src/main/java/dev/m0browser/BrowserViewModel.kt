@@ -39,9 +39,11 @@ data class BrowserUiState(
     val tabs get() = snapshot?.tabs.orEmpty()
     val selectedTab get() = tabs.firstOrNull { it.tabId == snapshot?.selectedTabId }
     val paused get() = selectedTab?.let { !it.hasView && (it.confirmedUrl.isNotBlank() || !it.restoreUrl.isNullOrBlank()) } == true
-    val showSecureConnection get() = selectedTab?.let {
-        it.hasView && !it.loading && pageError == null && NavigationSecurityPolicy.isHttps(it.confirmedUrl)
-    } == true
+    // During navigation confirmedUrl still describes the previous document.
+    val activePage get() = selectedTab?.takeIf {
+        it.hasView && !it.loading && pageError == null && NavigationSecurityPolicy.isWebUrl(it.confirmedUrl)
+    }
+    val showSecureConnection get() = NavigationSecurityPolicy.isHttps(activePage?.confirmedUrl)
 }
 
 class BrowserViewModel(app: Application) : AndroidViewModel(app) {
@@ -202,7 +204,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
             val groupId = when {
                 !privateMode -> null
                 newSessionGroup -> "group-${java.util.UUID.randomUUID()}"
-                else -> h.getSelectedViewInstance()?.sessionGroupId
+                else -> uiState.value.selectedTab?.tabId?.let(profileController::groupIdForTab)
             }
             h.openTab(if (privateMode) 1 else 0, selectNew = true, sessionGroupId = groupId)
             true
@@ -219,7 +221,8 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         if (!uiState.value.showTabsPanel) capturePreview()
         val h = host ?: return false
         h.selectTab(tabId)
-        return h.currentSnapshot().selectedTabId == tabId && h.getViewInstance(tabId) != null
+        val state = uiState.value
+        return state.selectedTab?.tabId == tabId && (state.paused || h.getViewInstance(tabId) != null)
     }
 
     fun closeTab(tabId: String) {
@@ -250,7 +253,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun saveBookmark() {
-        val selected = uiState.value.selectedTab ?: return
+        val selected = uiState.value.activePage ?: return
         editBookmark("已添加到收藏夹") { it.saveBookmark(selected.tabId) }
     }
 

@@ -66,7 +66,6 @@ class BrowserHost(
         val redirectUrls: MutableSet<String> = mutableSetOf(),
         var lastManualError: String? = null,
         val callbackTracker: NavigationCallbackTracker = NavigationCallbackTracker(),
-        var sessionGroupId: String? = null,
         var sslErrorPending: Boolean = false,
         var pageStatus: String? = null,
     )
@@ -236,15 +235,13 @@ class BrowserHost(
         cancelPendingFileChooser()
         bridge.selectTab(tabId)
         val tab = bridge.snapshot().tabs.firstOrNull { it.tabId == tabId } ?: return
-        if (!tab.hasView || getViewInstance(tabId) == null) {
-            try {
-                ensureViewForTab(tabId, allowRestoreUrl = true)
-            } catch (e: PrivateSessionException) {
-                previous?.let { bridge.selectTab(it) }
-                renderSelectedTab()
-                emitState(e.message)
-                return
-            }
+        try {
+            restoreSelectedView(tab)
+        } catch (e: PrivateSessionException) {
+            previous?.let { bridge.selectTab(it) }
+            renderSelectedTab()
+            emitState(e.message)
+            return
         }
         applyViewBudget()
         renderSelectedTab()
@@ -292,13 +289,18 @@ class BrowserHost(
         val snap = bridge.snapshot()
         val sel = snap.selectedTabId ?: return
         val selTab = snap.tabs.firstOrNull { it.tabId == sel } ?: return
-        if (getViewInstance(sel) == null) {
-            try {
-                ensureViewForTab(sel, allowRestoreUrl = true)
-            } catch (e: PrivateSessionException) {
-                lastStatusMessage = e.message
-            }
+        try {
+            restoreSelectedView(selTab)
+        } catch (e: PrivateSessionException) {
+            lastStatusMessage = e.message
         }
+    }
+
+    private fun restoreSelectedView(tab: TabInfoDto) {
+        if (getViewInstance(tab.tabId) != null || tab.needsManualRetry) return
+        // Only Rust-approved URLs may auto-load after a normal tab loses its WebView.
+        if (tab.mode == 0u && tab.confirmedUrl.isNotBlank() && tab.restoreUrl.isNullOrBlank()) return
+        ensureViewForTab(tab.tabId, allowRestoreUrl = true)
     }
 
     fun closeAllPrivateTabs() {
@@ -328,7 +330,6 @@ class BrowserHost(
 
     fun submitAddressInput(tabId: String, input: String, engineId: String = DEFAULT_SEARCH_ENGINE_ID): String {
         ensureMainThread()
-        val inst = getViewInstance(tabId) ?: ensureViewForTab(tabId, allowRestoreUrl = false)
         cancelPendingFileChooser()
 
         val decision = bridge.resolveInput(input, engineId, "address_bar")
@@ -345,11 +346,13 @@ class BrowserHost(
                     else -> decision.reasonCode ?: "rejected"
                 }
                 val msg = "已拒绝：$reasonText"
-                emitPageState(inst, msg)
+                val inst = getViewInstance(tabId)
+                if (inst == null) emitState(msg) else emitPageState(inst, msg)
                 "reject:${decision.reasonCode}"
             }
             "load", "search" -> {
                 val url = decision.url ?: return "noop"
+                val inst = getViewInstance(tabId) ?: ensureViewForTab(tabId, allowRestoreUrl = false)
                 val newBinding = bridge.beginNavigation(
                     inst.binding, input, engineId, "address_bar", url
                 )
@@ -518,7 +521,6 @@ class BrowserHost(
             webView = webView,
             profileName = sessionProfileName,
             sessionId = session?.sessionId,
-            sessionGroupId = session?.groupId,
             lastTopUrl = tab.confirmedUrl,
         )
         instances[tabId] = inst
@@ -539,7 +541,7 @@ class BrowserHost(
             val targetUrl = when {
                 !initialUrl.isNullOrBlank() -> initialUrl
                 allowRestoreUrl && !tab.restoreUrl.isNullOrBlank() -> tab.restoreUrl
-                allowRestoreUrl && tab.confirmedUrl.isNotBlank() -> tab.confirmedUrl
+                isPrivate && allowRestoreUrl && tab.confirmedUrl.isNotBlank() -> tab.confirmedUrl
                 else -> null
             }
             if (!targetUrl.isNullOrBlank()) {

@@ -250,6 +250,12 @@ class ProfileController private constructor(
 
     fun sessionIdForTab(tabId: String): String? = synchronized(stateLock) { sessionIdByTab[tabId] }
 
+    // A paused private tab still belongs to its session even when its renderer is gone.
+    fun groupIdForTab(tabId: String): String? = synchronized(stateLock) {
+        val sid = sessionIdByTab[tabId] ?: return@synchronized null
+        allSessions[sid]?.takeIf { !it.closed }?.groupId
+    }
+
     fun profileNameForTab(tabId: String): String? = synchronized(stateLock) {
         val sid = sessionIdByTab[tabId] ?: return@synchronized null
         allSessions[sid]?.takeIf { !it.closed }?.profileName

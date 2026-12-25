@@ -96,6 +96,9 @@ pub struct TabSnapshot {
     pub title: String,
     pub loading: bool,
     pub has_view: bool,
+    /// Keep the retry prompt through tab switches and host recreation in this process.
+    #[serde(skip)]
+    pub needs_manual_retry: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,6 +228,7 @@ impl TabStateMachine {
             title,
             loading: false,
             has_view: false,
+            needs_manual_retry: false,
         };
         self.next_ordinal = self.next_ordinal.max(ordinal.saturating_add(1));
         self.tabs.insert(tab_id.clone(), TabEntry::new(snapshot));
@@ -249,6 +253,7 @@ impl TabStateMachine {
             title: String::new(),
             loading: false,
             has_view: false,
+            needs_manual_retry: false,
         };
         self.tabs.insert(tab_id.clone(), TabEntry::new(snapshot));
         self.selected_tab_id = Some(tab_id.clone());
@@ -256,13 +261,15 @@ impl TabStateMachine {
     }
 
     pub fn close_tab(&mut self, tab_id: &str) -> bool {
-        if self.tabs.remove(tab_id).is_none() {
+        let Some(closed) = self.tabs.remove(tab_id) else {
             return false;
-        }
+        };
         if self.selected_tab_id.as_deref() == Some(tab_id) {
+            // Closing an ordinary page must never bring a private page to the foreground.
             self.selected_tab_id = self
                 .tabs
                 .values()
+                .filter(|e| closed.snapshot.mode == TabMode::Private || e.snapshot.mode == TabMode::Normal)
                 .max_by_key(|e| e.snapshot.ordinal)
                 .map(|e| e.snapshot.tab_id.clone());
         }
@@ -420,6 +427,10 @@ impl TabStateMachine {
         entry.snapshot.nav_seq = entry.snapshot.nav_seq.saturating_add(1);
         let seq = entry.snapshot.nav_seq;
         entry.snapshot.loading = true;
+        let user_initiated = !matches!(source, InputSource::Restore | InputSource::InPage);
+        if user_initiated {
+            entry.snapshot.needs_manual_retry = false;
+        }
         let mut known = HashSet::new();
         known.insert(clean_url.clone());
         entry.insert_round(
@@ -433,7 +444,7 @@ impl TabStateMachine {
                 failed: false,
                 ambiguous: false,
                 recorded: false,
-                user_initiated: !matches!(source, InputSource::Restore | InputSource::InPage),
+                user_initiated,
                 started_events: 0,
             },
         );
@@ -697,23 +708,14 @@ impl TabStateMachine {
         entry.rounds.clear();
         entry.round_order.clear();
 
+        let can_auto = !entry.snapshot.needs_manual_retry
+            && entry.snapshot.restore_url.as_deref().is_some_and(is_safe_auto_restore_url)
+            && entry.last_auto_recovery_ms.is_none_or(|prev| now_ms.saturating_sub(prev) >= 60_000);
+        // A background crash also needs this decision when the tab is next selected.
+        entry.snapshot.needs_manual_retry = !can_auto && !entry.snapshot.confirmed_url.is_empty();
         if !is_selected {
-            return Ok(RendererGoneAction::ReturnToPlaceholder);
-        }
-        let safe = entry
-            .snapshot
-            .restore_url
-            .as_deref()
-            .map(is_safe_auto_restore_url)
-            .unwrap_or(false);
-        if !safe {
-            return Ok(RendererGoneAction::ShowManualRetry);
-        }
-        let can_auto = match entry.last_auto_recovery_ms {
-            None => true,
-            Some(prev) => now_ms.saturating_sub(prev) >= 60_000,
-        };
-        if can_auto {
+            Ok(RendererGoneAction::ReturnToPlaceholder)
+        } else if can_auto {
             entry.last_auto_recovery_ms = Some(now_ms);
             Ok(RendererGoneAction::AutoReloadOnce)
         } else {

@@ -88,6 +88,7 @@ pub struct TabInfoDto {
     pub title: String,
     pub loading: bool,
     pub has_view: bool,
+    pub needs_manual_retry: bool,
     pub is_selected: bool,
 }
 
@@ -104,6 +105,7 @@ impl TabInfoDto {
             title: t.title.clone(),
             loading: t.loading,
             has_view: t.has_view,
+            needs_manual_retry: t.needs_manual_retry,
             is_selected: selected_id == Some(t.tab_id.as_str()),
         }
     }

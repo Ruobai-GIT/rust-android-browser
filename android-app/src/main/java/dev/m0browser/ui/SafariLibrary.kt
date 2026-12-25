@@ -61,8 +61,8 @@ internal fun SafariLibrary(state: BrowserUiState, model: BrowserViewModel, onDis
                 Text("无痕浏览中只读，历史记录来自普通标签页", Modifier.padding(12.dp), color = colors.onSurfaceVariant, fontSize = 14.sp)
             } else {
                 TextButton(onClick = { clearing = true }, modifier = Modifier.testTag("clear_data")) { Text("清除浏览数据") }
-                val url = state.selectedTab?.confirmedUrl.orEmpty()
-                if (bookmarks && url.isNotBlank() && state.pageError == null && state.bookmarks.none { it.url == url }) {
+                val url = state.activePage?.confirmedUrl
+                if (bookmarks && url != null && state.bookmarks.none { it.url == url }) {
                     TextButton(onClick = { model.saveBookmark() }) { Text("添加当前页") }
                 }
             }

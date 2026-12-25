@@ -69,7 +69,7 @@ class SafariUiTest {
         click(tag)
     }
 
-    private fun visit(url: String) {
+    private fun visit(url: String, expectedId: String = tabId) {
         click("address_bar")
         val address = rule.onNodeWithTag("address_bar")
         address.performTextClearance()
@@ -77,10 +77,10 @@ class SafariUiTest {
         rule.waitForIdle()
         address.assertTextEquals(url)
         address.performImeAction()
-        awaitPage(url)
+        awaitPage(url, expectedId)
     }
 
-    private fun awaitPage(url: String) {
+    private fun awaitPage(url: String, expectedId: String = tabId) {
         M0TestSupport.waitUntil("visible, committed page $url", 25_000L) {
             // The start page hides the WebView's parent. Pump Compose frames while waiting
             // for native navigation callbacks so AndroidView.update can reveal it.
@@ -88,11 +88,11 @@ class SafariUiTest {
             M0TestSupport.runOnMainSyncReturn {
                 val snapshot = host.currentSnapshot()
                 val tab = snapshot.tabs.singleOrNull { it.isSelected }
-                val view = host.getViewInstance(tabId)?.webView
-                val ready = snapshot.selectedTabId == tabId && tab?.tabId == tabId &&
+                val view = host.getViewInstance(expectedId)?.webView
+                val ready = snapshot.selectedTabId == expectedId && tab?.tabId == expectedId &&
                     !tab.loading && tab.confirmedUrl == url && view?.url == url && view.isShown
                 if (!ready) throw AssertionError(
-                    "expectedTab=$tabId selected=${snapshot.selectedTabId} marked=${tab?.tabId} " +
+                    "expectedTab=$expectedId selected=${snapshot.selectedTabId} marked=${tab?.tabId} " +
                         "loading=${tab?.loading} confirmed=${tab?.confirmedUrl} webUrl=${view?.url} " +
                         "shown=${view?.isShown} attached=${view?.isAttachedToWindow} visibility=${view?.visibility} " +
                         "parent=${(view?.parent as? View)?.visibility} status=${host.lastStatusMessage}"
@@ -155,10 +155,30 @@ class SafariUiTest {
         M0TestSupport.evalJsBlocking(host, tabId, "window.scrollTo(0, 0)")
         rule.waitUntil(10_000L) { rule.onAllNodesWithTag("tabs_button").fetchSemanticsNodes().isNotEmpty() }
 
+        fun assertPaused() {
+            rule.onNodeWithText("重新打开").assertIsDisplayed()
+            rule.onNodeWithTag("connection_https_secure", useUnmergedTree = true).assertDoesNotExist()
+            rule.onNodeWithTag("share").assertIsNotEnabled()
+            val tab = host.currentSnapshot().tabs.single { it.isSelected }
+            assertEquals(tabId, tab.tabId)
+            assertEquals(url, tab.confirmedUrl)
+            assertTrue(tab.needsManualRetry)
+            assertFalse(tab.hasView)
+        }
         M0TestSupport.runOnMainSync { host.handleRendererGoneForTest(tabId) }
-        rule.onNodeWithTag("connection_https_secure", useUnmergedTree = true).assertDoesNotExist()
+        assertPaused()
+        pageAction("new_normal_button")
+        click("tabs_button")
+        click("tab_card_$tabId")
+        assertPaused()
+        rule.activityRule.scenario.recreate()
+        M0TestSupport.waitUntil("real bridge reattached to paused tab") {
+            rule.activity.isRealBridgeReadyForTest() && host.currentSnapshot().selectedTabId == tabId
+        }
+        assertPaused()
         rule.onNodeWithText("重新打开").performClick()
         awaitPage(url)
+        assertFalse(host.currentSnapshot().tabs.single { it.isSelected }.needsManualRetry)
     }
 
     @Test
@@ -186,9 +206,15 @@ class SafariUiTest {
         pageAction("new_private_group")
         val second = profile()
         assertNotEquals(first, second)
-        val previous = host.currentSnapshot().selectedTabId
+        val previous = requireNotNull(host.currentSnapshot().selectedTabId)
+        visit(TestPages.BASE + "p9705.html", previous)
+        M0TestSupport.runOnMainSync { host.handleRendererGoneForTest(previous) }
+        rule.onNodeWithText("重新打开").assertIsDisplayed()
+        assertTrue(secure())
         pageAction("new_private_button")
         assertNotEquals(previous, host.currentSnapshot().selectedTabId)
+        assertEquals(second, profile())
+        pageAction("new_private_button")
         assertEquals(second, profile())
         pageAction("new_normal_button")
         assertFalse(secure())

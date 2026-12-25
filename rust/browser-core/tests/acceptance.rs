@@ -66,6 +66,21 @@ fn complete_load(sm: &mut TabStateMachine, b0: &ViewBinding, url: &str, title: &
 }
 
 #[test]
+fn closing_a_normal_tab_never_selects_a_private_page() {
+    let mut sm = TabStateMachine::new();
+    let first = sm.open_tab(TabMode::Normal);
+    let second = sm.open_tab(TabMode::Normal);
+    let private = sm.open_tab(TabMode::Private);
+    sm.select_tab(&second).unwrap();
+    assert!(sm.close_tab(&second));
+    assert_eq!(sm.selected_tab_id(), Some(first.as_str()));
+    assert!(sm.close_tab(&first));
+    assert_eq!(sm.selected_tab_id(), None);
+    sm.select_tab(&private).unwrap();
+    assert_eq!(sm.selected_tab_id(), Some(private.as_str()));
+}
+
+#[test]
 fn t07_redirect_chain_records_only_final_url_once() {
     let mut sm = TabStateMachine::new();
     let (_id, b0) = open_bound_tab(&mut sm, TabMode::Normal);
@@ -226,13 +241,18 @@ fn t01_t02_view_budget_and_renderer_gone_rules() {
     let act1 = sm.on_renderer_gone(&sel_binding, 1_000, WebViewRendererGoneReason::Crash).unwrap();
     assert_eq!(act1, RendererGoneAction::AutoReloadOnce);
     assert!(!sm.get_tab("tab-05").unwrap().has_view);
+    assert!(!sm.get_tab("tab-05").unwrap().needs_manual_retry);
 
     let sel_v2 = sm.bind_view("tab-05").unwrap();
     let act2 = sm.on_renderer_gone(&sel_v2, 10_000, WebViewRendererGoneReason::Crash).unwrap();
     assert_eq!(act2, RendererGoneAction::ShowManualRetry);
+    assert!(sm.get_tab("tab-05").unwrap().needs_manual_retry);
 
-    // After 60s window passes, one auto recovery allowed again.
+    // Rebinding alone cannot dismiss the prompt. An explicit retry allows recovery again after 60s.
     let sel_v3 = sm.bind_view("tab-05").unwrap();
+    assert!(sm.get_tab("tab-05").unwrap().needs_manual_retry);
+    complete_load(&mut sm, &sel_v3, "https://t01.example.test/page5", "Page 5");
+    assert!(!sm.get_tab("tab-05").unwrap().needs_manual_retry);
     let act3 = sm.on_renderer_gone(&sel_v3, 70_000, WebViewRendererGoneReason::KilledBySystem).unwrap();
     assert_eq!(act3, RendererGoneAction::AutoReloadOnce);
 
@@ -242,16 +262,48 @@ fn t01_t02_view_budget_and_renderer_gone_rules() {
     sm.select_tab("tab-01").unwrap();
     let bg_act = sm.on_renderer_gone(&bg_view, 5_000, WebViewRendererGoneReason::Crash).unwrap();
     assert_eq!(bg_act, RendererGoneAction::ReturnToPlaceholder);
+    assert!(!sm.get_tab("tab-02").unwrap().needs_manual_retry);
 
     // Foreground with query param -> ShowManualRetry (not safe auto-restore).
-    let unsafe_tab = sm.open_tab(TabMode::Normal);
-    let ub = sm.bind_view(&unsafe_tab).unwrap();
-    let _ = sm.begin_navigation(&ub, "https://example.test/?session=123", "duckduckgo", InputSource::AddressBar, None).unwrap();
-    let _ = sm.apply_page_event(&ub, &PageEvent::PageCommitVisible { url: "https://example.test/?session=123".into() }).unwrap();
-    let _ = sm.apply_page_event(&ub, &PageEvent::PageFinished { url: "https://example.test/?session=123".into() }).unwrap();
+    let (unsafe_tab, view) = open_bound_tab(&mut sm, TabMode::Normal);
+    let query = "https://example.test/?session=123";
+    let nav = sm.begin_navigation(&view, query, "duckduckgo", InputSource::AddressBar, None).unwrap();
+    sm.apply_page_event(&nav, &PageEvent::PageCommitVisible { url: query.into() }).unwrap();
+    sm.apply_page_event(&nav, &PageEvent::PageFinished { url: query.into() }).unwrap();
+    assert_eq!(sm.get_tab(&unsafe_tab).unwrap().confirmed_url, query);
     assert_eq!(sm.get_tab(&unsafe_tab).unwrap().restore_url, None);
-    let unsafe_act = sm.on_renderer_gone(&ub, 100_000, WebViewRendererGoneReason::Crash).unwrap();
+    let unsafe_act = sm.on_renderer_gone(&nav, 100_000, WebViewRendererGoneReason::Crash).unwrap();
     assert_eq!(unsafe_act, RendererGoneAction::ShowManualRetry);
+    let paused = sm.get_tab(&unsafe_tab).unwrap();
+    assert!(paused.needs_manual_retry);
+    let stored = serde_json::to_value(paused).unwrap();
+    assert!(stored.get("needs_manual_retry").is_none());
+    let restored: browser_core::state::TabSnapshot = serde_json::from_value(stored).unwrap();
+    assert!(!restored.needs_manual_retry);
+
+    let retry = sm.bind_view(&unsafe_tab).unwrap();
+    assert!(sm.begin_navigation(&retry, "file:///", "duckduckgo", InputSource::AddressBar, None).is_err());
+    assert!(sm.get_tab(&unsafe_tab).unwrap().needs_manual_retry);
+    complete_load(&mut sm, &retry, query, "Query");
+    assert!(!sm.get_tab(&unsafe_tab).unwrap().needs_manual_retry);
+    sm.select_tab("tab-01").unwrap();
+    let bg_query = sm.on_renderer_gone(&retry, 110_000, WebViewRendererGoneReason::Crash).unwrap();
+    assert_eq!(bg_query, RendererGoneAction::ReturnToPlaceholder);
+    sm.select_tab(&unsafe_tab).unwrap();
+    assert!(sm.get_tab(&unsafe_tab).unwrap().needs_manual_retry);
+
+    // A healthy private tab can rotate (A07), but a crashed private page waits for the user.
+    let (private_id, private_view) = open_bound_tab(&mut sm, TabMode::Private);
+    complete_load(&mut sm, &private_view, "https://private.test/page", "Private");
+    assert!(sm.unbind_view(&private_id));
+    assert!(!sm.get_tab(&private_id).unwrap().needs_manual_retry);
+    let rotated = sm.bind_view(&private_id).unwrap();
+    sm.on_renderer_gone(&rotated, 120_000, WebViewRendererGoneReason::Crash).unwrap();
+    assert!(sm.get_tab(&private_id).unwrap().needs_manual_retry);
+
+    let (blank_id, blank_view) = open_bound_tab(&mut sm, TabMode::Normal);
+    sm.on_renderer_gone(&blank_view, 130_000, WebViewRendererGoneReason::Crash).unwrap();
+    assert!(!sm.get_tab(&blank_id).unwrap().needs_manual_retry);
 
     // View budget policy: default max 3, low-memory max 1, protected tabs preserved.
     let candidates: Vec<String> = (0..8).map(|i| format!("c{i}")).collect();

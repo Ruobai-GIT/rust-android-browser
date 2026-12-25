@@ -1,11 +1,16 @@
 package dev.m0browser.test
 
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
@@ -172,10 +177,17 @@ class AddressBarInputUiTest {
             rule.onNodeWithTag("address_bar").performImeAction()
             rule.waitForIdle()
 
-            // Hold the response so a stale lock during the uncommitted transition is observable.
+            // Before the HTTP response commits, the old HTTPS URL must not be shared or bookmarked.
             assertTrue("server received HTTP navigation", requestReceived.await(15, TimeUnit.SECONDS))
             rule.onNodeWithTag("connection_https_secure", useUnmergedTree = true).assertDoesNotExist()
+            rule.onNodeWithTag("share").assertIsNotEnabled()
+            rule.onNodeWithTag("page_menu").performClick()
+            rule.onNodeWithTag("save_bookmark").assertIsNotEnabled()
             allowResponse.countDown()
+            rule.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.Dismiss), useUnmergedTree = true)
+                .performSemanticsAction(SemanticsActions.Dismiss)
+            rule.waitForIdle()
+            rule.onNodeWithTag("save_bookmark").assertDoesNotExist()
             M0TestSupport.waitUntil("cleartext HTTP page loads in visible WebView", timeoutMs = 25_000L) {
                 M0TestSupport.runOnMainSyncReturn {
                     val sel = host.currentSnapshot().selectedTabId ?: return@runOnMainSyncReturn false
@@ -192,6 +204,7 @@ class AddressBarInputUiTest {
                 host.currentSnapshot().tabs.any { it.tabId == id && it.confirmedUrl == httpUrl && !it.loading }
             }
             rule.onNodeWithTag("connection_http_warning", useUnmergedTree = true).assertIsDisplayed()
+            rule.onNodeWithTag("share").assertIsEnabled()
             M0TestSupport.waitUntil("HTTP insecure warning shown in status bar", timeoutMs = 10_000L) {
                 M0TestSupport.runOnMainSyncReturn {
                     rule.activity.hostForTest().lastStatusMessage.orEmpty()
