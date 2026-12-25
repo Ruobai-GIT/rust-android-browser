@@ -276,3 +276,98 @@ fn t01_t02_view_budget_and_renderer_gone_rules() {
     assert!(!is_safe_auto_restore_url("https://example.org/path#frag"));
     assert!(!is_safe_auto_restore_url("https://user:pass@example.org/"));
 }
+
+#[test]
+fn round2_unredirected_auto_restore_and_strict_url_chain_ownership() {
+    let mut sm = TabStateMachine::new();
+    let (id, b0) = open_bound_tab(&mut sm, TabMode::Normal);
+
+    // 1. HTTPS -> HTTP downgrade redirect: never sets restore_url, never sets confirmed_url to non-chain URL.
+    let b1 = sm.begin_navigation(&b0, "https://start.test/", "duckduckgo", InputSource::AddressBar, None).unwrap();
+    let _ = sm.apply_page_event(&b1, &PageEvent::PageStarted { url: "https://start.test/".into(), is_redirect: false }).unwrap();
+    // A completely unrelated URL (old page commit arriving late with current binding) is NOT in round chain:
+    let _ = sm.apply_page_event(&b1, &PageEvent::PageCommitVisible { url: "https://unrelated-old.test/".into() }).unwrap();
+    assert_eq!(sm.get_tab(&id).unwrap().confirmed_url, "", "unrelated URL not in chain must not set confirmed_url");
+
+    let _ = sm.apply_page_event(&b1, &PageEvent::PageStarted { url: "http://downgraded.test/plain".into(), is_redirect: true }).unwrap();
+    let _ = sm.apply_page_event(&b1, &PageEvent::PageCommitVisible { url: "http://downgraded.test/plain".into() }).unwrap();
+    assert_eq!(sm.get_tab(&id).unwrap().confirmed_url, "http://downgraded.test/plain", "legitimate HTTP redirect final commit updates confirmed_url");
+    assert_eq!(sm.get_tab(&id).unwrap().restore_url, None, "HTTP URL is never auto-restored");
+    let fin = sm.apply_page_event(&b1, &PageEvent::PageFinished { url: "http://downgraded.test/plain".into() }).unwrap();
+    assert_eq!(fin.visits.len(), 1);
+    assert_eq!(sm.get_tab(&id).unwrap().restore_url, None);
+
+    // 2. User-initiated redirected HTTPS final URL: recorded in history, but restore_url remains None (design 4.3).
+    let b2 = sm.begin_navigation(&b1, "https://short.test/abc", "duckduckgo", InputSource::AddressBar, None).unwrap();
+    let _ = sm.apply_page_event(&b2, &PageEvent::PageStarted { url: "https://short.test/abc".into(), is_redirect: false }).unwrap();
+    let _ = sm.apply_page_event(&b2, &PageEvent::PageStarted { url: "https://target.test/final".into(), is_redirect: true }).unwrap();
+    let _ = sm.apply_page_event(&b2, &PageEvent::PageCommitVisible { url: "https://target.test/final".into() }).unwrap();
+    assert_eq!(sm.get_tab(&id).unwrap().restore_url, None, "commit after redirect must NOT prematurely set restore_url");
+    let fin2 = sm.apply_page_event(&b2, &PageEvent::PageFinished { url: "https://target.test/final".into() }).unwrap();
+    assert_eq!(fin2.visits.len(), 1, "redirect final URL is still recorded in visit history");
+    assert_eq!(sm.get_tab(&id).unwrap().restore_url, None, "redirected URL must NOT be auto-restored (§4.3)");
+    assert_eq!(sm.get_tab(&id).unwrap().title, "", "new URL must not display previous page title");
+
+    // 3. Title from old round does not overwrite current title after another round starts.
+    let b3 = sm.begin_navigation(&b2, "https://newpage.test/x", "duckduckgo", InputSource::AddressBar, None).unwrap();
+    let _ = sm.apply_page_event(&b2, &PageEvent::TitleChanged { title: "STALE TITLE".into() }).unwrap();
+    assert_ne!(sm.get_tab(&id).unwrap().title, "STALE TITLE");
+    let _ = sm.apply_page_event(&b3, &PageEvent::PageCommitVisible { url: "https://newpage.test/x".into() }).unwrap();
+    let _ = sm.apply_page_event(&b3, &PageEvent::TitleChanged { title: "Fresh Title".into() }).unwrap();
+    assert_eq!(sm.get_tab(&id).unwrap().title, "Fresh Title");
+    assert_eq!(sm.get_tab(&id).unwrap().confirmed_url, "https://newpage.test/x");
+
+    // 4. Safe unredirected HTTPS GET restores cleanly; query param URL does not.
+    let (_id2, c0) = open_bound_tab(&mut sm, TabMode::Normal);
+    let d_clean = complete_load(&mut sm, &c0, "https://clean.test/path", "Clean");
+    assert_eq!(d_clean.visits.len(), 1);
+    let clean_snap = sm.get_tab(&c0.tab_id).unwrap();
+    assert_eq!(clean_snap.restore_url.as_deref(), Some("https://clean.test/path"));
+
+    let b_q = sm.begin_navigation(&c0, "https://clean.test/path?token=abc", "duckduckgo", InputSource::AddressBar, None).unwrap();
+    let _ = sm.apply_page_event(&b_q, &PageEvent::PageCommitVisible { url: "https://clean.test/path?token=abc".into() }).unwrap();
+    assert_eq!(sm.get_tab(&c0.tab_id).unwrap().restore_url, None, "navigating to query URL must clear prior restore_url");
+}
+
+
+#[test]
+fn round2_bundle_restore_preserves_safe_restore_and_closed_tab_rejects_late_writes() {
+    let mut sm = TabStateMachine::new();
+    let (id, b0) = open_bound_tab(&mut sm, TabMode::Normal);
+    let _ = complete_load(&mut sm, &b0, "https://persisted.test/home", "Persisted Home");
+    assert_eq!(sm.get_tab(&id).unwrap().restore_url.as_deref(), Some("https://persisted.test/home"));
+
+    // Simulate Activity recreation Bundle restore: unbind view, bind a fresh view_id,
+    // restoreState emits page_commit_visible with user_initiated=false on the same URL.
+    assert!(sm.unbind_view(&b0.tab_id));
+    let b_re = sm.bind_view(&b0.tab_id).unwrap();
+    assert_ne!(b_re.view_id, b0.view_id);
+    sm.apply_page_event(
+        &b_re,
+        &PageEvent::PageCommitVisible { url: "https://persisted.test/home".to_string() },
+    )
+    .unwrap();
+    assert_eq!(
+        sm.get_tab(&id).unwrap().restore_url.as_deref(),
+        Some("https://persisted.test/home"),
+        "Bundle restore on the same safe URL must preserve restore_url"
+    );
+
+    // Non-gesture / programmatic in-page navigation must NOT enable silent auto-restore.
+    let b_inpage = sm
+        .begin_navigation(&b_re, "https://js-redirect.test/auto", "duckduckgo", InputSource::InPage, None)
+        .unwrap();
+    let _ = sm.apply_page_event(&b_inpage, &PageEvent::PageStarted { url: "https://js-redirect.test/auto".to_string(), is_redirect: false }).unwrap();
+    let _ = sm.apply_page_event(&b_inpage, &PageEvent::PageCommitVisible { url: "https://js-redirect.test/auto".to_string() }).unwrap();
+    let fin = sm.apply_page_event(&b_inpage, &PageEvent::PageFinished { url: "https://js-redirect.test/auto".to_string() }).unwrap();
+    assert_eq!(sm.get_tab(&id).unwrap().restore_url, None, "in_page source must not auto-restore");
+    assert_eq!(fin.visits.len(), 1, "completed in_page navigation is still recorded once");
+
+    // Closed tab must reject all subsequent late callbacks (never writes to database).
+    assert!(sm.close_tab(&id));
+    let stale_result = sm.apply_page_event(
+        &b_inpage,
+        &PageEvent::PageFinished { url: "https://js-redirect.test/auto".to_string() },
+    );
+    assert_eq!(stale_result.unwrap_err(), "tab_not_found", "closed tab callbacks must be rejected by core");
+}

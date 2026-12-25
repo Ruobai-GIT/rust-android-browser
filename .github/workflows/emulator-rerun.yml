@@ -26,8 +26,8 @@ jobs:
             abi: x86_64
             expect_page_size: 4096
             suite: full
-          - name: api35_x86_64_ps16k
-            api_level: "35"
+          - name: api36_x86_64_ps16k
+            api_level: "36"
             target: google_apis_ps16k
             abi: x86_64
             expect_page_size: 16384

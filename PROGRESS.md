@@ -2,11 +2,37 @@
 
 > **记录时间**：2026-12-24（UTC）  
 > **对应方案**：《Rust-Android-浏览器方案.md》v0.2（工程设计稿；**原方案文件未做任何修改**）  
-> **代码仓库**：<https://github.com/Ruobai-GIT/rust-android-browser>（分支 `main`）  
-> **最新验证提交**：`0841abc`（`fix(host): never overwrite real BridgeHost with placeholder on Activity recreation; test recreate flow`）  
+> **代码仓库**：<https://github.com/Ruobai-GIT/rust-android-browser>（分支 `main`；本轮修复分支 `fix/m0-security-round2`）  
+> **最新验证提交**：见第 0 节（M0 第二轮安全修复：代码定稿 `667dbaa5ba8b66a00cd621d02b6c9de4b9c519c5`，合并入 `main` 后的精确 merge commit SHA 以 PR 页面及 Release `m0-preview` 正文记录的提交 SHA 为准（提交内无法预知其自身哈希）；上一轮 M0 基线 `1b94b898`、地址栏修复基线 `0841abc`）  
 > **全绿 CI 记录**：GitHub Actions Run [`51568819863`](https://github.com/Ruobai-GIT/rust-android-browser/actions/runs/51568819863)，**6/6 Job 全部 `success`**（`FINAL_CONCLUSION=success`）  
 > **真机反馈**：用户已在真机上确认 **“可以输入了”**（地址栏网址/关键词输入与打开恢复可用）。  
 > **结论速览**：**M0 技术验证已通过核心验证项并在固定 Release 发布预览包；M1 日常浏览已完成大部分主干功能，部分子项仍未做或只在模拟器部分覆盖；M2 的文件选择规则、无痕生命周期已验证主干，下载与运行时权限未实现；M3 发布前条件（T09、T12、双 ABI 真机、正式签名等）尚未达成。**
+
+---
+
+## 0. 最新进展：M0 第二轮安全修复与完整回归（2026-12-24）
+
+> 本节为最新一轮安全审计与修复进度，优先于下文基于 `0841abc` 编写的历史快照阅读。完整证据见仓库根目录新增的 6 份 M0 第二轮报告。
+
+- **审计基线 SHA**：`1b94b898cf25443fff9f63f7727224df1ab5a82e`（`main` HEAD，基线 CI Run `51573323248` 全绿）。
+- **对应提交 SHA 与工作分支**：`fix/m0-security-round2`，代码修复提交序列 `3448b8b`、`0d4f514`、`9ac115b`、`52c2c83`、`f7654e4`、`76601a3`、`d1db9bc`、`4750779`、`1d70ecc`、`99be398`、`fe21181`，以及最终物理孤儿对账修复 `fe21181`、跨版本测试确定性收尾 `667dbaa`（代码定稿完整 SHA `667dbaa5ba8b66a00cd621d02b6c9de4b9c519c5`）；报告 docs 提交与 PR 合并 SHA 见《M0_REGRESSION_REPORT.md》。
+- **已完成的最高优先级与全面安全修复**：
+  1. **Fail-Closed 所有权账本 `ProfileOwnershipStore` + 7 态状态机**：独立 JSON 账本带 SHA-256 校验、`fd.sync()` 后回读校验、原子 `Os.rename` + 目录 `fsync`、`.bak` 已知良好备份、跨进程 `FileChannel.lock`；`OWNERSHIP_UNKNOWN` 粘性不可洗白；`usedProfileNames` 永久只增不减保证 Profile 名绝不复用。
+  2. **`PrivateProfileJanitor` 彻底重构**：永不删除或改写 Chromium `pref_store`（不再清零 `profile.counter`）；严格 `inspectPrefStore`（缺失/损坏/字段缺失/counter 非整数/重名重路径一律 `INVALID`）；主进程名核对 + 非阻塞排他锁 + 账本健康 + 死进程状态先落盘 + 仅放行已验证 WebView 主版本（124/133）+ 账本精确 `mapping` 归属；符号链接只删链接本身，绝不触碰 `Default` 和非私有 Profile；支持 `DELETE_CONFIRMED && !diskCleanupVerified` 物理残留闭环与 `pref_store` 异步滞后回滚按账本精确映射核验。
+  3. **`ProfileController` 与 WebView 生命周期**：账本先落盘后分配；`setProfile` 严格早于任何页面加载/JS；`Profile *` 目录差分防 SIGKILL 回滚复用脏目录（同进程 Activity 重建复用原映射）+ **新无痕分配前物理孤儿门控**（清不掉先前世代孤儿目录则抛 `prior_orphan_disk_unreclaimed` 拒绝开新无痕，杜绝撞号污染注册表）；`deleteProfile` 结果用 `getAllProfileNames()` 闭环复核（矛盾结果绝不判成功）；Activity 重建 `destroyedForHost` 防旧回调覆盖、旧 Host 只释放自身视图、真实桥存在才 `reconcileWithOpenTabs`。
+  4. **SQLite 崩溃恢复与迁移安全**：WAL + `synchronous=FULL` + 5s busy timeout；迁移前 `quick_check`；在线备份写 `.tmp` 校验 `user_version` 后原子改名；DDL 与 `user_version` 同一事务提交；数据库头损坏显式报错不静默清空用户数据。`crash_recovery.rs` 10 个测试函数全部 PASS（其中 6 个崩溃点由独立子进程在指定 hook 处触发 `SIGKILL`/`TerminateProcess` 后被操作系统硬杀、父进程验证重开恢复；另含数据库文件头损坏逐字节不改写保护、`ClearScope` 清理范围与清理 epoch 保护及 2 个子进程入口），真实 `SQLITE_FULL` 由 `storage/acceptance.rs` 与 Android `StorageAndRulesTest` 验证。
+  5. **Rust/Kotlin 状态一致性与网络边界**：`NavRound.known_urls` 严格 URL 链归属、`InputSource.InPage` 非手势不自动恢复、`NavigationCallbackTracker` 拦截旧轮迟到 start/commit/title、`lastTopUrl` 只记已提交 URL（修复 HTTPS→HTTP 降级警告丢失与文件选择器 `topOrigin` 被未提交地址污染）、非 http(s) 协议全拦截、SSL 错误强制 `cancel`、显式 `DownloadListener` 拦截自动下载。
+- **修改文件清单**：共 26 个代码/测试/CI 脚本文件（完整清单见《M0_SECURITY_FIX_REPORT.md》“修改文件总清单”），外加根目录 7 份报告 Markdown；另新增 `historicalDirectoryMapping` 字段与后置对账测试断言（`ProfileOwnershipStore.kt`、`PrivateProfileJanitor.kt`、`ProfileController.kt`、`BrowserHost.kt`、`M0Round2SecurityTest.kt`（13→16 项）、`PrivateLifecycleTest.kt`、`Round2ProcessDeathTest.kt` 等）。
+- **修改前 vs 修改后行为（重点差异）**：基线 `1b94b898` 删除 `pref_store`、盲删非 `Default` 的 `Profile N`、删除返回无闭环、SQLite 直接覆盖 `.bak`；中间态 `99be398` 虽已不盲删，但在 `pref_store` 缺省 `counter` 时遗留物理孤儿目录仍报测试 PASS（假阳性）并在新会话 `setProfile` 撞号重试时污染 Chromium 注册表。修改后：预初始化严格 Fail-Closed，后置注册表对账在实时注册表交叉确认下清掉孤儿物理目录，清不掉则拒绝开新无痕，A08/T04 显式断言物理目录消失与 C 目录全新创建。
+- **测试命令与测试结果**：
+  - 本地 Windows x86_64：Rust `cargo test --locked --workspace` 全过、`cargo clippy ... -D warnings` 0 告警；本地 WHPX 模拟器 API 35（WebView 124，`full`）、API 29（WebView 74，`api29`）、API 36 `google_apis_ps16k`（WebView 133，真实 `PAGE_SIZE=16384` 且 `pageSizeCompat=0`）三个矩阵在最终代码上全部实测 **`failureCount=0 / PASS`**（含加严后的 A08 外部 shell `kill -9` 主进程、A09 外部 shell `kill -9` 渲染进程而宿主存活原地验证、T04 物理目录清理断言、16 项 `M0Round2SecurityTest`）。完整测试命令见《M0_REGRESSION_REPORT.md》§2.1。
+  - 云端 GitHub Actions 与合并详情：代码定稿提交 `667dbaa` 通过 `workflow_dispatch` 验证于 Run [`51724571025`](https://github.com/Ruobai-GIT/rust-android-browser/actions/runs/51724571025)；随后经 Pull Request 合并入 `main`，触发 push 到 `main` 的完整 CI（含 `publish-preview-apk` 自动发布）。
+  - Release 预览 APK 直链：<https://github.com/Ruobai-GIT/rust-android-browser/releases/download/m0-preview/rust-browser-m0.apk>（固定预览证书 SHA-256 `4733acb721a44b28029cadd6dfafb26e8d98f8930136ab95eb0cecb28a498609`；Release 正文由 CI 自动写入对应 `main` 提交 SHA，APK 文件本身 SHA-256 与精确更新时间以桌面交付报告中的实测核对记录为准）。
+- **M0 安全验收最终结论（严格 PASS / BLOCKED / FAIL）**：
+  - PrivateProfileJanitor 安全性：**PASS**；Profile 生命周期：**PASS**；普通与无痕隔离：**PASS**；真实进程死亡：**PASS**；Rust/Kotlin 一致性：**PASS**；SQLite 崩溃恢复：**PASS**；网络安全边界：**PASS**；Release 构建：**PASS**。
+  - ARM64 兼容性：**BLOCKED**（静态交叉编译与 ARM64 原生库 16KB 对齐/依赖闭包 PASS，但 ARM64 模拟器/真机运行无可用环境）。
+  - 16 KB 页面环境：**BLOCKED（整体项）**（静态对齐与 x86_64 真 16KB 页模拟器 `pageSizeCompat=0` 运行 PASS；ARM64 16KB 硬件运行无环境）。
+  - **总评定：`BLOCKED`（仅因 ARM64 运行与 ARM64 16KB 硬件验收环境客观缺失；未发现未解决的 P0/P1 代码缺陷）。** 已提供一键真机人工验收脚本 `scripts/verify_arm64_device.sh` 供连接 ARM64 设备后解除阻塞。
 
 ---
 
@@ -309,12 +335,12 @@ rust-android-browser/
 1. **预览签名 ≠ 正式发布签名**：当前签名密钥自签 CN=`M0 Browser Preview`，用于原型预览和覆盖升级；正式发布需要生成独立的正式发行密钥（妥善离线备份，丢失无法给已安装用户覆盖升级）、配置 Play App Signing / AAB 或各渠道签名 APK，并附第三方开源许可证清单、隐私说明与 WebView 更新指引（目前仓库尚未生成完整的许可证汇总与隐私政策文档）。
 2. **`arm64-v8a` 运行证据只有真机手动可用性，没有自动化测试报告**：用户真机能打开和输入说明 `arm64` `.so` 可加载，但 T03/T04/T10 尚未在 ARM 真机上自动跑一遍并导出 `device-info` JSON。
 3. **厂商 WebView 差异风险**：国内部分 ROM 自带 WebView 对 `MULTI_PROFILE`、`ProfileStore` 或后台渲染进程管理有修改；方案明确要求 Pixel + 至少一款国产真机复测 T03/T04，未完成前不能对“所有安卓机都支持独立无痕”做承诺。
-4. **冷启动 `PrivateProfileJanitor` 的清理力度**：它会在每次冷启动删除所有非 `Default` 的 `Profile <N>` 目录。按当前 `ProfileController` 设计，任何在进程内存里活跃的无痕会话不会跨进程存活（冷启动后所有旧无痕会话都应终止并清理，标签也不恢复），因此逻辑自洽；但若未来改为“无痕会话跨进程恢复”则必须同步调整 Janitor。对 `Default` 目录与登录态不影响（已在 T04 杀进程测试中断言 `normal_cookie_preserved: true`）。
+4. **冷启动 `PrivateProfileJanitor` 的清理力度（已在 M0 第二轮安全修复中彻底改写，以下为最新事实，取代 `0841abc` 时期的旧行为描述）**：清理器**绝不删除 `pref_store`**，也**绝不扫描删除所有非 `Default` 目录**。预初始化 `sweepOnColdStart` 仅在账本健康、精确 `mapping` 归属明确、无冲突且 `pref_store` 严格 `VALID`、WebView 主版本 ∈ `{124, 133}` 时才清理对应孤儿目录；`ProfileStore` 初始化后由后置对账 `sweepReconciledDisk` 在实时注册表交叉确认下回收先前世代孤儿目录。未入账目录与非私有命名 Profile 永不自动删除，因此未来即便引入“无痕会话跨进程恢复”也不会误删普通命名 Profile（但仍须将跨进程存活会话记录标为 `ACTIVE`/`loadedProcessInstanceId` 保护）。`Default` 目录与登录态在 T04/A08 中验证 `normal_cookie_preserved: true`。
 5. **弹窗、支付/登录跳转兼容性**：`onCreateWindow` 当前直接拒绝开新窗口（返回 `false`），部分需要弹窗授权的网站流程走不通；`tel:`/`mailto:` 在网页内点击会被直接拦截。
-6. **下载功能完全缺失**：网页中的下载链接目前不会走 `DownloadManager`（`WebView` 未设置 `setDownloadListener`），点击下载链接没有下载任务。
+6. **下载功能（T09 管理器尚未实现，但安全拦截已在 `d1db9bc` 落地）**：`WebView` 现已显式设置 `DownloadListener`（提交 `d1db9bc`）**主动阻止一切自动下载**（不写公共存储、不拉起外部下载/安装 Intent，并在状态栏提示已阻止），修复了早期版本默认行为依赖 WebView 厂商实现的不一致问题；完整用户确认后的 HTTPS 下载管理属于 M2 T09 功能，仍未实现。
 7. **媒体权限当前一律拒绝**：摄像头、麦克风、定位在网页侧申请时直接 `deny()`。好处是安全且隐私零泄露；代价是网页视频会议、扫码、网页录音功能不能用。
 8. **无障碍标签用了测试 ID**：地址栏与部分按钮的 `contentDescription` 设成了英文测试标识（`"address_bar"`、`"address_go"`、`"tabs_button"`、`"new_normal_button"`、`"new_private_button"`），方便自动化定位，但对开启 TalkBack 的用户不友好（会朗读英文 ID 而不是“地址栏/前往”）。正式版前应改用 Compose `testTag` 做自动化定位，把 `contentDescription` 还给用户可读的中文语义描述（或两者并存）。
-9. **辅助工作流 `emulator-rerun.yml` 配置滞后**：主工作流已把 16KB 模拟器改到 API 36 `google_apis_ps16k`，但手动重跑工作流 `.github/workflows/emulator-rerun.yml` 里仍写着旧的 `api35` + `google_apis_ps16k`（那个镜像易崩），下次使用手动重跑前应先同步。
+9. **辅助工作流 `emulator-rerun.yml`**：`api36_x86_64_ps16k` 目标已同步为 API 36 `google_apis_ps16k`（提交 `52c2c83`）；目前其 `disable-animations` 仍为 `true`（主工作流 `m0.yml` 为 `false`），其余矩阵与页大小期望参数一致，不影响本次验收结论。
 
 ---
 
@@ -395,3 +421,20 @@ rust-android-browser/
 ---
 
 *本报告基于提交 `0841abc` 的实际源码、Run `51568819863` 的测试日志/设备报告以及用户真机反馈整理。未运行或只做了部分验证的项目均已明确标注，未将“代码里写了”等同于“验收通过”。*
+
+
+---
+
+## 14. 本轮（M0 第二轮安全修复）报告追溯要素汇总（按任务统一交付模板）
+
+- **审计基线 SHA**：`1b94b898cf25443fff9f63f7727224df1ab5a82e`（基线 CI Run `51573323248` PASS）。
+- **修改文件**：26 个代码/测试/CI 脚本文件（完整逐文件路径、变更性质与归属修复项见《M0_SECURITY_FIX_REPORT.md》“修改文件总清单”）+ 仓库根目录 7 份报告文件（`M0_ROUND2_AUDIT_REPORT.md`、`M0_SECURITY_FIX_REPORT.md`、`M0_PROFILE_OWNERSHIP_DESIGN.md`、`M0_TEST_COVERAGE_MATRIX.md`、`M0_REGRESSION_REPORT.md`、`M0_REMAINING_RISKS.md`、`PROGRESS.md`）。
+- **修改前 / 修改后行为**：见本文件第 0 节“修改前 vs 修改后行为”及《M0_SECURITY_FIX_REPORT.md》§1–§7（P0 Janitor/账本、P1-A 生命周期、P1-B 存储隔离、P1-C 状态一致性、P1-D SQLite 崩溃恢复、P1-E 网络安全、§7 ARM64/16KB）。
+- **测试命令**：
+  - Rust：`cargo test --locked --workspace --verbose`；`cargo clippy --locked --workspace --all-targets -- -D warnings`。
+  - 构建与静态检查：`:android-app:assembleRelease :android-app:assembleReleaseAndroidTest :android-app:assembleDebug`；`python3 scripts/check_alignment.py ...`；`zipalign -c -P 16 -v 4 ...`；`apksigner verify --print-certs ...`。
+  - 模拟器与真实杀进程：`SUITE=full EXPECT_ABI=x86_64 EXPECT_PAGE_SIZE=4096 bash scripts/run_emulator_suite.sh`、`SUITE=api29 ...`、`SUITE=ps16k EXPECT_ABI=x86_64 EXPECT_PAGE_SIZE=16384 ...`（每个套件末尾自动调用 `scripts/run_external_death_tests.sh` 执行外部 `kill -9` A08/A09）。
+  - 完整逐行命令见《M0_REGRESSION_REPORT.md》§2.1。
+- **测试结果**：本地三套 WHPX 模拟器矩阵在最终代码上 `failureCount=0 / PASS`；云端代码定稿验证 Run `51724571025`（`head_sha=667dbaa`）已实测全绿（`rust-tests`、`build-release`、API 29/35/36 `emulator-tests` 全部 `success`），合并入 `main` 后的 push CI 按同一工作流执行；PR 合并 commit SHA 由 GitHub PR 历史与 Release `m0-preview` 正文权威记录，`m0-preview` APK 精确 SHA-256、更新时间与 CI 逐类计数见《M0_REGRESSION_REPORT.md》§1–§6 及桌面交付报告。
+- **未完成事项**：ARM64 真机/模拟器运行（`BLOCKED`）与 ARM64 16KB 硬件运行（`BLOCKED`）缺少可用环境（解除步骤见《M0_REMAINING_RISKS.md》R-ENV-01/R-ENV-02 与 `scripts/verify_arm64_device.sh`）；WebSQL 被 Chromium 平台禁用；非本轮范围的 M1/M2/M3 功能缺口（下载管理 T09、运行时权限授予弹窗、`target="_blank"` 新标签、`tel:`/`mailto:` 确认弹窗、正式发行密钥与 AAB、TalkBack/分屏真机 T12）未实现。
+- **对应提交 SHA**：完整提交序列表见《M0_SECURITY_FIX_REPORT.md》顶部；代码最终修复提交 `667dbaa5ba8b66a00cd621d02b6c9de4b9c519c5`，docs 定稿提交与 `main` 合并 commit SHA 见《M0_REGRESSION_REPORT.md》第 1 节。

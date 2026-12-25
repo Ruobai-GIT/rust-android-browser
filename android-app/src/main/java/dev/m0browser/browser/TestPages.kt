@@ -14,7 +14,17 @@ object TestPages {
     const val ORIGIN = "https://appassets.androidplatform.net"
     const val BASE = "$ORIGIN/test/"
 
+    @Volatile
+    private var testOverride: ((String) -> WebResourceResponse?)? = null
+
+    /** Test-only override hook (null in normal app runtime; never set by production code). */
+    internal fun setTestResponseOverrideForInstrumentation(override: ((String) -> WebResourceResponse?)?) {
+        testOverride = override
+    }
+
     fun response(path: String): WebResourceResponse? {
+        val custom = testOverride?.invoke(path)
+        if (custom != null) return custom
         val cleanPath = path.substringBefore('?').trimStart('/')
         return when {
             cleanPath == "isolation.html" || cleanPath == "" -> html(buildIsolationHtml())
@@ -36,6 +46,9 @@ object TestPages {
                 "<!doctype html><html><head><meta charset='utf-8'><title>Err404</title></head><body>404</body></html>"
             )
             cleanPath == "ssl-test-notice.html" -> html("<!doctype html><title>SSLNotice</title><body>ssl notice</body>")
+            cleanPath == "js-navigate.html" -> html(
+                "<!doctype html><html><head><meta charset=\"utf-8\"><title>JsNavStart</title></head><body><h1>js-nav-ready</h1></body></html>"
+            )
             else -> null
         }
     }

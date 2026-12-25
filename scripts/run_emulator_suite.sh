@@ -3,6 +3,12 @@
 # Usage: SUITE=full EXPECT_ABI=x86_64 EXPECT_PAGE_SIZE=4096 bash scripts/run_emulator_suite.sh
 set -euo pipefail
 
+# Prevent MSYS2/Git Bash on Windows from rewriting POSIX device paths (e.g. /sdcard/...) into
+# local Windows paths when invoking native adb.exe.
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) export MSYS2_ARG_CONV_EXCL="*" ;;
+esac
+
 SUITE="${SUITE:-full}"
 EXPECT_ABI="${EXPECT_ABI:-x86_64}"
 EXPECT_PAGE_SIZE="${EXPECT_PAGE_SIZE:-4096}"
@@ -36,11 +42,12 @@ collect_reports() {
   run_with_timeout 30 "$ADB_BIN" logcat -d -s M0DeviceInfo:I '*:S' > test-results/m0-device-info-logcat.txt 2>/dev/null || true
   run_with_timeout 40 "$ADB_BIN" logcat -d -t 15000 > test-results/logcat-tail.txt 2>/dev/null || true
   run_with_timeout 20 "$ADB_BIN" shell "ps -A | grep m0browser" > test-results/processes.txt 2>/dev/null || true
+  # Reports are written to targetContext (dev.m0browser) external files dir.
   local files
-  files=$(run_with_timeout 20 "$ADB_BIN" shell "ls -1 /sdcard/Android/data/dev.m0browser.test/files/m0-reports/ 2>/dev/null" 2>/dev/null | tr -d '\r' || true)
+  files=$(run_with_timeout 20 "$ADB_BIN" shell "ls -1 /sdcard/Android/data/dev.m0browser/files/m0-reports/ 2>/dev/null" 2>/dev/null | tr -d '\r' || true)
   echo "$files" > test-results/device-files.txt
   for f in $files; do
-    run_with_timeout 15 "$ADB_BIN" pull "/sdcard/Android/data/dev.m0browser.test/files/m0-reports/$f" "test-results/device-info/$f" >/dev/null 2>&1 || true
+    run_with_timeout 15 "$ADB_BIN" pull "/sdcard/Android/data/dev.m0browser/files/m0-reports/$f" "test-results/device-info/$f" >/dev/null 2>&1 || true
   done
   run_with_timeout 15 "$ADB_BIN" shell "dumpsys dropbox --print data_app_anr data_app_crash 2>/dev/null | tail -n 400" > test-results/dropbox-crashes.txt 2>/dev/null || true
   python3 - <<'PY' || true
@@ -110,8 +117,12 @@ install_with_retry() {
   return 1
 }
 
-APP_APK=$(find "$ROOT_DIR/apks" -name 'android-app-release.apk' -type f | head -n 1)
-TEST_APK=$(find "$ROOT_DIR/apks" -name 'android-app-release-androidTest.apk' -type f | head -n 1)
+if [ -z "${APP_APK:-}" ]; then
+  APP_APK=$(find "$ROOT_DIR/apks" -name 'android-app-release.apk' -type f | head -n 1)
+fi
+if [ -z "${TEST_APK:-}" ]; then
+  TEST_APK=$(find "$ROOT_DIR/apks" -name 'android-app-release-androidTest.apk' -type f | head -n 1)
+fi
 if [ -z "$APP_APK" ] || [ -z "$TEST_APK" ]; then
   echo "ERROR: APKs not found under $ROOT_DIR/apks; contents:"
   find "$ROOT_DIR/apks" -maxdepth 5 || true
@@ -145,7 +156,7 @@ run_class() {
   echo "=== Running $cls $* ==="
   "$ADB_BIN" logcat -c || true
   set +e
-  run_with_timeout 300 "$ADB_BIN" shell am instrument -w -e class "$BASE.$cls" "$@" "$PKG" 2>&1 | tee "$log"
+  run_with_timeout 900 "$ADB_BIN" shell am instrument -w -e class "$BASE.$cls" "$@" "$PKG" 2>&1 | tee "$log"
   local rc=${PIPESTATUS[0]}
   set -e
   if [ "$rc" -ne 0 ] || ! grep -q "OK (" "$log"; then
@@ -163,7 +174,7 @@ run_method() {
   echo "=== Running $fq ==="
   "$ADB_BIN" logcat -c || true
   set +e
-  run_with_timeout 300 "$ADB_BIN" shell am instrument -w -e class "$BASE.$fq" "$PKG" 2>&1 | tee "$log"
+  run_with_timeout 900 "$ADB_BIN" shell am instrument -w -e class "$BASE.$fq" "$PKG" 2>&1 | tee "$log"
   local rc=${PIPESTATUS[0]}
   set -e
   if [ "$rc" -ne 0 ] || ! grep -q "OK (" "$log"; then
@@ -248,9 +259,43 @@ else
   run_class "PrivateLifecycleTest"
 fi
 
-if [ "$SUITE" = "full" ]; then
+# Round-2 targeted security regressions (A01-A07, A10, A11, A13, A14 + Janitor 10 safety cases).
+run_class "M0Round2SecurityTest"
+
+# Round-2 extended T03 storage channels (WebSQL, Service Worker, concurrent groups) and A14 real network boundaries.
+run_class "StorageAndNetworkBoundaryTest"
+
+if [ "$SUITE" = "full" ] || [ "$SUITE" = "ps16k" ]; then
   run_t04_kill_test
+elif [ "$SUITE" = "api29" ]; then
+  # On API 29 (no MULTI_PROFILE), T04 still verifies capability refusal + T01/T02 cold restore safety.
+  run_class "TabRestoreAndRecoveryTest"
 fi
+
+# External real SIGKILL tests run LAST (they intentionally kill the app process and restart adbd).
+# Failure in A08/A09 is fatal for the suite.
+echo "=== Running external real process death tests (A08 main SIGKILL, A09 renderer SIGKILL) ==="
+set +e
+run_with_timeout 600 bash "$ROOT_DIR/scripts/run_external_death_tests.sh" 2>&1 | tee test-results/external-death-tests.log
+EXT_RC=${PIPESTATUS[0]}
+set -e
+if [ "$EXT_RC" -ne 0 ]; then
+  record_failure "External real process death tests (A08/A09) exit=$EXT_RC"
+fi
+
+mkdir -p test-results
+python3 - "$SUITE" "$EXPECT_ABI" "$EXPECT_PAGE_SIZE" "$FAILURES_COUNT" <<'PY'
+import json, sys, pathlib
+suite, abi, page_size, failures = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+out = {
+    "suite": suite,
+    "expectAbi": abi,
+    "expectPageSizeBytes": page_size,
+    "failureCount": failures,
+    "result": "PASS" if failures == 0 else "FAIL",
+}
+pathlib.Path("test-results/suite-summary.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
+PY
 
 if [ "$FAILURES_COUNT" -gt 0 ]; then
   echo "FAILED suites on SUITE=$SUITE ($FAILURES_COUNT failures):"

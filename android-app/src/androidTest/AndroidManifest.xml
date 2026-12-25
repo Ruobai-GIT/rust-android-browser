@@ -6,4 +6,7 @@
     <instrumentation
         android:name="dev.m0browser.test.PrivateProcessKillRunner"
         android:targetPackage="dev.m0browser" />
+    <instrumentation
+        android:name="dev.m0browser.test.Round2RealDeathRunner"
+        android:targetPackage="dev.m0browser" />
 </manifest>

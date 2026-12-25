@@ -184,6 +184,8 @@ class MainActivity : ComponentActivity() {
                             privateSelected = selectedTab?.mode == 1u,
                             privateStatusLabel = state.privateStatusLabel,
                             statusMessage = state.statusMessage,
+                            securityBadge = dev.m0browser.browser.NavigationSecurityPolicy.securityBadgeForUrl(selectedTab?.confirmedUrl),
+                            isHttp = dev.m0browser.browser.NavigationSecurityPolicy.isHttp(selectedTab?.confirmedUrl),
                         )
 
                         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
@@ -216,6 +218,10 @@ class MainActivity : ComponentActivity() {
                                     },
                                     onNewPrivate = {
                                         viewModel.openNewTab(true)
+                                        viewModel.toggleTabsPanel(false)
+                                    },
+                                    onNewPrivateGroup = {
+                                        viewModel.openNewTab(true, newSessionGroup = true)
                                         viewModel.toggleTabsPanel(false)
                                     },
                                     onCloseAllPrivate = {
@@ -274,6 +280,8 @@ class MainActivity : ComponentActivity() {
     private var placeholderHost: BrowserHost? = null
     private var placeholderBridgeRef: dev.m0browser.browser.core.BrowserBridge? = null
     private var hostReplaced: Boolean = false
+    @Volatile
+    private var destroyedForHost: Boolean = false
 
     @Volatile
     private var realBridgeReady = false
@@ -299,11 +307,15 @@ class MainActivity : ComponentActivity() {
         val placeholder = BrowserHost(this, memBridge, pc, webContainer)
         placeholderHost = placeholder
         placeholderBridgeRef = memBridge
-        app.getBrowserBridge { realBridge ->
-            if (isFinishing || isDestroyed) return@getBrowserBridge
+        app.getBrowserBridge(onReady = { realBridge ->
+            if (destroyedForHost || isFinishing || isDestroyed) return@getBrowserBridge
             switchHost(realBridge, app.ensureProfileController(), clearWebContainer = true)
-            viewModel.handleExternalIntent(intent?.action, intent?.dataString)
-        }
+            consumeAndHandleStoredIntent()
+        }, onError = { err ->
+            if (!destroyedForHost && !isFinishing && !isDestroyed) {
+                toastBridgeError(err)
+            }
+        })
         // Return whatever is currently attached (realHost if callback ran synchronously, else placeholder).
         return if (::host.isInitialized) host else placeholder
     }
@@ -314,6 +326,7 @@ class MainActivity : ComponentActivity() {
         clearWebContainer: Boolean,
         force: Boolean = false,
     ) {
+        if (destroyedForHost || isFinishing || isDestroyed) return
         if (hostReplaced && !force) return
         if (clearWebContainer) {
             webContainer.removeAllViews()
@@ -354,10 +367,32 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun rebuildHostWithBridge(pc: dev.m0browser.browser.ProfileController) {
-        (application as M0Application).getBrowserBridge { realBridge ->
-            if (isFinishing || isDestroyed) return@getBrowserBridge
+        (application as M0Application).getBrowserBridge(onReady = { realBridge ->
+            if (destroyedForHost || isFinishing || isDestroyed) return@getBrowserBridge
             switchHost(realBridge, pc, clearWebContainer = true, force = true)
+        }, onError = { err ->
+            if (!destroyedForHost && !isFinishing && !isDestroyed) toastBridgeError(err)
+        })
+    }
+
+    private fun consumeAndHandleStoredIntent() {
+        val current = intent ?: return
+        val action = current.action
+        val dataStr = current.dataString
+        // Consume data so Activity recreation does not reopen the same ACTION_VIEW URL a second time.
+        if (action == Intent.ACTION_VIEW) {
+            setIntent(Intent(this, MainActivity::class.java).setAction(Intent.ACTION_MAIN))
         }
+        viewModel.handleExternalIntent(action, dataStr)
+    }
+
+    private fun toastBridgeError(message: String) {
+        android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_LONG).show()
+    }
+
+    override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: Configuration) {
+        super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig)
+        if (::host.isInitialized) updateSecureWindowFlag(host.currentSnapshot())
     }
 
     private fun updateSecureWindowFlag(snapshot: dev.m0browser.browser.core.BrowserSnapshotDto) {
@@ -380,7 +415,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        setIntent(intent)
+        if (intent.action == Intent.ACTION_VIEW) {
+            setIntent(Intent(this, MainActivity::class.java).setAction(Intent.ACTION_MAIN))
+        } else {
+            setIntent(intent)
+        }
         viewModel.handleExternalIntent(intent.action, intent.dataString)
     }
 
@@ -396,13 +435,32 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        destroyedForHost = true
         if (::host.isInitialized) {
+            val app = application as M0Application
+            val pc = app.ensureProfileController()
+            val realBridge = app.peekBrowserBridge()
+            val attachedToRealBridge = realBridge != null && host.bridgeForLifecycleCheck() === realBridge
+            if (isFinishing && !isChangingConfigurations && attachedToRealBridge) {
+                // User left the browser screen on the real bridge: close private sessions explicitly so they
+                // never resurrect from the process-shared Rust core on next launch. Never close on a placeholder bridge.
+                runCatching { host.closeAllPrivateTabs() }
+            }
             host.detachActivity(this)
-            host.saveNormalTabsNow()
-            // Always release this Activity's WebViews on destroy (including rotation / config change),
+            if (attachedToRealBridge) host.saveNormalTabsNow()
+            // Release this Activity's WebViews on destroy (including rotation / config change),
             // otherwise they stay attached to the old Activity's container and keep renderer processes alive.
             // Rust unbindView checks viewId, so a newer Activity's bindings are never unbound by this.
             host.releaseAll()
+            // Reconcile session openTabIds ONLY against the authoritative real Rust core bridge.
+            // If the real bridge is not open yet, skip reconciliation rather than passing an empty set
+            // that would wrongly close private sessions owned by the process.
+            val survivingPrivate: Set<String>? = realBridge?.let { rb ->
+                runCatching { rb.snapshot().tabs.filter { it.mode == 1u }.map { it.tabId }.toSet() }.getOrNull()
+            }
+            if (survivingPrivate != null) {
+                runCatching { pc.reconcileWithOpenTabs(survivingPrivate) }
+            }
         }
         runCatching { placeholderHost?.releaseAll() }
         placeholderHost = null
@@ -460,9 +518,18 @@ private fun M0AppTheme(content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun TopStatusBar(privateSelected: Boolean, privateStatusLabel: String, statusMessage: String?) {
-    Surface(color = if (privateSelected) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.surfaceVariant) {
+private fun TopStatusBar(privateSelected: Boolean, privateStatusLabel: String, statusMessage: String?, securityBadge: String = "", isHttp: Boolean = false) {
+    Surface(color = if (isHttp) MaterialTheme.colorScheme.errorContainer else if (privateSelected) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.surfaceVariant) {
         Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
+            if (securityBadge.isNotEmpty()) {
+                Text(
+                    text = if (isHttp) "⚠ $securityBadge" else "🔒 $securityBadge",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (isHttp) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.semantics { contentDescription = if (isHttp) "connection_http_warning" else "connection_https_secure" },
+                )
+            }
             if (privateSelected || privateStatusLabel.isNotEmpty()) {
                 Text(
                     text = if (privateSelected) "🕶 无痕模式 · 独立站点状态 · $privateStatusLabel" else "无痕状态：$privateStatusLabel",
@@ -624,6 +691,7 @@ private fun TabsPanel(
     onCloseTab: (String) -> Unit,
     onNewNormal: () -> Unit,
     onNewPrivate: () -> Unit,
+    onNewPrivateGroup: () -> Unit,
     onCloseAllPrivate: () -> Unit,
 ) {
     val tabs = state.snapshot?.tabs ?: emptyList()
@@ -660,9 +728,12 @@ private fun TabsPanel(
                     TabRowItem(t.tabId, "🕶 " + t.title.ifBlank { t.confirmedUrl.ifBlank { "无痕标签" } }, t.isSelected, onSelect, onCloseTab)
                 }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Button(onClick = onNewNormal) { Text("新建普通标签") }
-                Button(onClick = onNewPrivate) { Text("新建无痕标签") }
+            Column {
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Button(onClick = onNewNormal) { Text("新建普通标签") }
+                    Button(onClick = onNewPrivate) { Text("新建无痕标签") }
+                }
+                TextButton(onClick = onNewPrivateGroup) { Text("新建独立无痕会话（独立 Profile）") }
             }
         }
     }
