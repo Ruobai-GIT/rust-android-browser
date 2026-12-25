@@ -472,6 +472,7 @@ class M0Round2SecurityTest {
                 ownershipStore = currentLedger,
                 enablePhysicalReconcile = true,
                 physicalPathsOverride = f.paths(),
+                webViewVersionProviderOverride = { Pair("com.google.android.webview", "133.0.6943.137") },
             )
             // Allocating a new private session MUST first reclaim orphan Profile 4 on disk.
             val s = pc.acquireOrCreateSessionForTab("tab-new-1", groupId = "g-new")
@@ -510,6 +511,33 @@ class M0Round2SecurityTest {
             assertEquals("prior_orphan_disk_unreclaimed", denied!!.code)
             assertEquals("UNRECLAIMABLE_ORPHAN", File(f.wvData, "Profile 5/cookies").readText())
             assertEquals("Default", fakeNames.single())
+
+            // Unverified WebView major version (e.g. 74 on API 29) must ALSO refuse physical deletion
+            // even when pref_store only omits default counter, and block new private allocation while
+            // prior-process orphan directories remain unreclaimed.
+            File(f.wvData, "pref_store").writeText("""{"profile":{"list":[]}}""")
+            val unverifiedPc = ProfileController.createForTest(
+                context = ctx,
+                featureChecker = { true },
+                profileStoreProviderOverride = { store },
+                ownershipStore = currentLedger,
+                enablePhysicalReconcile = true,
+                physicalPathsOverride = f.paths(),
+                webViewVersionProviderOverride = { Pair("com.google.android.webview", "74.0.3729.185") },
+            )
+            var unverifiedDenied: PrivateSessionException? = null
+            try {
+                unverifiedPc.acquireOrCreateSessionForTab("tab-unverified-ver", groupId = "g-unverified")
+            } catch (e: PrivateSessionException) {
+                unverifiedDenied = e
+            }
+            assertNotNull("Unverified WebView version must not auto-clean orphan dirs and must block new private allocation", unverifiedDenied)
+            assertEquals("prior_orphan_disk_unreclaimed", unverifiedDenied!!.code)
+            assertEquals("UNRECLAIMABLE_ORPHAN", File(f.wvData, "Profile 5/cookies").readText())
+            val recAfterUnverified = currentLedger.getRecord(orphan2)!!
+            assertFalse("Record must never be marked diskCleanupVerified on unverified WebView version", recAfterUnverified.diskCleanupVerified)
+            assertEquals("Registry-absent name transitions to DELETE_CONFIRMED (registry only), while diskCleanupVerified stays false", OwnershipCleanupState.DELETE_CONFIRMED, recAfterUnverified.cleanupState)
+            assertNotEquals("Record is still tracked for future disk verification, never abandoned as unknown", OwnershipCleanupState.OWNERSHIP_UNKNOWN, recAfterUnverified.cleanupState)
         } finally {
             f.cleanup()
         }

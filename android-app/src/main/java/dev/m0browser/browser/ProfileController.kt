@@ -1216,6 +1216,7 @@ class ProfileController private constructor(
             ownershipStore: ProfileOwnershipStore? = null,
             enablePhysicalReconcile: Boolean = false,
             physicalPathsOverride: PrivateProfileJanitor.Paths? = null,
+            webViewVersionProviderOverride: (() -> Pair<String, String>)? = null,
         ): ProfileController {
             val store = ownershipStore ?: ProfileOwnershipStore(
                 File(context.cacheDir, "pc_test_ledger_${UUID.randomUUID()}")
@@ -1232,7 +1233,7 @@ class ProfileController private constructor(
                 System::currentTimeMillis,
                 null,
                 store,
-                {
+                webViewVersionProviderOverride ?: {
                     PrivateProfileJanitor.queryWebViewPackageInfoWithoutInit(context)
                 },
                 if (enablePhysicalReconcile) {
