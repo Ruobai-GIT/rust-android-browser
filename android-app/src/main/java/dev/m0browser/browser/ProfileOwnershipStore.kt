@@ -58,6 +58,7 @@ data class ProfileOwnershipRecord(
     val lastCleanupAttemptAtMs: Long? = null,
     val lastCleanupResult: String = "created",
     val diskCleanupVerified: Boolean = false,
+    val historicalDirectoryMapping: String? = null, // Retains mapping for audit after diskCleanupVerified releases live claim
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("profileName", profileName)
@@ -78,6 +79,7 @@ data class ProfileOwnershipRecord(
         put("lastCleanupAttemptAtMs", lastCleanupAttemptAtMs ?: JSONObject.NULL)
         put("lastCleanupResult", lastCleanupResult)
         put("diskCleanupVerified", diskCleanupVerified)
+        put("historicalDirectoryMapping", historicalDirectoryMapping ?: JSONObject.NULL)
     }
 
     companion object {
@@ -130,6 +132,7 @@ data class ProfileOwnershipRecord(
                 lastCleanupAttemptAtMs = lastAt,
                 lastCleanupResult = o.getString("lastCleanupResult"),
                 diskCleanupVerified = o.getBoolean("diskCleanupVerified"),
+                historicalDirectoryMapping = if (o.isNull("historicalDirectoryMapping")) null else o.optString("historicalDirectoryMapping").ifEmpty { null },
             )
         }
     }

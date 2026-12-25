@@ -417,7 +417,7 @@ object PrivateProfileJanitor {
                     protectedPaths.add(entry.path)
                     continue
                 }
-                if (rec.profileType != "PRIVATE" || rec.cleanupState == OwnershipCleanupState.OWNERSHIP_UNKNOWN) {
+            if (rec.profileType != "PRIVATE" || rec.cleanupState == OwnershipCleanupState.OWNERSHIP_UNKNOWN || rec.diskCleanupVerified) {
                     protectedPaths.add(entry.path)
                     continue
                 }
@@ -443,7 +443,7 @@ object PrivateProfileJanitor {
         // already disk-verified, or loaded in this process), EVEN IF pref_store's async writer has not
         // flushed it to disk yet.
         for (rec in snap.records.values) {
-            if (!isDiskCleanableRecord(rec)) {
+            if (!isDiskCleanableRecord(rec) && !rec.diskCleanupVerified) {
                 rec.storageDirectories.forEach { protectedPaths.add(it) }
                 rec.cacheDirectories.forEach { protectedPaths.add(it) }
                 rec.relativeDirectoryMapping?.let { protectedPaths.add(it) }
@@ -454,6 +454,7 @@ object PrivateProfileJanitor {
         // regardless of whether `mapping in protectedPaths` would otherwise skip it silently).
         for ((name, rec) in snap.records.toSortedMap()) {
             if (rec.profileType != "PRIVATE" || rec.cleanupState == OwnershipCleanupState.OWNERSHIP_UNKNOWN) continue
+            if (rec.diskCleanupVerified) continue
             val mapping = rec.relativeDirectoryMapping ?: continue
             if (rec.loadedProcessInstanceId == currentPidInstance) continue
             val extraStorage = rec.storageDirectories.filter { it != mapping }
@@ -514,6 +515,7 @@ object PrivateProfileJanitor {
             val claimedByOtherRecord = snap.records.values.any { other ->
                 other.profileName != name &&
                     other.cleanupState != OwnershipCleanupState.OWNERSHIP_UNKNOWN &&
+                    !other.diskCleanupVerified &&
                     (other.relativeDirectoryMapping == mapping || other.storageDirectories.contains(mapping))
             }
             if (claimedByOtherRecord) {
@@ -555,7 +557,9 @@ object PrivateProfileJanitor {
             otherOwnedPaths.addAll(inspection.entries.filter { it.name != name }.map { it.path })
             for (otherRec in snap.records.values) {
                 if (otherRec.profileName == name) continue
-                if (otherRec.cleanupState !in cleanableStates || otherRec.loadedProcessInstanceId == currentPidInstance || otherRec.cleanupState == OwnershipCleanupState.OWNERSHIP_UNKNOWN) {
+                if (!otherRec.diskCleanupVerified &&
+                    (otherRec.cleanupState !in cleanableStates || otherRec.loadedProcessInstanceId == currentPidInstance || otherRec.cleanupState == OwnershipCleanupState.OWNERSHIP_UNKNOWN)
+                ) {
                     otherRec.relativeDirectoryMapping?.let { otherOwnedPaths.add(it) }
                 }
             }
@@ -603,9 +607,13 @@ object PrivateProfileJanitor {
                     )
                 } else {
                     cur.copy(
-                        // Preserve DELETE_CONFIRMED when registry deletion was already confirmed; otherwise keep
-                        // lifecycleState=CLOSED with DELETE_CONFIRMED only if registry has no live entry left to
-                        // manage by ProfileStore (ProfileController handles registry deletion separately).
+                        // Release live mapping claim once physical disk removal is verified so a future
+                        // recycled "Profile N" number is never falsely contested by this historical record.
+                        historicalDirectoryMapping = cur.historicalDirectoryMapping ?: cur.relativeDirectoryMapping,
+                        relativeDirectoryMapping = null,
+                        storageDirectories = emptyList(),
+                        cacheDirectories = emptyList(),
+                        prefsFileNames = emptyList(),
                         cleanupAttemptCount = cur.cleanupAttemptCount + 1,
                         lastCleanupAttemptAtMs = now,
                         lastCleanupResult = "disk_directories_verified_absent",
@@ -627,6 +635,342 @@ object PrivateProfileJanitor {
                 skippedReason = null,
                 ledgerHealthy = finalSnap.healthy,
                 manualDiskSweepAllowed = manualDiskGateOpen,
+                prefStoreStatus = inspection.status,
+                protectedPaths = protectedPaths.filter { it != "Default" }.sorted(),
+                markedOwnershipUnknown = markedUnknown.sorted(),
+                removedPaths = removedPaths.sorted(),
+                recordsPersisted = finalSnap.healthy,
+            )
+        )
+    }
+
+    /**
+     * Strict list-only parser used ONLY by [sweepReconciledDisk] when the sole `pref_store` defect is an
+     * omitted default `profile.counter` key (JsonPrefStore does not serialize default values).
+     * Returns null for any structural/list defect (so those stay 100% Fail-Closed).
+     */
+    private fun readEntriesWhenCounterMissing(webViewDataDir: File): List<PrefStoreEntry>? {
+        return try {
+            val file = File(webViewDataDir, "pref_store")
+            if (!file.isFile) return null
+            val tokener = JSONTokener(file.readText(Charsets.UTF_8))
+            val root = tokener.nextValue() as? JSONObject ?: return null
+            if (tokener.nextClean() != '\u0000') return null
+            val hasFlatList = root.has("profile.list")
+            val hasFlatCounter = root.has("profile.counter")
+            val nestedProfile = if (root.has("profile")) root.opt("profile") as? JSONObject ?: return null else null
+            if (hasFlatList && nestedProfile?.has("list") == true) return null
+            if (hasFlatCounter || nestedProfile?.has("counter") == true) return null // Counter present -> must pass inspectPrefStore.
+            val listContainer = if (hasFlatList) root else nestedProfile ?: return null
+            val listKey = if (hasFlatList) "profile.list" else "list"
+            val listObj = listContainer.opt(listKey) as? JSONArray ?: return null
+            val entries = ArrayList<PrefStoreEntry>(listObj.length())
+            val seenNames = HashSet<String>()
+            val seenPaths = HashSet<String>()
+            for (i in 0 until listObj.length()) {
+                val item = listObj.opt(i) as? JSONObject ?: return null
+                if (!item.has("name") || !item.has("path")) return null
+                val rawName = item.opt("name") as? String ?: return null
+                val rawPath = item.opt("path") as? String ?: return null
+                if (rawName.isEmpty() || rawPath.isEmpty() || rawPath == "Default" || !ProfileOwnershipStore.isSafeSingleSegment(rawPath)) return null
+                if (!seenNames.add(rawName) || !seenPaths.add(rawPath)) return null
+                entries.add(PrefStoreEntry(rawName, rawPath))
+            }
+            entries
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * Post-ProfileStore reconciliation sweep (runs on main thread AFTER Chromium ProfileStore registry init,
+     * and always BEFORE any new private setProfile call in this process).
+     *
+     * Unlike pre-init [sweepOnColdStart], this path additionally requires the caller to pass the LIVE
+     * `ProfileStore.getAllProfileNames()` snapshot and only deletes physical directories for records whose
+     * profileName is verified ABSENT from that live registry AND absent from Chromium's loaded-in-this-process
+     * set. Because Chromium only performs async physical deletion for AwBrowserContext instances instantiated
+     * in the CURRENT process, a directory belonging to a prior-process orphan that is absent from live
+     * ProfileStore has no in-flight Chromium disk writer.
+     *
+     * Fail-Closed guarantees preserved:
+     * - Missing/corrupt `pref_store` still deletes NOTHING except the exact Chromium JsonPrefStore default
+     *   omission shape: either the file is absent (never written) or it ONLY omits the default `counter`
+     *   key (counter==0 is not serialized by JsonPrefStore) while `list` is strictly valid with no
+     *   conflicting owners. This tolerance lives ONLY inside sweepReconciledDisk and CANNOT be enabled
+     *   on pre-init sweepOnColdStart via any option.
+     * - Never touches Default, non-private paths, unledgered directories, paths referenced by any other name
+     *   in pref_store, paths claimed by any other non-disk-verified ledger record, or active/unknown records.
+     * - Never modifies `pref_store` or the ledger's OWNERSHIP_UNKNOWN stickiness.
+     */
+    fun sweepReconciledDisk(
+        paths: Paths,
+        ownership: ProfileOwnershipStore,
+        options: SweepOptions,
+        liveRegistryNames: Set<String>,
+    ): Report {
+        if (options.processName.isNullOrBlank() || options.processName != options.expectedPackageName) {
+            return report(
+                Report(0, 0, 0, false, emptyList(), skippedReason = "process_name_unconfirmed", manualDiskSweepAllowed = false, prefStoreStatus = inspectPrefStore(paths.webViewDataDir).status)
+            )
+        }
+        val lockDir = File(ownership.directory, "locks").apply { mkdirs() }
+        val lockFile = File(lockDir, "cold_start_sweep.lock")
+        return try {
+            RandomAccessFile(lockFile, "rw").use { raf ->
+                val lock = try { raf.channel.tryLock() } catch (_: Throwable) { null }
+                if (lock == null) {
+                    return report(
+                        Report(0, 0, 0, false, emptyList(), skippedReason = "sweep_lock_busy", manualDiskSweepAllowed = false, prefStoreStatus = inspectPrefStore(paths.webViewDataDir).status)
+                    )
+                }
+                try {
+                    reconcileLocked(paths, ownership, options, liveRegistryNames)
+                } finally {
+                    try { lock.release() } catch (_: Throwable) {}
+                }
+            }
+        } catch (t: Throwable) {
+            report(
+                Report(0, 0, 0, false, listOf("reconcile_exception:${t.javaClass.simpleName}"), skippedReason = "reconcile_exception", manualDiskSweepAllowed = false)
+            )
+        }
+    }
+
+    private fun reconcileLocked(
+        paths: Paths,
+        ownership: ProfileOwnershipStore,
+        options: SweepOptions,
+        liveRegistryNames: Set<String>,
+    ): Report {
+        var snap = ownership.snapshot()
+        if (!snap.healthy) {
+            return report(
+                Report(0, 0, 0, false, listOf("ownership_ledger_unhealthy"), skippedReason = "ownership_ledger_unhealthy", ledgerHealthy = false, manualDiskSweepAllowed = false, prefStoreStatus = inspectPrefStore(paths.webViewDataDir).status)
+            )
+        }
+        val versionOk = !options.enforceVerifiedWebViewVersion ||
+            (webViewMajorVersion(options.webViewVersion)?.let { it in options.verifiedWebViewMajorVersions } == true)
+        val inspection = inspectPrefStore(paths.webViewDataDir)
+        var effectiveEntries = inspection.entries
+        val gateOpen = when {
+            !versionOk -> false
+            inspection.isValid -> true
+            inspection.status == "MISSING" -> {
+                effectiveEntries = emptyList()
+                true
+            }
+            inspection.status == "INVALID" && inspection.invalidReason == "profile_counter_field_missing" -> {
+                val parsed = readEntriesWhenCounterMissing(paths.webViewDataDir)
+                if (parsed != null) {
+                    effectiveEntries = parsed
+                    true
+                } else false
+            }
+            else -> false
+        }
+        if (!gateOpen) {
+            return report(
+                Report(
+                    0, 0, 0, false, emptyList(),
+                    skippedReason = "pref_store_or_version_gate_closed",
+                    manualDiskSweepAllowed = false,
+                    prefStoreStatus = inspection.status,
+                    protectedPaths = (listOf("Default") + inspection.entries.map { it.path }).sorted(),
+                    ledgerHealthy = snap.healthy,
+                )
+            )
+        }
+
+        val currentPidInstance = ownership.processInstanceId
+        val now = options.clockMs()
+        val cleanableStates = setOf(
+            OwnershipCleanupState.PENDING_DELETE,
+            OwnershipCleanupState.PENDING_COLD_START,
+            OwnershipCleanupState.DELETE_FAILED,
+        )
+        fun isReconcilable(r: ProfileOwnershipRecord): Boolean {
+            if (r.profileType != "PRIVATE" || r.cleanupState == OwnershipCleanupState.OWNERSHIP_UNKNOWN || r.diskCleanupVerified) return false
+            if (r.profileName in liveRegistryNames) return false
+            if (r.loadedProcessInstanceId == currentPidInstance) return false
+            if (r.lifecycleState == OwnershipLifecycleState.ACTIVE || r.lifecycleState == OwnershipLifecycleState.CLOSING) {
+                if (r.ownerProcessInstanceId == currentPidInstance) return false
+            }
+            return r.cleanupState in cleanableStates ||
+                (r.cleanupState == OwnershipCleanupState.DELETE_CONFIRMED && !r.diskCleanupVerified)
+        }
+
+        val nonPrivatePaths = effectiveEntries.filter {
+            it.name == "Default" || !ProfileController.isPrivateProfileName(it.name)
+        }.map { it.path }.toSet()
+
+        val protectedPaths = mutableSetOf("Default")
+        protectedPaths.addAll(nonPrivatePaths)
+        val errors = mutableListOf<String>()
+        val markedUnknown = mutableListOf<String>()
+        val removedPaths = mutableListOf<String>()
+        var removedStorage = 0
+        var removedCache = 0
+        var removedPrefs = 0
+        val prefsDirFiles = paths.sharedPrefsDir.listFiles()?.map { it.name }.orEmpty()
+
+        for (rec in snap.records.values) {
+            if (!isReconcilable(rec) && !rec.diskCleanupVerified) {
+                rec.storageDirectories.forEach { protectedPaths.add(it) }
+                rec.cacheDirectories.forEach { protectedPaths.add(it) }
+                rec.relativeDirectoryMapping?.let { protectedPaths.add(it) }
+            }
+        }
+
+        // Mark true mapping conflicts OWNERSHIP_UNKNOWN before touching any disk bytes.
+        for ((name, rec) in snap.records.toSortedMap()) {
+            if (!isReconcilable(rec)) continue
+            val mapping = rec.relativeDirectoryMapping ?: continue
+            val extraStorage = rec.storageDirectories.filter { it != mapping }
+            if (extraStorage.isNotEmpty() || !PROFILE_DIR_REGEX.matches(mapping) || mapping == "Default") {
+                protectedPaths.add(mapping)
+                if (markOwnershipUnknown(ownership, name, "unsafe_or_conflicting_storage_mapping")) markedUnknown.add(name)
+                continue
+            }
+            val refs = effectiveEntries.filter { it.path == mapping }
+            if (refs.size > 1 || refs.any { it.name != name }) {
+                protectedPaths.add(mapping)
+                protectedPaths.addAll(refs.map { it.path })
+                if (markOwnershipUnknown(ownership, name, "mapping_owned_by_other_profile_in_pref_store")) markedUnknown.add(name)
+            }
+        }
+
+        snap = ownership.snapshot()
+        if (!snap.healthy) {
+            return report(
+                Report(0, 0, 0, false, listOf("ledger_unhealthy_during_reconcile"), skippedReason = "ownership_ledger_unhealthy", ledgerHealthy = false, manualDiskSweepAllowed = false, prefStoreStatus = inspection.status)
+            )
+        }
+
+        for ((name, rec) in snap.records.toSortedMap()) {
+            if (!isReconcilable(rec)) continue
+            val mapping = rec.relativeDirectoryMapping ?: continue
+            if (mapping in protectedPaths) continue
+            val refs = effectiveEntries.filter { it.path == mapping }
+            if (refs.size > 1 || refs.any { it.name != name }) {
+                protectedPaths.add(mapping)
+                continue
+            }
+            val claimedByOtherRecord = snap.records.values.any { other ->
+                other.profileName != name &&
+                    other.cleanupState != OwnershipCleanupState.OWNERSHIP_UNKNOWN &&
+                    !other.diskCleanupVerified &&
+                    (other.relativeDirectoryMapping == mapping || other.storageDirectories.contains(mapping))
+            }
+            if (claimedByOtherRecord) {
+                protectedPaths.add(mapping)
+                if (markOwnershipUnknown(ownership, name, "ambiguous_shared_mapping_refused")) markedUnknown.add(name)
+                else errors.add("ledger_mark_unknown_failed:$name")
+                continue
+            }
+
+            var anyFailure = false
+            val storageTarget = File(paths.webViewDataDir, mapping)
+            if (pathEntryExists(storageTarget)) {
+                if (!verifyDirectChild(storageTarget, paths.webViewDataDir)) {
+                    errors.add("unsafe_storage_target:$mapping")
+                    anyFailure = true
+                } else if (deleteTreeNoFollow(storageTarget)) {
+                    removedStorage++
+                    removedPaths.add("webview_data/$mapping")
+                } else {
+                    errors.add("storage_dir_delete_failed:$mapping")
+                    anyFailure = true
+                }
+            }
+            val cacheTarget = File(paths.webViewCacheDir, mapping)
+            if (pathEntryExists(cacheTarget)) {
+                if (verifyDirectChild(cacheTarget, paths.webViewCacheDir) && deleteTreeNoFollow(cacheTarget)) {
+                    removedCache++
+                    removedPaths.add("webview_cache/$mapping")
+                } else {
+                    errors.add("cache_dir_delete_failed:$mapping")
+                    anyFailure = true
+                }
+            }
+
+            val otherOwnedPaths = mutableSetOf("Default")
+            otherOwnedPaths.addAll(nonPrivatePaths)
+            otherOwnedPaths.addAll(effectiveEntries.filter { it.name != name }.map { it.path })
+            for (otherRec in snap.records.values) {
+                if (otherRec.profileName == name || otherRec.diskCleanupVerified) continue
+                if (!isReconcilable(otherRec) || otherRec.cleanupState == OwnershipCleanupState.OWNERSHIP_UNKNOWN) {
+                    otherRec.relativeDirectoryMapping?.let { otherOwnedPaths.add(it) }
+                }
+            }
+            val otherLeafNames = otherOwnedPaths.map { it.substringAfterLast('/') }.toSet()
+            val allowedPrefs = mutableSetOf<String>()
+            if (mapping !in otherOwnedPaths && mapping.substringAfterLast('/') !in otherLeafNames) {
+                val base = "WebViewProfilePrefs$mapping"
+                for (fn in prefsDirFiles) {
+                    if (fn == "$base.xml" || fn == "$base.xml.bak" ||
+                        (fn.startsWith("${base}_") && (fn.endsWith(".xml") || fn.endsWith(".xml.bak")))
+                    ) {
+                        if (ProfileOwnershipStore.isSafePrefsFileName(fn)) allowedPrefs.add(fn)
+                    }
+                }
+            }
+            for (prefsName in allowedPrefs.sorted()) {
+                val f = File(paths.sharedPrefsDir, prefsName)
+                if (f.exists() && !Files.isSymbolicLink(f.toPath()) && f.isFile) {
+                    if (f.delete() || !f.exists()) {
+                        removedPrefs++
+                        removedPaths.add("shared_prefs/$prefsName")
+                    } else {
+                        errors.add("prefs_delete_failed:$prefsName")
+                        anyFailure = true
+                    }
+                }
+            }
+
+            val remainingOwned = listOf(storageTarget, cacheTarget).any { pathEntryExists(it) }
+            val ledgerOk = ownership.update { recs, _ ->
+                val cur = recs[name] ?: return@update
+                if (cur.cleanupState == OwnershipCleanupState.OWNERSHIP_UNKNOWN) return@update
+                recs[name] = if (anyFailure || remainingOwned) {
+                    cur.copy(
+                        lifecycleState = OwnershipLifecycleState.CLOSED,
+                        cleanupState = cur.cleanupState,
+                        cleanupAttemptCount = cur.cleanupAttemptCount + 1,
+                        lastCleanupAttemptAtMs = now,
+                        lastCleanupResult = "reconcile_disk_sweep_incomplete_or_failed",
+                        diskCleanupVerified = false,
+                    )
+                } else {
+                    cur.copy(
+                        lifecycleState = OwnershipLifecycleState.CLOSED,
+                        cleanupState = OwnershipCleanupState.DELETE_CONFIRMED,
+                        historicalDirectoryMapping = cur.historicalDirectoryMapping ?: cur.relativeDirectoryMapping,
+                        relativeDirectoryMapping = null,
+                        storageDirectories = emptyList(),
+                        cacheDirectories = emptyList(),
+                        prefsFileNames = emptyList(),
+                        cleanupAttemptCount = cur.cleanupAttemptCount + 1,
+                        lastCleanupAttemptAtMs = now,
+                        lastCleanupResult = "reconcile_disk_directories_verified_absent",
+                        diskCleanupVerified = true,
+                    )
+                }
+            }
+            if (!ledgerOk) errors.add("ledger_update_failed:$name")
+        }
+
+        val finalSnap = ownership.snapshot()
+        return report(
+            Report(
+                removedStorageDirs = removedStorage,
+                removedCacheDirs = removedCache,
+                removedPrefsFiles = removedPrefs,
+                removedPrefStore = false,
+                errors = errors,
+                skippedReason = null,
+                ledgerHealthy = finalSnap.healthy,
+                manualDiskSweepAllowed = true,
                 prefStoreStatus = inspection.status,
                 protectedPaths = protectedPaths.filter { it != "Default" }.sorted(),
                 markedOwnershipUnknown = markedUnknown.sorted(),

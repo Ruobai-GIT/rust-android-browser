@@ -35,7 +35,10 @@ import dev.m0browser.browser.core.ViewBindingDto
 import java.lang.ref.WeakReference
 import java.util.LinkedHashMap
 
-private const val MAX_BINDING_ATTEMPTS: Int = 64
+// Bounded retry only for transient mapping anomalies. With pre-allocation orphan disk reconciliation
+// in ProfileController, genuine prior-process orphan dirs are reclaimed BEFORE setProfile, so normal
+// allocation gets a fresh Profile N on attempt 1. Never loop 64 times creating polluted Entry records.
+private const val MAX_BINDING_ATTEMPTS: Int = 3
 
 class BrowserHost(
     context: Context,

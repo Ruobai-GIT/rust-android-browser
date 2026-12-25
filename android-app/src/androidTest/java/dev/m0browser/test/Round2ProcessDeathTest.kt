@@ -266,15 +266,56 @@ class Round2ProcessDeathTest {
         }
         val recA = if (multiSupportedPhase1) pc.ownershipStoreForInspection().getRecord(profA) else null
         val recB = if (multiSupportedPhase1) pc.ownershipStoreForInspection().getRecord(profB) else null
+        val p1DirsObj = p1.optJSONObject("dirsBeforeKill")
+        val preExistingDirNames = mutableSetOf<String>()
+        if (p1DirsObj != null) {
+            val rArr = p1DirsObj.optJSONArray("rootEntries")
+            if (rArr != null) for (i in 0 until rArr.length()) preExistingDirNames.add(rArr.getString(i))
+            val dArr = p1DirsObj.optJSONArray("dirs")
+            if (dArr != null) for (i in 0 until dArr.length()) preExistingDirNames.add(dArr.getJSONObject(i).getString("name"))
+        }
+        val mappingA = p1.optString("mappingA", "").takeIf { it.isNotBlank() && it != "null" && it != "Default" }
+        val mappingB = p1.optString("mappingB", "").takeIf { it.isNotBlank() && it != "null" && it != "Default" }
+        val dataDirRoot = File(M0TestSupport.context().applicationInfo.dataDir)
+        val appWebViewRoot = File(dataDirRoot, "app_webview")
+        val wvCacheRoot = File(M0TestSupport.context().cacheDir, "WebView")
+
         if (multiSupportedPhase1) {
             assertNotNull("Ownership record for A must be preserved for audit/recovery", recA)
             assertNotNull("Ownership record for B must be preserved for audit/recovery", recB)
             assertNotEquals("Ownership record A must not remain ACTIVE after process death", OwnershipCleanupState.ACTIVE, recA!!.cleanupState)
             assertNotEquals("Ownership record B must not remain ACTIVE after process death", OwnershipCleanupState.ACTIVE, recB!!.cleanupState)
         }
+        // HARD physical assertions BEFORE any new private session is opened:
+        // any orphan directory whose ownership is NOT sticky OWNERSHIP_UNKNOWN and whose mapping was
+        // proven at creation time MUST be physically absent from both app_webview and cache/WebView.
+        if (multiSupportedPhase1) {
+            val curA = pc.ownershipStoreForInspection().getRecord(profA)
+            val curB = pc.ownershipStoreForInspection().getRecord(profB)
+            for ((label, mapping, rec) in listOf(Triple("A", mappingA, curA), Triple("B", mappingB, curB))) {
+                if (mapping != null && rec != null && rec.cleanupState != OwnershipCleanupState.OWNERSHIP_UNKNOWN) {
+                    assertFalse(
+                        "Physical orphan storage dir $mapping for orphan $label MUST be reclaimed before new private session (state=${rec.cleanupState}, last=${rec.lastCleanupResult})",
+                        File(appWebViewRoot, mapping).exists(),
+                    )
+                    assertFalse(
+                        "Physical orphan cache dir $mapping for orphan $label MUST be reclaimed before new private session",
+                        File(wvCacheRoot, mapping).exists(),
+                    )
+                    assertTrue(
+                        "Ledger must record diskCleanupVerified=true after physical orphan $label cleanup",
+                        rec.diskCleanupVerified,
+                    )
+                }
+            }
+        }
         // Capture ownership ledger states AND WebView directory inventory AFTER cleanup ran, but BEFORE
         // any new private session is opened in this cold-started process.
+        val freshRecA = if (multiSupportedPhase1) pc.ownershipStoreForInspection().getRecord(profA) else null
+        val freshRecB = if (multiSupportedPhase1) pc.ownershipStoreForInspection().getRecord(profB) else null
         val ledgerStatesAfterCleanup = JSONObject().apply {
+            put("prefStoreStatusBeforeNewSession", dev.m0browser.browser.PrivateProfileJanitor.inspectPrefStore(appWebViewRoot).status)
+            put("prefStoreInvalidReasonBeforeNewSession", dev.m0browser.browser.PrivateProfileJanitor.inspectPrefStore(appWebViewRoot).invalidReason ?: JSONObject.NULL)
             for ((label, name) in listOf("A" to profA, "B" to profB)) {
                 if (name.isNotEmpty()) {
                     val r = pc.ownershipStoreForInspection().getRecord(name)
@@ -283,11 +324,16 @@ class Round2ProcessDeathTest {
                         put("cleanupState", r?.cleanupState?.name ?: "ABSENT")
                         put("lifecycleState", r?.lifecycleState?.name ?: "ABSENT")
                         put("mapping", r?.relativeDirectoryMapping ?: JSONObject.NULL)
+                        put("historicalMapping", r?.historicalDirectoryMapping ?: JSONObject.NULL)
                         put("diskCleanupVerified", r?.diskCleanupVerified ?: false)
                         put("lastCleanupResult", r?.lastCleanupResult ?: "")
                     })
                 }
             }
+            put("phase1MappingA", mappingA ?: JSONObject.NULL)
+            put("phase1MappingB", mappingB ?: JSONObject.NULL)
+            put("phase1MappingAExistsAfterCleanup", mappingA?.let { File(appWebViewRoot, it).exists() } ?: JSONObject.NULL)
+            put("phase1MappingBExistsAfterCleanup", mappingB?.let { File(appWebViewRoot, it).exists() } ?: JSONObject.NULL)
             put("webViewDirsAfterCleanupBeforeNewPrivate", listWebViewDirsSnapshot())
             put("orphanARegistryAbsentAtCapture", if (multiSupportedPhase1) M0TestSupport.runOnMainSyncReturn {
                 !ProfileStore.getInstance().getAllProfileNames().contains(profA)
@@ -307,14 +353,32 @@ class Round2ProcessDeathTest {
             assertTrue("Normal bookmark persisted in SQLite", bridge.listBookmarks("isolation.html", null, 50u).items.isNotEmpty())
 
             if (multiSupportedPhase1 && pc.isFeatureSupportedNow()) {
+                val dirsImmediatelyBeforeNewSession = appWebViewRoot.listFiles { f -> f.name.startsWith("Profile ") }?.map { it.name }?.toSet() ?: emptySet()
                 val privC = M0TestSupport.runOnMainSyncReturn { host.openTab(1, true, sessionGroupId = "kill-group-C") }
                 val profC = M0TestSupport.runOnMainSyncReturn { pc.profileNameForTab(privC) }!!
                 assertTrue(profC != profA && profC != profB)
+                val recC = pc.ownershipStoreForInspection().getRecord(profC)
+                assertNotNull("New private session C must have ledger record", recC)
+                val mappingC = recC!!.relativeDirectoryMapping
+                assertNotNull("New private session C must have confirmed directory mapping", mappingC)
+                assertFalse(
+                    "New private session C directory $mappingC must be newly created by its own setProfile (already on disk right before openTab: $dirsImmediatelyBeforeNewSession)",
+                    mappingC in dirsImmediatelyBeforeNewSession,
+                )
+                ledgerStatesAfterCleanup.put("phase1DirsBeforeKill", JSONArray(preExistingDirNames.sorted()))
+                ledgerStatesAfterCleanup.put("dirsImmediatelyBeforeSessionC", JSONArray(dirsImmediatelyBeforeNewSession.sorted()))
+                val nativeProfC = M0TestSupport.runOnMainSyncReturn {
+                    val wv = host.getViewInstance(privC)!!.webView
+                    WebViewCompat.getProfile(wv).name
+                }
+                assertEquals("WebView native profile must match session C profile name", profC, nativeProfC)
                 M0TestSupport.loadUrlBlocking(host, privC, M0TestSupport.ISOLATION_URL)
                 val mC = M0TestSupport.readMarkersJson(host, privC)
                 for (tok in listOf("SECRET_PRIVATE_A_MAIN_KILL", "SECRET_PRIVATE_B_MAIN_KILL", "MAIN_KILL_NORMAL_KEEP")) {
                     assertFalse("New private session must not inherit marker $tok: $mC", mC.contains(tok))
                 }
+                ledgerStatesAfterCleanup.put("sessionCMapping", mappingC)
+                ledgerStatesAfterCleanup.put("sessionCNativeProfileVerified", nativeProfC == profC)
             }
 
             val bridge2 = M0TestSupport.app().getBrowserBridgeBlocking()
@@ -341,8 +405,8 @@ class Round2ProcessDeathTest {
                 put("oldPrivateAbsent", true)
                 put("orphanProfileNameA", profA)
                 put("orphanProfileNameB", profB)
-                put("cleanupStateAAfter", recA?.cleanupState?.name ?: "N/A_NO_MULTI_PROFILE")
-                put("cleanupStateBAfter", recB?.cleanupState?.name ?: "N/A_NO_MULTI_PROFILE")
+                put("cleanupStateAAfter", freshRecA?.cleanupState?.name ?: "N/A_NO_MULTI_PROFILE")
+                put("cleanupStateBAfter", freshRecB?.cleanupState?.name ?: "N/A_NO_MULTI_PROFILE")
                 put("multiProfileSupported", multiSupportedPhase1)
                 put("dirsBeforeKillFromPhase1", p1.optJSONObject("dirsBeforeKill") ?: JSONObject())
                 put("postCleanupPreNewSessionSnapshot", ledgerStatesAfterCleanup)

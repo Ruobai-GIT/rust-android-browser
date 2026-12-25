@@ -337,6 +337,185 @@ class M0Round2SecurityTest {
     }
 
     @Test
+    fun reconciledDiskSweepHandlesMissingDefaultCounterWithoutWeakeningColdStartGate() {
+        // 1. Real SIGKILL-rollback shape: {"profile":{"list":[]}} (counter omitted because default==0).
+        val f = newFixture()
+        try {
+            val orphan = "private_07070707-0707-4707-8707-070707070707"
+            seedOwnedClosedRecord(f.ledger, orphan, "Profile 5")
+            File(f.wvData, "Profile 5/IndexedDB").apply { mkdirs() }
+            File(f.wvData, "Profile 5/IndexedDB/0001.log").writeText("SIGKILL_ROLLBACK_SECRET")
+            File(f.wvCache, "Profile 5").apply { mkdirs() }
+            File(f.wvCache, "Profile 5/http_cache").writeText("CACHE_SECRET")
+            File(f.wvData, "Profile 6").apply { mkdirs() }
+            File(f.wvData, "Profile 6/unknown").writeText("UNLEDGERED_MUST_SURVIVE")
+            val prefStoreText = """{"profile":{"list":[]},"uninstall_metrics":{"installation_date2":"1798125409"}}"""
+            File(f.wvData, "pref_store").writeText(prefStoreText)
+
+            // Pre-init cold-start sweep MUST remain Fail-Closed (A03 contract).
+            val coldRep = PrivateProfileJanitor.sweepOnColdStart(f.paths(), f.ledger, f.opts())
+            assertEquals("INVALID", coldRep.prefStoreStatus)
+            assertEquals(0, coldRep.totalRemovedItems)
+            assertTrue(File(f.wvData, "Profile 5/IndexedDB/0001.log").exists())
+
+            // Post-registry reconciled sweep reclaims ONLY the ledger-owned, registry-absent mapping.
+            val recRep = PrivateProfileJanitor.sweepReconciledDisk(
+                f.paths(), f.ledger, f.opts(), liveRegistryNames = setOf("Default"),
+            )
+            assertTrue("errors=${recRep.errors}", recRep.errors.isEmpty())
+            assertTrue(recRep.manualDiskSweepAllowed)
+            assertFalse(File(f.wvData, "Profile 5").exists())
+            assertFalse(File(f.wvCache, "Profile 5").exists())
+            assertEquals("UNLEDGERED_MUST_SURVIVE", File(f.wvData, "Profile 6/unknown").readText())
+            assertEquals("DEFAULT_COOKIE", File(f.wvData, "Default/Cookies").readText())
+            assertEquals("pref_store never modified", prefStoreText, File(f.wvData, "pref_store").readText())
+            val recAfter = f.ledger.getRecord(orphan)!!
+            assertTrue(recAfter.diskCleanupVerified)
+            assertEquals(OwnershipCleanupState.DELETE_CONFIRMED, recAfter.cleanupState)
+            assertNull("Released live mapping claim after verified physical deletion", recAfter.relativeDirectoryMapping)
+            assertEquals("Profile 5", recAfter.historicalDirectoryMapping)
+
+            // 2. Still present in LIVE ProfileStore registry -> never delete even if mapping matches.
+            val stillLive = "private_08080808-0808-4808-8808-080808080808"
+            seedOwnedClosedRecord(f.ledger, stillLive, "Profile 7")
+            File(f.wvData, "Profile 7").apply { mkdirs() }
+            File(f.wvData, "Profile 7/data").writeText("STILL_IN_LIVE_REGISTRY")
+            PrivateProfileJanitor.sweepReconciledDisk(f.paths(), f.ledger, f.opts(), liveRegistryNames = setOf("Default", stillLive))
+            assertEquals("STILL_IN_LIVE_REGISTRY", File(f.wvData, "Profile 7/data").readText())
+
+            // 3. Structurally corrupt list / non-integer counter when present -> still 0 deletions.
+            for (bad in listOf(
+                """{"profile":{"list":[{"name":"x","path":"../Default"}]}}""",
+                """{"profile":{"list":"not-an-array"}}""",
+                """{"profile":{"counter":"oops","list":[]}}""",
+                """{"profile":{"counter":1.5,"list":[]}}""",
+                "{broken json",
+            )) {
+                File(f.wvData, "pref_store").writeText(bad)
+                val badRep = PrivateProfileJanitor.sweepReconciledDisk(
+                    f.paths(), f.ledger, f.opts(), liveRegistryNames = setOf("Default"),
+                )
+                assertFalse("Must refuse for $bad", badRep.manualDiskSweepAllowed)
+                assertEquals(0, badRep.totalRemovedItems)
+                assertEquals("STILL_IN_LIVE_REGISTRY", File(f.wvData, "Profile 7/data").readText())
+            }
+
+            // 4. Unknown WebView version -> gate closed even in reconcile.
+            File(f.wvData, "pref_store").writeText("""{"profile":{"list":[]}}""")
+            val verRep = PrivateProfileJanitor.sweepReconciledDisk(
+                f.paths(), f.ledger, f.opts(version = "999.0.0.1"), liveRegistryNames = setOf("Default"),
+            )
+            assertFalse(verRep.manualDiskSweepAllowed)
+            assertEquals("STILL_IN_LIVE_REGISTRY", File(f.wvData, "Profile 7/data").readText())
+        } finally {
+            f.cleanup()
+        }
+    }
+
+    @Test
+    fun diskVerifiedHistoricalRecordsNeverBlockFutureRecycledDirectoryNumbers() {
+        val f = newFixture()
+        try {
+            val oldDone = "private_09090909-0909-4909-8909-090909090909"
+            seedOwnedClosedRecord(f.ledger, oldDone, "Profile 3", state = OwnershipCleanupState.DELETE_CONFIRMED)
+            // Simulate legacy persisted ledger record where storageDirectories still held "Profile 3":
+            f.ledger.update { recs, _ ->
+                recs[oldDone] = recs[oldDone]!!.copy(diskCleanupVerified = true, lastCleanupResult = "legacy_verified")
+            }
+            val newOrphan = "private_10101010-1010-4101-8101-101010101010"
+            seedOwnedClosedRecord(f.ledger, newOrphan, "Profile 3", state = OwnershipCleanupState.PENDING_COLD_START)
+            File(f.wvData, "Profile 3").apply { mkdirs() }
+            File(f.wvData, "Profile 3/c").writeText("NEW_ORPHAN_IN_RECYCLED_NUMBER")
+            writeValidPrefStore(f.wvData, 3, emptyList())
+
+            val rep = PrivateProfileJanitor.sweepOnColdStart(f.paths(), f.ledger, f.opts())
+            assertTrue("errors=${rep.errors}", rep.errors.isEmpty())
+            assertFalse("Recycled Profile 3 orphan must not be marked OWNERSHIP_UNKNOWN by an already-disk-verified record", newOrphan in rep.markedOwnershipUnknown)
+            assertFalse(File(f.wvData, "Profile 3").exists())
+            assertEquals(OwnershipCleanupState.DELETE_CONFIRMED, f.ledger.getRecord(oldDone)!!.cleanupState)
+            assertTrue(f.ledger.getRecord(oldDone)!!.diskCleanupVerified)
+        } finally {
+            f.cleanup()
+        }
+    }
+
+    @Test
+    fun profileControllerReconcilesOrphanDisksBeforeAllocatingNewPrivateSession() {
+        val ctx = M0TestSupport.context()
+        val f = newFixture()
+        val fakeNames = java.util.Collections.synchronizedSet(mutableSetOf("Default"))
+        val store = Proxy.newProxyInstance(
+            ProfileStore::class.java.classLoader,
+            arrayOf(ProfileStore::class.java),
+            InvocationHandler { _: Any?, m: Method, _: Array<Any?>? ->
+                when (m.name) {
+                    "getAllProfileNames" -> synchronized(fakeNames) { fakeNames.toList() }
+                    else -> null
+                }
+            }
+        ) as ProfileStore
+        try {
+            // Simulate ledger from a previous process (different processInstanceId) with orphan Profile 4.
+            val priorLedger = ProfileOwnershipStore(f.ledgerDir, processInstanceId = "prior-dead-process")
+            assertTrue(priorLedger.processInstanceId != ProfileOwnershipStore(f.ledgerDir).processInstanceId)
+            seedOwnedClosedRecord(priorLedger, "private_11111111-1111-4111-8111-111111111111", "Profile 4")
+            // Use a record owned by "prior-dead-process" but whose ledger processInstanceId is current for store reads:
+            val currentLedger = ProfileOwnershipStore(f.ledgerDir, processInstanceId = "current-live-process")
+            File(f.wvData, "Profile 4").apply { mkdirs() }
+            File(f.wvData, "Profile 4/cookies").writeText("ORPHAN_COOKIES_FROM_KILLED_PROC")
+            File(f.wvData, "pref_store").writeText("""{"profile":{"list":[]}}""")
+
+            val pc = ProfileController.createForTest(
+                context = ctx,
+                featureChecker = { true },
+                profileStoreProviderOverride = { store },
+                ownershipStore = currentLedger,
+                enablePhysicalReconcile = true,
+                physicalPathsOverride = f.paths(),
+            )
+            // Allocating a new private session MUST first reclaim orphan Profile 4 on disk.
+            val s = pc.acquireOrCreateSessionForTab("tab-new-1", groupId = "g-new")
+            assertFalse("Orphan Profile 4 directory must be physically reclaimed before new session allocation", File(f.wvData, "Profile 4").exists())
+            assertTrue(currentLedger.getRecord("private_11111111-1111-4111-8111-111111111111")!!.diskCleanupVerified)
+            assertTrue(s.profileName !in currentLedger.snapshot().usedProfileNames || s.profileName == currentLedger.getRecord(s.profileName)?.profileName)
+            pc.onTabClosed("tab-new-1", null)
+
+            // Now simulate an UNRECLAIMABLE orphan (corrupt pref_store blocks physical reclaim):
+            val orphan2 = "private_12121212-2222-4222-8222-222222222222"
+            assertTrue(
+                currentLedger.update { recs, _ ->
+                    recs[orphan2] = ProfileOwnershipRecord(
+                        profileName = orphan2,
+                        sessionUuid = UUID.randomUUID().toString(),
+                        createdAtMs = 50L,
+                        relativeDirectoryMapping = "Profile 5",
+                        storageDirectories = listOf("Profile 5"),
+                        lifecycleState = OwnershipLifecycleState.CLOSED,
+                        cleanupState = OwnershipCleanupState.PENDING_COLD_START,
+                        ownerProcessInstanceId = "another-dead-process",
+                        loadedProcessInstanceId = "another-dead-process",
+                    )
+                }
+            )
+            File(f.wvData, "Profile 5").apply { mkdirs() }
+            File(f.wvData, "Profile 5/cookies").writeText("UNRECLAIMABLE_ORPHAN")
+            File(f.wvData, "pref_store").writeText("{corrupt json")
+            var denied: PrivateSessionException? = null
+            try {
+                pc.acquireOrCreateSessionForTab("tab-new-2", groupId = "g-new-2")
+            } catch (e: PrivateSessionException) {
+                denied = e
+            }
+            assertNotNull("New private session MUST be refused while prior-process orphan directory is still on disk", denied)
+            assertEquals("prior_orphan_disk_unreclaimed", denied!!.code)
+            assertEquals("UNRECLAIMABLE_ORPHAN", File(f.wvData, "Profile 5/cookies").readText())
+            assertEquals("Default", fakeNames.single())
+        } finally {
+            f.cleanup()
+        }
+    }
+
+    @Test
     fun ledgerCorruptionUnownedNamesWrongProcessAndActiveProfilesAreProtected() {
         val f = newFixture()
         try {

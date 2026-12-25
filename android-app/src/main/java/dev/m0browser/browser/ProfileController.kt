@@ -61,6 +61,7 @@ class ProfileController private constructor(
     private val webViewVersionProvider: () -> Pair<String, String> = {
         PrivateProfileJanitor.queryWebViewPackageInfoWithoutInit(appContext)
     },
+    private val physicalReconcilePathsProvider: (() -> PrivateProfileJanitor.Paths?)? = null,
 ) {
     /** 7-arg constructor for simulations: isolated ownership ledger per instance to avoid test pollution. */
     constructor(
@@ -276,6 +277,12 @@ class ProfileController private constructor(
         if (hasRetryablePendingNames()) {
             runCatching { cleanupOrphanedProfilesOnStartup() }
         }
+        // Hard gate before allocating ANY new private session name: if a prior process's private
+        // orphan left ledger-mapped physical directories on disk (e.g. SIGKILL rolled back pref_store
+        // counter/list), reconcile them FIRST. Never proceed to setProfile while dirty prior-process
+        // orphan directories remain on disk, because Chromium's rolled-back counter would otherwise
+        // hand those exact Profile N paths to the new private profile name.
+        ensurePriorProcessOrphanDisksReconciledBeforeAllocate()
         synchronized(stateLock) {
             // Already registered tab (e.g. Activity recreation or selecting a background private tab):
             // ALWAYS return its existing session, never join the current active session (prevents cross-session merge).
@@ -505,7 +512,14 @@ class ProfileController private constructor(
                 ownershipLedgerHealthy = false,
             )
         } else {
-            retryPendingCleanupInternal(enumerated.toSet()).copy(ownershipUnknownNames = unknownFound, ownershipLedgerHealthy = true)
+            val r1 = retryPendingCleanupInternal(enumerated.toSet())
+            reconcileOrphanDisksAfterRegistryInit()
+            val stillPendingDisk = pendingPhysicalOrphanDirectories()
+            val r2 = if (stillPendingDisk.isNotEmpty() && r1.failedNames.isEmpty()) {
+                // Surface disk-reclaim failure honestly instead of reporting silent success.
+                r1.copy(failedNames = (r1.failedNames + "disk_orphan_reconcile_pending").distinct())
+            } else r1
+            r2.copy(ownershipUnknownNames = unknownFound, ownershipLedgerHealthy = true)
         }
         if (!report.ownershipLedgerHealthy) {
             statusState = PrivateCleanupState.PausedNeedsUpdate
@@ -513,6 +527,116 @@ class ProfileController private constructor(
         scheduleRetryIfNeeded()
         notifyChanged()
         return report
+    }
+
+    /**
+     * True only for the real application controller (createForApp), which owns the single app-wide
+     * ownership ledger. Isolated test/simulation controllers never touch real Profile directories.
+     */
+    fun hasPhysicalReconcileEnabled(): Boolean = physicalReconcilePathsProvider != null
+
+    private fun reconcileOptions(): PrivateProfileJanitor.SweepOptions {
+        val (wvPkg, wvVer) = webViewVersionProvider()
+        return PrivateProfileJanitor.SweepOptions(
+            processName = PrivateProfileJanitor.currentProcessNameStrict(),
+            expectedPackageName = appContext.packageName,
+            webViewPackage = wvPkg,
+            webViewVersion = wvVer,
+        )
+    }
+
+    /**
+     * Runs AFTER Chromium ProfileStore registry is initialized and before any new setProfile in this process.
+     * Only deletes physical directories for ledger-owned PRIVATE records that:
+     *  - were NOT loaded in this process (loadedProcessInstanceId != current process instance), and
+     *  - are NOT currently registered in Chromium's live ProfileStore.getAllProfileNames(), and
+     *  - carry an exact creation-time-confirmed Profile N mapping (never inferred from Profile N numbers).
+     */
+    fun reconcileOrphanDisksAfterRegistryInit(): PrivateProfileJanitor.Report? {
+        val pathsProvider = physicalReconcilePathsProvider ?: return null
+        if (!isFeatureSupportedNow()) return null
+        val paths = try { pathsProvider() } catch (_: Throwable) { null } ?: return null
+        if (!ownershipStore.snapshot().healthy) return null
+        // Fast path: nothing in ledger claims a live directory mapping that isn't disk-verified and isn't loaded here.
+        val snap = ownershipStore.snapshot()
+        val candidates = snap.records.values.filter { r ->
+            r.profileType == "PRIVATE" &&
+                !r.diskCleanupVerified &&
+                r.cleanupState != OwnershipCleanupState.OWNERSHIP_UNKNOWN &&
+                r.relativeDirectoryMapping != null &&
+                r.loadedProcessInstanceId != ownershipStore.processInstanceId
+        }
+        if (candidates.isEmpty()) return null
+        val liveNames = try {
+            (allProfileNamesFn?.invoke(profileStoreProvider()) ?: profileStoreProvider().getAllProfileNames()).toSet()
+        } catch (_: Throwable) {
+            return null // Cannot verify live registry -> Fail-Closed, do not touch disk.
+        }
+        // Only consider records that are also absent from live registry (or closed pending states being reconciled).
+        val relevant = candidates.filter { r ->
+            r.profileName !in liveNames &&
+                (r.cleanupState in setOf(
+                    OwnershipCleanupState.PENDING_DELETE,
+                    OwnershipCleanupState.PENDING_COLD_START,
+                    OwnershipCleanupState.DELETE_FAILED,
+                ) || (r.cleanupState == OwnershipCleanupState.DELETE_CONFIRMED && !r.diskCleanupVerified))
+        }
+        if (relevant.isEmpty()) return null
+        val report = try {
+            PrivateProfileJanitor.sweepReconciledDisk(paths, ownershipStore, reconcileOptions(), liveNames)
+        } catch (t: Throwable) {
+            lastDiagnostic = "reconcile_disk_exception:${t.javaClass.simpleName}"
+            return null
+        }
+        lastDiagnostic = "reconcile_disk status=${report.prefStoreStatus} gate=${report.manualDiskSweepAllowed} removedStorage=${report.removedStorageDirs} removedCache=${report.removedCacheDirs} unknown=${report.markedOwnershipUnknown.size} errors=${report.errors.size}"
+        android.util.Log.i("ProfileController", lastDiagnostic)
+        return report
+    }
+
+    private fun pendingPhysicalOrphanDirectories(): List<String> {
+        val pathsProvider = physicalReconcilePathsProvider ?: return emptyList()
+        val paths = try { pathsProvider() } catch (_: Throwable) { null } ?: return emptyList()
+        val snap = ownershipStore.snapshot()
+        if (!snap.healthy) return listOf("ownership_ledger_unhealthy")
+        val liveNames = try {
+            (allProfileNamesFn?.invoke(profileStoreProvider()) ?: profileStoreProvider().getAllProfileNames()).toSet()
+        } catch (_: Throwable) {
+            return listOf("live_registry_unavailable")
+        }
+        val dataDir = paths.webViewDataDir.canonicalFile
+        val out = mutableListOf<String>()
+        for (r in snap.records.values) {
+            if (r.profileType != "PRIVATE" || r.diskCleanupVerified) continue
+            if (r.cleanupState == OwnershipCleanupState.OWNERSHIP_UNKNOWN) continue
+            if (r.loadedProcessInstanceId == ownershipStore.processInstanceId) continue
+            if (r.profileName in liveNames) continue
+            val mapping = r.relativeDirectoryMapping ?: continue
+            val f = File(dataDir, mapping)
+            val canonicalOk = try { f.canonicalFile.parentFile == dataDir } catch (_: Throwable) { false }
+            if (canonicalOk && (f.exists() || java.nio.file.Files.isSymbolicLink(f.toPath()))) {
+                out.add(mapping)
+            }
+        }
+        return out.distinct().sorted()
+    }
+
+    @Throws(PrivateSessionException::class)
+    private fun ensurePriorProcessOrphanDisksReconciledBeforeAllocate() {
+        if (physicalReconcilePathsProvider == null) return
+        if (!isFeatureSupportedNow()) return
+        if (!ownershipStore.snapshot().healthy) return // Ledger-unhealthy path below reports precise error.
+        // Always reconcile prior-process orphans before a new private session when candidates exist.
+        reconcileOrphanDisksAfterRegistryInit()
+        val remaining = pendingPhysicalOrphanDirectories()
+        if (remaining.isNotEmpty()) {
+            statusState = PrivateCleanupState.PendingColdStart
+            lastDiagnostic = "prior_orphan_disk_unreclaimed:$remaining"
+            notifyChanged()
+            throw PrivateSessionException(
+                "prior_orphan_disk_unreclaimed",
+                "检测到上次进程异常退出留下的无痕目录尚未完成安全清理（${remaining.joinToString("、")}），为保护数据隔离已暂缓开启新无痕会话；请重试或重启应用。",
+            )
+        }
     }
 
     private fun retryPendingCleanupInternal(existingNamesArg: Set<String>? = null): OrphanCleanupReport {
@@ -1078,6 +1202,9 @@ class ProfileController private constructor(
             {
                 PrivateProfileJanitor.queryWebViewPackageInfoWithoutInit(context)
             },
+            {
+                PrivateProfileJanitor.defaultPaths(context)
+            },
         ).apply { autoRetryEnabled = true }
 
         /** Isolated test factory: owns a unique temporary ownership directory by default to avoid cross-test pollution. */
@@ -1087,6 +1214,8 @@ class ProfileController private constructor(
             deleteProfileOverride: ((String) -> Boolean)? = null,
             profileStoreProviderOverride: (() -> ProfileStore)? = null,
             ownershipStore: ProfileOwnershipStore? = null,
+            enablePhysicalReconcile: Boolean = false,
+            physicalPathsOverride: PrivateProfileJanitor.Paths? = null,
         ): ProfileController {
             val store = ownershipStore ?: ProfileOwnershipStore(
                 File(context.cacheDir, "pc_test_ledger_${UUID.randomUUID()}")
@@ -1106,6 +1235,9 @@ class ProfileController private constructor(
                 {
                     PrivateProfileJanitor.queryWebViewPackageInfoWithoutInit(context)
                 },
+                if (enablePhysicalReconcile) {
+                    { physicalPathsOverride ?: PrivateProfileJanitor.defaultPaths(context) }
+                } else null,
             )
         }
     }

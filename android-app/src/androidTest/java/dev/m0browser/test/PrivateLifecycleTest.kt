@@ -29,6 +29,7 @@ import java.lang.reflect.Proxy
 class PrivateLifecycleTest {
     private fun markerFile(): File = File(M0TestSupport.context().filesDir, "t04_kill_phase_marker.txt")
     private fun phase1RecordFile(): File = File(M0TestSupport.context().filesDir, "t04_phase1_complete.txt")
+    private fun mappingsFile(): File = File(M0TestSupport.context().filesDir, "t04_kill_mappings.txt")
 
     /**
      * Phase 1 of T04 process-death test: write default-profile normal marker, open private session,
@@ -79,6 +80,9 @@ class PrivateLifecycleTest {
 
         // Record orphan profile name + private marker for phase 2 cold-start check.
         writeMarkerFile("KILL_READY", "$closedProfileName,$profileName")
+        val closedMappingBeforeKill = pc.ownershipStoreForInspection().getRecord(closedProfileName)?.relativeDirectoryMapping.orEmpty()
+        val orphanMappingBeforeKill = pc.ownershipStoreForInspection().getRecord(profileName)?.relativeDirectoryMapping.orEmpty()
+        mappingsFile().writeText("$closedMappingBeforeKill,$orphanMappingBeforeKill")
         M0TestSupport.writeDeviceInfo(
             mapOf(
                 "scenario" to "t04_kill_phase1",
@@ -124,6 +128,17 @@ class PrivateLifecycleTest {
             !names.contains(oldProfileName) && !names.contains(closedProfileName)
         }
         assertTrue("Cold-start cleanup must drain persisted pending names", oldProfileName !in pc.pendingNames && closedProfileName !in pc.pendingNames)
+        val oldMappings = if (mappingsFile().exists()) mappingsFile().readText().split(",").map { it.trim() }.filter { it.startsWith("Profile ") } else emptyList()
+        for (m in oldMappings) {
+            assertFalse(
+                "T04 physical orphan directory $m MUST be reclaimed after cold-start cleanup (not left on disk)",
+                File(M0TestSupport.context().applicationInfo.dataDir, "app_webview/$m").exists(),
+            )
+            assertFalse(
+                "T04 physical orphan cache directory $m MUST be reclaimed after cold-start cleanup",
+                File(M0TestSupport.context().cacheDir, "WebView/$m").exists(),
+            )
+        }
 
         // Startup cleanup status must be honest (not "disk physically wiped").
         assertFalse(pc.statusState.label.contains("彻底擦除") || pc.statusState.label.contains("物理擦除"))
@@ -137,10 +152,18 @@ class PrivateLifecycleTest {
             assertTrue("Normal login/cookie must survive process kill: $normalMarkers", normalMarkers.contains("T04_NORMAL_COOKIE_KEEP"))
 
             // New private session B starts fresh and never uses old name.
+            val dirsImmediatelyBeforeNewPriv = File(M0TestSupport.context().applicationInfo.dataDir, "app_webview")
+                .listFiles { f -> f.name.startsWith("Profile ") }?.map { it.name }?.toSet() ?: emptySet()
             val newPrivTab = M0TestSupport.runOnMainSyncReturn { host.openTab(1, true) }
             val newProfileName = M0TestSupport.runOnMainSyncReturn { pc.profileNameForTab(newPrivTab) }!!
             assertNotEquals("Orphan profile name must NEVER be reused", oldProfileName, newProfileName)
             assertNotEquals("Closed profile name must NEVER be reused", closedProfileName, newProfileName)
+            val newMapping = pc.ownershipStoreForInspection().getRecord(newProfileName)?.relativeDirectoryMapping
+            assertNotNull("New private session after kill must have confirmed directory mapping", newMapping)
+            assertFalse(
+                "New private session mapping $newMapping must be newly created by its own setProfile (already on disk right before openTab: $dirsImmediatelyBeforeNewPriv)",
+                newMapping in dirsImmediatelyBeforeNewPriv,
+            )
             M0TestSupport.loadUrlBlocking(host, newPrivTab, M0TestSupport.ISOLATION_URL)
             val newPrivateMarkers = M0TestSupport.readMarkersJson(host, newPrivTab)
             assertFalse("New private session must NOT inherit orphan private cookies: $newPrivateMarkers", newPrivateMarkers.contains("T04_PRIVATE_SECRET_MARKER"))
@@ -181,6 +204,7 @@ class PrivateLifecycleTest {
                 M0TestSupport.teardownHost(host)
             }
             markerFile().delete()
+            mappingsFile().delete()
             File(M0TestSupport.context().filesDir, "t04_profile_disk_hint.txt").delete()
         }
     }
