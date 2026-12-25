@@ -8,7 +8,7 @@ use browser_core::state::{
     ClearScope, PageEvent, RendererGoneAction, TabMode, TabSnapshot, TabStateMachine, ViewBinding,
     WebViewRendererGoneReason,
 };
-use browser_storage::{BookmarkRow, Storage, StorageError, VisitRow};
+use browser_storage::{BookmarkRow, PersistedTab, Storage, StorageError, VisitRow};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
@@ -338,14 +338,15 @@ impl BrowserBridge {
                 }
                 return Ok(updated);
             }
-            let inserted = inner.storage.insert_tab(
-                &snap.tab_id,
-                pos,
-                snap.revision,
-                snap.restore_url.as_deref(),
-                &snap.title,
-                inner.epoch,
-            )?;
+            let tab = PersistedTab {
+                id: snap.tab_id.clone(),
+                position: pos,
+                revision: snap.revision,
+                selected: inner.core.selected_tab_id() == Some(tab_id),
+                restore_url: snap.restore_url.clone(),
+                title: snap.title.clone(),
+            };
+            let inserted = inner.storage.insert_tab_snapshot(&tab, inner.epoch)?;
             if !inserted {
                 // Concurrent insert race fallback: row now exists, retry strictly above its revision.
                 if let Some(db_rev) = inner.storage.get_tab_revision(tab_id)? {
@@ -494,35 +495,31 @@ impl BrowserBridge {
         let mut inner = self.inner.lock().expect("bridge mutex poisoned");
         let prev_selected = inner.core.selected_tab_id().map(str::to_string);
         let id = inner.core.open_tab(tab_mode);
-        if !select_new {
-            if let Some(prev) = prev_selected {
-                let _ = inner.core.select_tab(&prev);
+        let selected = if select_new { &id } else { prev_selected.as_ref().unwrap_or(&id) };
+        inner.core.select_tab(selected).map_err(|_| BridgeError::TabNotFound)?;
+        if tab_mode == TabMode::Normal {
+            if let Err(err) = Self::persist_tab_locked(&mut inner, &id, true).and_then(|inserted| {
+                inserted.then_some(()).ok_or(BridgeError::StorageWriteFailed)
+            }) {
+                inner.core.close_tab(&id);
+                if let Some(previous) = prev_selected {
+                    let _ = inner.core.select_tab(&previous);
+                }
+                return Err(err);
             }
-        } else {
-            inner.core.select_tab(&id).map_err(|_| BridgeError::TabNotFound)?;
         }
-        Self::persist_tab_locked(&mut inner, &id, true)?;
         Ok(Self::snapshot_locked(&inner))
     }
 
     pub fn select_tab(&self, tab_id: String) -> Result<BrowserSnapshotDto, BridgeError> {
         let mut inner = self.inner.lock().expect("bridge mutex poisoned");
-        inner.core.select_tab(&tab_id).map_err(|_| BridgeError::TabNotFound)?;
-        if let Some(snap) = inner.core.get_tab(&tab_id).cloned() {
-            if snap.mode == TabMode::Normal {
-                inner.storage.set_tab_selected(&tab_id, true)?;
-                // Rebuild normal tab selected flags from core.
-                for other in inner.core.normal_snapshots() {
-                    if other.tab_id != tab_id {
-                        inner.storage.set_tab_selected(&other.tab_id, false)?;
-                    }
-                }
-            } else {
-                for other in inner.core.normal_snapshots() {
-                    inner.storage.set_tab_selected(&other.tab_id, false)?;
-                }
-            }
+        let tab = inner.core.get_tab(&tab_id).ok_or(BridgeError::TabNotFound)?;
+        if tab.mode == TabMode::Normal {
+            inner.storage.set_tab_selected(&tab_id, true)?;
+        } else {
+            inner.storage.clear_tab_selection()?;
         }
+        inner.core.select_tab(&tab_id).map_err(|_| BridgeError::TabNotFound)?;
         Ok(Self::snapshot_locked(&inner))
     }
 
@@ -739,6 +736,22 @@ impl BrowserBridge {
             .save_bookmark(&url, &snap.title, browser_storage::utc_now_ms())?)
     }
 
+    /// An explicit favorite editor can save a site without visiting it or creating a history entry.
+    pub fn add_favorite(&self, address: String, title: String) -> Result<String, BridgeError> {
+        let mut inner = self.inner.lock().expect("bridge mutex poisoned");
+        Self::require_normal_selection(&inner.core)?;
+        let NavigationTarget::Load { url, .. } = resolve_input(&address, "", InputSource::Bookmark) else {
+            return Err(BridgeError::InvalidInput);
+        };
+        Ok(inner.storage.save_bookmark(&url, title.trim(), browser_storage::utc_now_ms())?)
+    }
+
+    pub fn remove_bookmark(&self, id: String) -> Result<(), BridgeError> {
+        let mut inner = self.inner.lock().expect("bridge mutex poisoned");
+        Self::require_normal_selection(&inner.core)?;
+        Ok(inner.storage.remove_bookmark(&id)?)
+    }
+
     pub fn list_bookmarks(
         &self,
         query: String,
@@ -870,6 +883,14 @@ impl BrowserBridge {
 }
 
 impl BrowserBridge {
+    fn require_normal_selection(core: &TabStateMachine) -> Result<(), BridgeError> {
+        match core.selected_tab_id().and_then(|id| core.get_tab(id)) {
+            Some(tab) if tab.mode == TabMode::Normal => Ok(()),
+            Some(_) => Err(BridgeError::PrivateWriteDenied),
+            None => Err(BridgeError::TabNotFound),
+        }
+    }
+
     fn decision_dto(target: NavigationTarget) -> NavigationDecisionDto {
         match target {
             NavigationTarget::Load { url, is_http } => NavigationDecisionDto {
@@ -903,6 +924,43 @@ impl BrowserBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_a_foreground_tab_persists_selection_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tabs.db").to_string_lossy().into_owned();
+        let bridge = BrowserBridge::new(path.clone()).unwrap();
+        let first = bridge.open_tab(0, true).unwrap().selected_tab_id.unwrap();
+        bridge.select_tab(first).unwrap();
+        let foreground = bridge.open_tab(0, true).unwrap().selected_tab_id.unwrap();
+        bridge.open_tab(0, false).unwrap();
+        drop(bridge);
+
+        let restored = BrowserBridge::new(path).unwrap().snapshot();
+        assert_eq!(restored.tabs.len(), 3);
+        assert_eq!(restored.selected_tab_id.as_deref(), Some(foreground.as_str()));
+    }
+
+    #[test]
+    fn favorites_use_validated_web_urls_and_only_normal_tabs_can_edit_them() {
+        let bridge = BrowserBridge::create_in_memory().unwrap();
+        let normal = bridge.open_tab(0, true).unwrap().selected_tab_id.unwrap();
+        for address in ["search query", "file:///local", "https://user:pass@site.test/"] {
+            assert_eq!(bridge.add_favorite(address.into(), "".into()), Err(BridgeError::InvalidInput));
+        }
+        let id = bridge.add_favorite("example.org".into(), " Example ".into()).unwrap();
+        assert_eq!(bridge.add_favorite("https://example.org/".into(), "".into()).unwrap(), id);
+        assert!(bridge.list_visits("".into(), None, 10).unwrap().items.is_empty());
+        bridge.open_tab(1, true).unwrap();
+        assert_eq!(bridge.add_favorite("site.test".into(), "".into()), Err(BridgeError::PrivateWriteDenied));
+        assert_eq!(bridge.remove_bookmark(id.clone()), Err(BridgeError::PrivateWriteDenied));
+        bridge.select_tab(normal).unwrap();
+        let items = bridge.list_bookmarks("".into(), None, 10).unwrap().items;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "Example");
+        bridge.remove_bookmark(id).unwrap();
+        assert!(bridge.list_bookmarks("".into(), None, 10).unwrap().items.is_empty());
+    }
 
     #[test]
     fn repeated_snapshot_saves_keep_memory_and_storage_revisions_consistent() {

@@ -1,9 +1,9 @@
 package dev.m0browser.test
 
-import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
-import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performTextClearance
@@ -18,6 +18,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -41,15 +43,15 @@ class AddressBarInputUiTest {
 
         // Make sure a normal tab (not private) is selected and clean of previous markers.
         val targetUrl = "https://appassets.androidplatform.net/test/p7.html"
-        rule.onNodeWithContentDescription("address_bar").assertExists()
-        rule.onNodeWithContentDescription("address_bar").performClick()
-        rule.onNodeWithContentDescription("address_bar").performTextClearance()
-        rule.onNodeWithContentDescription("address_bar").performTextInput(targetUrl)
+        rule.onNodeWithTag("address_bar").assertExists()
+        rule.onNodeWithTag("address_bar").performClick()
+        rule.onNodeWithTag("address_bar").performTextClearance()
+        rule.onNodeWithTag("address_bar").performTextInput(targetUrl)
         rule.waitForIdle()
-        rule.onNodeWithContentDescription("address_bar").assertTextEquals(targetUrl)
+        rule.onNodeWithTag("address_bar").assertTextEquals(targetUrl)
 
         // Simulate pressing IME "Go" (what a user presses on the soft keyboard).
-        rule.onNodeWithContentDescription("address_bar").performImeAction()
+        rule.onNodeWithTag("address_bar").performImeAction()
         rule.waitForIdle()
 
         // Page must actually commit and load in a VISIBLE WebView on the selected tab.
@@ -71,17 +73,18 @@ class AddressBarInputUiTest {
         // 2. Verify Chinese / keyword text stays in the field and navigates (search) rather than being wiped.
         // Use a normal tab (private tabs are intentionally rejected on WebViews without MULTI_PROFILE, e.g. API 29).
         // Also test tapping the on-screen "前往" button here (previous test used IME action), with keyboard visible.
-        rule.onNodeWithContentDescription("new_normal_button").assertExists()
-        rule.onNodeWithContentDescription("new_normal_button").performClick()
+        rule.onNodeWithTag("page_menu").performClick()
+        rule.onNodeWithTag("new_normal_button").assertExists()
+        rule.onNodeWithTag("new_normal_button").performClick()
         rule.waitForIdle()
-        rule.onNodeWithContentDescription("address_bar").performClick()
-        rule.onNodeWithContentDescription("address_bar").performTextClearance()
-        rule.onNodeWithContentDescription("address_bar").performTextInput("安卓浏览器")
+        rule.onNodeWithTag("address_bar").performClick()
+        rule.onNodeWithTag("address_bar").performTextClearance()
+        rule.onNodeWithTag("address_bar").performTextInput("安卓浏览器")
         rule.waitForIdle()
-        rule.onNodeWithContentDescription("address_bar").assertTextEquals("安卓浏览器")
+        rule.onNodeWithTag("address_bar").assertTextEquals("安卓浏览器")
         // Real touch injection (down + up through Android view hierarchy): touch-down moves focus to the
         // button and hides IME, touch-up triggers onClick. Guards against losing typed text on touch-down focus loss.
-        rule.onNodeWithContentDescription("address_go").performTouchInput { click() }
+        rule.onNodeWithTag("address_go").performTouchInput { click() }
         rule.waitForIdle()
 
         M0TestSupport.waitUntil("Chinese search query triggers navigation (Bing search URL)", timeoutMs = 25_000L) {
@@ -99,6 +102,8 @@ class AddressBarInputUiTest {
         val body = "<!doctype html><html><head><meta charset='utf-8'><title>M0HttpCleartext</title></head><body><h1 id='http-ok'>cleartext-ok</h1></body></html>"
             .toByteArray(Charsets.UTF_8)
         val running = AtomicBoolean(true)
+        val requestReceived = CountDownLatch(1)
+        val allowResponse = CountDownLatch(1)
         val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
         val acceptThread = Thread {
             while (running.get()) {
@@ -116,6 +121,8 @@ class AddressBarInputUiTest {
                                 header.append(String(buf, 0, n, Charsets.ISO_8859_1))
                                 if (header.length > 16384) break
                             }
+                            requestReceived.countDown()
+                            check(allowResponse.await(30, TimeUnit.SECONDS))
                             val out = socket.getOutputStream()
                             out.write(
                                 (
@@ -149,17 +156,28 @@ class AddressBarInputUiTest {
                     rule.activity.hostForTest().currentSnapshot().selectedTabId != null
             }
 
-            rule.onNodeWithContentDescription("address_bar").performClick()
-            rule.onNodeWithContentDescription("address_bar").performTextClearance()
-            rule.onNodeWithContentDescription("address_bar").performTextInput(httpUrl)
+            val host = rule.activity.hostForTest()
+            val id = requireNotNull(host.currentSnapshot().selectedTabId)
+            val httpsUrl = "https://appassets.androidplatform.net/test/p9704.html"
+            M0TestSupport.loadUrlBlocking(host, id, httpsUrl)
+            M0TestSupport.waitUntil("HTTPS page finished") {
+                host.currentSnapshot().tabs.any { it.tabId == id && it.confirmedUrl == httpsUrl && !it.loading }
+            }
+            rule.onNodeWithTag("connection_https_secure", useUnmergedTree = true).assertIsDisplayed()
+            rule.onNodeWithTag("address_bar").performClick()
+            rule.onNodeWithTag("address_bar").performTextClearance()
+            rule.onNodeWithTag("address_bar").performTextInput(httpUrl)
             rule.waitForIdle()
-            rule.onNodeWithContentDescription("address_bar").assertTextEquals(httpUrl)
-            rule.onNodeWithContentDescription("address_bar").performImeAction()
+            rule.onNodeWithTag("address_bar").assertTextEquals(httpUrl)
+            rule.onNodeWithTag("address_bar").performImeAction()
             rule.waitForIdle()
 
+            // Hold the response so a stale lock during the uncommitted transition is observable.
+            assertTrue("server received HTTP navigation", requestReceived.await(15, TimeUnit.SECONDS))
+            rule.onNodeWithTag("connection_https_secure", useUnmergedTree = true).assertDoesNotExist()
+            allowResponse.countDown()
             M0TestSupport.waitUntil("cleartext HTTP page loads in visible WebView", timeoutMs = 25_000L) {
                 M0TestSupport.runOnMainSyncReturn {
-                    val host = rule.activity.hostForTest()
                     val sel = host.currentSnapshot().selectedTabId ?: return@runOnMainSyncReturn false
                     val inst = host.getViewInstance(sel) ?: return@runOnMainSyncReturn false
                     if (inst.webView.url?.startsWith(httpUrl) != true || inst.webView.visibility != android.view.View.VISIBLE) {
@@ -170,12 +188,17 @@ class AddressBarInputUiTest {
             }
 
             // Verify the cleartext warning remains visible to the user after page load (design doc: "对 HTTP 明示不安全").
+            M0TestSupport.waitUntil("HTTP response committed") {
+                host.currentSnapshot().tabs.any { it.tabId == id && it.confirmedUrl == httpUrl && !it.loading }
+            }
+            rule.onNodeWithTag("connection_http_warning", useUnmergedTree = true).assertIsDisplayed()
             M0TestSupport.waitUntil("HTTP insecure warning shown in status bar", timeoutMs = 10_000L) {
                 M0TestSupport.runOnMainSyncReturn {
                     rule.activity.hostForTest().lastStatusMessage.orEmpty()
                 }.contains("HTTP 明文连接")
             }
         } finally {
+            allowResponse.countDown()
             running.set(false)
             try {
                 server.close()
@@ -208,13 +231,13 @@ class AddressBarInputUiTest {
         assertSelectedTabIsInRealSqliteBridge()
 
         val targetUrl = "https://appassets.androidplatform.net/test/p6.html"
-        rule.onNodeWithContentDescription("address_bar").assertExists()
-        rule.onNodeWithContentDescription("address_bar").performClick()
-        rule.onNodeWithContentDescription("address_bar").performTextClearance()
-        rule.onNodeWithContentDescription("address_bar").performTextInput(targetUrl)
+        rule.onNodeWithTag("address_bar").assertExists()
+        rule.onNodeWithTag("address_bar").performClick()
+        rule.onNodeWithTag("address_bar").performTextClearance()
+        rule.onNodeWithTag("address_bar").performTextInput(targetUrl)
         rule.waitForIdle()
-        rule.onNodeWithContentDescription("address_bar").assertTextEquals(targetUrl)
-        rule.onNodeWithContentDescription("address_bar").performImeAction()
+        rule.onNodeWithTag("address_bar").assertTextEquals(targetUrl)
+        rule.onNodeWithTag("address_bar").performImeAction()
         rule.waitForIdle()
 
         M0TestSupport.waitUntil("typed URL after recreate loads in visible WebView on real bridge", timeoutMs = 25_000L) {

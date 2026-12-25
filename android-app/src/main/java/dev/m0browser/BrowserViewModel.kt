@@ -1,9 +1,11 @@
 package dev.m0browser
 
 import android.app.Application
+import android.webkit.WebView
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.m0browser.browser.BrowserHost
+import dev.m0browser.browser.NavigationSecurityPolicy
 import dev.m0browser.browser.ProfileController
 import dev.m0browser.browser.reconcileAfterClearData
 import dev.m0browser.browser.core.BookmarkDto
@@ -11,6 +13,8 @@ import dev.m0browser.browser.core.BridgeException
 import dev.m0browser.browser.core.BrowserBridge
 import dev.m0browser.browser.core.BrowserSnapshotDto
 import dev.m0browser.browser.core.VisitRowDto
+import dev.m0browser.ui.TabPreviews
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -28,7 +32,17 @@ data class BrowserUiState(
     val privateStatusLabel: String = "",
     val privateSupported: Boolean = true,
     val pendingCleanupCount: Int = 0,
-)
+    val canGoBack: Boolean = false,
+    val canGoForward: Boolean = false,
+    val pageError: String? = null,
+) {
+    val tabs get() = snapshot?.tabs.orEmpty()
+    val selectedTab get() = tabs.firstOrNull { it.tabId == snapshot?.selectedTabId }
+    val paused get() = selectedTab?.let { !it.hasView && (it.confirmedUrl.isNotBlank() || !it.restoreUrl.isNullOrBlank()) } == true
+    val showSecureConnection get() = selectedTab?.let {
+        it.hasView && !it.loading && pageError == null && NavigationSecurityPolicy.isHttps(it.confirmedUrl)
+    } == true
+}
 
 class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     private val appRef = app as M0Application
@@ -41,12 +55,29 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     val uiState: StateFlow<BrowserUiState> = _uiState
 
     private var host: BrowserHost? = null
+    private var libraryJob: Job? = null
+    internal val previews = TabPreviews()
+
+    fun selectedWebView(): WebView? = host?.getSelectedViewInstance()?.webView
+
+    private fun capturePreview() {
+        val tab = uiState.value.selectedTab ?: return
+        val view = host?.getViewInstance(tab.tabId)?.webView ?: return
+        previews.capture(tab, view)
+    }
 
     private val hostListener = object : BrowserHost.Listener {
+        override fun onVisitRecorded() = refreshLibrary()
+
         override fun onStateChanged(snapshot: BrowserSnapshotDto, statusMessage: String?) {
+            val page = snapshot.selectedTabId?.let { host?.getViewInstance(it) }
+            previews.retain(snapshot.tabs)
             _uiState.value = _uiState.value.copy(
                 snapshot = snapshot,
                 statusMessage = statusMessage,
+                canGoBack = page?.webView?.canGoBack() == true,
+                canGoForward = page?.webView?.canGoForward() == true,
+                pageError = page?.lastManualError,
                 privateStatusLabel = profileController.statusState.label,
                 privateSupported = profileController.multiProfileSupported,
                 pendingCleanupCount = profileController.pendingNames.size,
@@ -74,7 +105,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
                 privateStatusLabel = profileController.statusState.label,
             )
             removeProfileListener = profileController.addListener(profileListener)
-            viewModelScope.launch { refreshLibraryInternal(created) }
+            refreshLibrary()
         })
     }
 
@@ -96,10 +127,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         h.addListener(fcl)
         // Emit current snapshot immediately when switching hosts (e.g. after Activity recreation),
         // so UI never stays on a stale/empty snapshot while waiting for the next event.
-        _uiState.value = _uiState.value.copy(
-            snapshot = h.currentSnapshot(),
-            statusMessage = h.lastStatusMessage ?: _uiState.value.statusMessage,
-        )
+        hostListener.onStateChanged(h.currentSnapshot(), h.lastStatusMessage)
         flushPendingInput()
     }
 
@@ -109,6 +137,8 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         val h = host ?: return
         val b = _bridge.value ?: return
         if (action == android.content.Intent.ACTION_VIEW && !dataString.isNullOrBlank()) {
+            capturePreview()
+            toggleLibraryPanel(false)
             h.openExternalViewUrl(dataString)
             return
         }
@@ -126,7 +156,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         val h = host
         val realBridge = appRef.peekBrowserBridge()
         val attachedBridge = _bridge.value
-        if (h == null || realBridge == null || attachedBridge !== realBridge) {
+        if (h == null || realBridge == null || attachedBridge !== realBridge || h.bridgeForLifecycleCheck() !== realBridge) {
             // Bridge is still initializing on its background thread: queue the input and run it
             // immediately once ready instead of silently dropping what the user typed.
             pendingUserInput = text.trim()
@@ -157,25 +187,39 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         val queued = pendingUserInput ?: return
         pendingUserInput = null
         val attachedBridge = _bridge.value
-        if (appRef.peekBrowserBridge() === attachedBridge && host != null) {
+        if (appRef.peekBrowserBridge() === attachedBridge && host?.bridgeForLifecycleCheck() === attachedBridge) {
             submitInput(queued)
         } else {
             pendingUserInput = queued
         }
     }
 
-    fun openNewTab(privateMode: Boolean, newSessionGroup: Boolean = false) {
-        val h = host ?: return
-        try {
-            val groupId = if (newSessionGroup) "group-${java.util.UUID.randomUUID()}" else null
+    fun openNewTab(privateMode: Boolean, newSessionGroup: Boolean = false): Boolean {
+        val h = host ?: return false
+        if (h.bridgeForLifecycleCheck() !== _bridge.value) return false
+        if (!uiState.value.showTabsPanel) capturePreview()
+        return try {
+            val groupId = when {
+                !privateMode -> null
+                newSessionGroup -> "group-${java.util.UUID.randomUUID()}"
+                else -> h.getSelectedViewInstance()?.sessionGroupId
+            }
             h.openTab(if (privateMode) 1 else 0, selectNew = true, sessionGroupId = groupId)
+            true
         } catch (e: dev.m0browser.browser.PrivateSessionException) {
             _uiState.value = _uiState.value.copy(statusMessage = e.message)
+            false
+        } catch (_: BridgeException) {
+            _uiState.value = _uiState.value.copy(statusMessage = "无法创建标签页")
+            false
         }
     }
 
-    fun selectTab(tabId: String) {
-        host?.selectTab(tabId)
+    fun selectTab(tabId: String): Boolean {
+        if (!uiState.value.showTabsPanel) capturePreview()
+        val h = host ?: return false
+        h.selectTab(tabId)
+        return h.currentSnapshot().selectedTabId == tabId && h.getViewInstance(tabId) != null
     }
 
     fun closeTab(tabId: String) {
@@ -190,26 +234,52 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         return host?.goBackSelected() ?: false
     }
 
+    fun forward() {
+        host?.goForwardSelected()
+    }
+
+    fun reopen() {
+        val tab = uiState.value.selectedTab ?: return
+        // Only a user gesture can retry a confirmed URL excluded from automatic restoration.
+        val target = tab.restoreUrl ?: tab.confirmedUrl
+        if (NavigationSecurityPolicy.isAllowedExternalViewUri(target)) submitInput(target)
+    }
+
     fun reload() {
         host?.reloadSelected()
     }
 
     fun saveBookmark() {
-        val b = _bridge.value ?: return
-        val h = host ?: return
-        val sel = b.snapshot().selectedTabId ?: return
-        try {
-            b.saveBookmark(sel)
-            _uiState.value = _uiState.value.copy(statusMessage = "书签已保存")
+        val selected = uiState.value.selectedTab ?: return
+        editBookmark("已添加到收藏夹") { it.saveBookmark(selected.tabId) }
+    }
+
+    fun addFavorite(address: String, title: String): Boolean =
+        editBookmark("已添加到收藏夹") { it.addFavorite(address, title) }
+
+    fun removeBookmark(id: String) {
+        editBookmark("已删除书签") { it.removeBookmark(id) }
+    }
+
+    private fun editBookmark(success: String, action: (BrowserBridge) -> Unit): Boolean {
+        val b = _bridge.value ?: return false
+        val message = try {
+            action(b)
             refreshLibrary()
-        } catch (e: BridgeException.PrivateWriteDenied) {
-            _uiState.value = _uiState.value.copy(statusMessage = "无痕模式不支持新增书签")
-        } catch (e: Throwable) {
-            _uiState.value = _uiState.value.copy(statusMessage = "保存书签失败（当前更改未保存）")
+            success
+        } catch (_: BridgeException.PrivateWriteDenied) {
+            "无痕模式不支持修改书签"
+        } catch (_: BridgeException.InvalidInput) {
+            "请输入有效的网址"
+        } catch (_: BridgeException) {
+            "保存书签失败（当前更改未保存）"
         }
+        _uiState.value = _uiState.value.copy(statusMessage = message)
+        return message == success
     }
 
     fun toggleTabsPanel(show: Boolean) {
+        if (show) capturePreview()
         _uiState.value = _uiState.value.copy(showTabsPanel = show, showLibraryPanel = if (show) false else _uiState.value.showLibraryPanel)
     }
 
@@ -228,8 +298,13 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
 
     fun refreshLibrary() {
         val b = _bridge.value ?: return
-        viewModelScope.launch {
-            refreshLibraryInternal(b)
+        libraryJob?.cancel()
+        libraryJob = viewModelScope.launch {
+            try {
+                refreshLibraryInternal(b)
+            } catch (_: BridgeException) {
+                _uiState.value = _uiState.value.copy(statusMessage = "无法读取书签和历史记录")
+            }
         }
     }
 
@@ -244,17 +319,17 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
 
     fun clearData(scope: Int, includeBookmarks: Boolean = false) {
         val b = _bridge.value ?: return
-        val h = host ?: return
         viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                b.clearData(scope.toUInt(), includeBookmarks)
-            }
-            withContext(Dispatchers.Main) {
-                h.reconcileAfterClearData(result.savedTabsCleared, scope == 2, result.siteDataCleared)
+            try {
+                val result = withContext(Dispatchers.IO) { b.clearData(scope.toUInt(), includeBookmarks) }
+                host?.reconcileAfterClearData(result.savedTabsCleared, scope == 2, result.siteDataCleared)
+                if (result.savedTabsCleared || result.siteDataCleared) previews.clear()
+                // A saved-tab clear can leave only a hidden private WebView. Stay in normal mode.
+                if (result.savedTabsCleared && b.snapshot().tabs.none { it.mode == 0u }) openNewTab(false)
                 val msg = when (scope) {
-                    0 -> "已清除历史记录；当前打开的普通标签仍然保留"
-                    1 -> "已清除已保存的普通标签记录"
-                    2 -> if (includeBookmarks) "已清除全部浏览数据与书签（站点配置删除已提交）" else "已清除浏览数据（书签按设置保留）"
+                    0 -> "已清除历史记录，保留当前标签页"
+                    1 -> "已关闭普通标签页并清除保存的标签记录"
+                    2 -> if (includeBookmarks) "已关闭全部标签页并清除历史记录和书签" else "已关闭全部标签页并清除历史记录"
                     3 -> "已清除全部书签"
                     else -> "已请求清理站点数据（部分磁盘项可能异步清理）"
                 }
@@ -263,11 +338,14 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
                     statusMessage = msg,
                 )
                 refreshLibrary()
+            } catch (_: BridgeException) {
+                _uiState.value = _uiState.value.copy(statusMessage = "清除失败，请重试")
             }
         }
     }
 
     override fun onCleared() {
+        previews.clear()
         removeProfileListener?.invoke()
         host?.removeListener(hostListener)
         fileChooserListener?.let { host?.removeListener(it) }

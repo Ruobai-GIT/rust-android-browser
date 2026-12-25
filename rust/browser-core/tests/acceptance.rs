@@ -347,6 +347,11 @@ fn round2_bundle_restore_preserves_safe_restore_and_closed_tab_rejects_late_writ
         &PageEvent::PageCommitVisible { url: "https://persisted.test/home".to_string() },
     )
     .unwrap();
+    sm.apply_page_event(
+        &b_re,
+        &PageEvent::PageFinished { url: "https://persisted.test/home".into() },
+    )
+    .unwrap();
     assert_eq!(
         sm.get_tab(&id).unwrap().restore_url.as_deref(),
         Some("https://persisted.test/home"),

@@ -1,0 +1,107 @@
+package dev.m0browser.ui
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import dev.m0browser.BrowserUiState
+import dev.m0browser.BrowserViewModel
+import dev.m0browser.browser.core.BookmarkDto
+
+@Composable
+internal fun SafariLibrary(state: BrowserUiState, model: BrowserViewModel, onDismiss: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val bookmarks = state.libraryTab == "bookmarks"
+    val privateMode = state.selectedTab?.mode == 1u
+    var remove by remember { mutableStateOf<BookmarkDto?>(null) }
+    var clearing by remember { mutableStateOf(false) }
+    fun open(url: String) {
+        onDismiss()
+        model.submitInput(url)
+    }
+    Column(Modifier.fillMaxWidth().fillMaxHeight(.85f).testTag("library_sheet")) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            SegmentPicker(listOf("书签", "历史记录"), if (bookmarks) 0 else 1, Modifier.weight(1f)) {
+                model.setLibraryTab(if (it == 0) "bookmarks" else "history")
+            }
+            TextButton(onClick = onDismiss) { Text("完成", fontSize = 17.sp, fontWeight = FontWeight.SemiBold) }
+        }
+        val empty = if (bookmarks) state.bookmarks.isEmpty() else state.visits.isEmpty()
+        if (empty) {
+            Column(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally) {
+                Icon(if (bookmarks) SafariIcons.Book else SafariIcons.History, null, Modifier.size(44.dp), colors.onSurfaceVariant)
+                Text(if (bookmarks) "还没有书签" else "没有浏览记录", Modifier.padding(top = 12.dp), color = colors.onSurfaceVariant)
+            }
+        } else key(bookmarks) {
+            LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(10.dp)) {
+                if (bookmarks) items(state.bookmarks, key = { it.id }) { item ->
+                    SiteRow(item.title, item.url, { open(item.url) }) {
+                        if (!privateMode) GlyphButton(SafariIcons.Trash, "删除书签", Modifier.testTag("remove_" + item.id),
+                            size = 19.dp) { remove = item }
+                    }
+                } else items(state.visits, key = { it.navId }) { item ->
+                    SiteRow(item.title, item.url, { open(item.url) })
+                }
+            }
+        }
+        HorizontalDivider()
+        Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween) {
+            if (privateMode) {
+                Text("无痕浏览中只读，历史记录来自普通标签页", Modifier.padding(12.dp), color = colors.onSurfaceVariant, fontSize = 14.sp)
+            } else {
+                TextButton(onClick = { clearing = true }, modifier = Modifier.testTag("clear_data")) { Text("清除浏览数据") }
+                val url = state.selectedTab?.confirmedUrl.orEmpty()
+                if (bookmarks && url.isNotBlank() && state.pageError == null && state.bookmarks.none { it.url == url }) {
+                    TextButton(onClick = { model.saveBookmark() }) { Text("添加当前页") }
+                }
+            }
+        }
+    }
+    if (!privateMode) remove?.let { item ->
+        AlertDialog(onDismissRequest = { remove = null }, title = { Text("删除书签？") },
+            text = { Text(item.title.ifBlank { item.url }) },
+            confirmButton = { TextButton(onClick = { model.removeBookmark(item.id); remove = null }) {
+                Text("删除", color = colors.error)
+            } }, dismissButton = { TextButton(onClick = { remove = null }) { Text("取消") } })
+    }
+    if (clearing && !privateMode) ClearDialog(onDismiss = { clearing = false }) { scope, include ->
+        clearing = false
+        onDismiss()
+        model.clearData(scope, include)
+    }
+}
+
+@Composable
+private fun ClearDialog(onDismiss: () -> Unit, onClear: (Int, Boolean) -> Unit) {
+    var scope by remember { mutableIntStateOf(0) }
+    var include by remember { mutableStateOf(false) }
+    val choices = listOf("历史记录", "关闭并删除普通标签页", "历史记录及所有标签页", "全部书签")
+    AlertDialog(onDismissRequest = onDismiss, title = { Text("清除浏览数据") }, text = {
+        Column(Modifier.verticalScroll(rememberScrollState())) {
+            choices.forEachIndexed { index, label ->
+                SheetAction(label, if (scope == index) SafariIcons.Check else SafariIcons.Minus) { scope = index }
+            }
+            if (scope == 2) {
+                Text("将结束所有无痕会话。普通网站的登录信息和站点数据会保留。")
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(include, onCheckedChange = { include = it })
+                    Text("同时删除书签")
+                }
+            }
+            Text("清除后无法恢复。", color = MaterialTheme.colorScheme.error)
+        }
+    }, confirmButton = { TextButton(onClick = { onClear(scope, scope == 2 && include) }) {
+        Text("确认清除", color = MaterialTheme.colorScheme.error)
+    } }, dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } })
+}

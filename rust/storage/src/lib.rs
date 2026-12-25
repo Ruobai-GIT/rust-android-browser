@@ -309,7 +309,19 @@ impl Storage {
         title: &str,
         expected_epoch: u64,
     ) -> Result<bool, StorageError> {
-        let safe_restore = restore_url.filter(|u| browser_core::is_safe_auto_restore_url(u));
+        let tab = PersistedTab {
+            id: id.into(),
+            position,
+            revision,
+            selected: false,
+            restore_url: restore_url.map(str::to_owned),
+            title: title.into(),
+        };
+        self.insert_tab_snapshot(&tab, expected_epoch)
+    }
+
+    pub fn insert_tab_snapshot(&self, tab: &PersistedTab, expected_epoch: u64) -> Result<bool, StorageError> {
+        let safe_restore = tab.restore_url.as_deref().filter(|u| browser_core::is_safe_auto_restore_url(u));
         let tx = self.conn.unchecked_transaction()?;
         let current: i64 = tx.query_row(
             "SELECT epoch FROM browser_meta WHERE singleton = 1",
@@ -322,24 +334,26 @@ impl Storage {
         }
         let inserted = tx.execute(
             "INSERT OR IGNORE INTO normal_tab (id, position, revision, selected, restore_url, title)
-             VALUES (?1, ?2, ?3, 0, ?4, ?5)",
-            params![id, position, revision as i64, safe_restore, title],
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![tab.id, tab.position, tab.revision as i64, tab.selected, safe_restore, tab.title],
         )?;
+        if inserted > 0 && tab.selected {
+            tx.execute("UPDATE normal_tab SET selected = 0 WHERE selected <> 0 AND id <> ?1", [&tab.id])?;
+        }
         tx.commit()?;
         Ok(inserted > 0)
     }
 
     pub fn set_tab_selected(&self, id: &str, selected: bool) -> Result<(), StorageError> {
         self.conn.execute(
-            "UPDATE normal_tab SET selected = CASE WHEN ?2 THEN 1 ELSE 0 END WHERE id = ?1",
+            "UPDATE normal_tab SET selected = (id = ?1 AND ?2) WHERE id = ?1 OR (?2 AND selected <> 0)",
             params![id, selected],
         )?;
-        if selected {
-            self.conn.execute(
-                "UPDATE normal_tab SET selected = 0 WHERE id <> ?1",
-                params![id],
-            )?;
-        }
+        Ok(())
+    }
+
+    pub fn clear_tab_selection(&self) -> Result<(), StorageError> {
+        self.conn.execute("UPDATE normal_tab SET selected = 0 WHERE selected <> 0", [])?;
         Ok(())
     }
 
@@ -466,6 +480,12 @@ impl Storage {
         };
         tx.commit()?;
         Ok(id)
+    }
+
+    pub fn remove_bookmark(&mut self, id: &str) -> Result<(), StorageError> {
+        self.guard_transaction_injection()?;
+        self.conn.execute("DELETE FROM bookmark WHERE id = ?1", params![id])?;
+        Ok(())
     }
 
     pub fn list_bookmarks(

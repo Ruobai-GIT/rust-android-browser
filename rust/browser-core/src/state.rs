@@ -128,6 +128,19 @@ struct NavRound {
     started_events: u32,
 }
 
+impl NavRound {
+    fn can_restore(&self, tab: &TabSnapshot, url: &str) -> bool {
+        // Both commit and finish can be emitted again for an already approved document.
+        let previously_safe = tab.confirmed_url == url && tab.restore_url.as_deref() == Some(url);
+        tab.mode == TabMode::Normal
+            && !self.saw_redirect
+            && !self.ambiguous
+            && !self.failed
+            && (self.user_initiated || previously_safe)
+            && is_safe_auto_restore_url(url)
+    }
+}
+
 #[derive(Debug)]
 struct TabEntry {
     snapshot: TabSnapshot,
@@ -564,20 +577,7 @@ impl TabStateMachine {
                     }
                     round.commit_visible_url = Some(clean.clone());
                     if binding.nav_seq == entry.snapshot.nav_seq {
-                        // Bundle restore (tryRestoreState) re-emits page_commit_visible with user_initiated=false
-                        // on the SAME already-confirmed URL: preserve its existing safe restore_url in that case.
-                        let same_confirmed_safe_restore = entry.snapshot.confirmed_url == clean
-                            && entry.snapshot.restore_url.as_deref() == Some(clean.as_str());
-                        let restore = if mode == TabMode::Normal
-                            && !round.saw_redirect
-                            && !round.ambiguous
-                            && is_safe_auto_restore_url(&clean)
-                            && (round.user_initiated || same_confirmed_safe_restore)
-                        {
-                            Some(clean.clone())
-                        } else {
-                            None
-                        };
+                        let restore = round.can_restore(&entry.snapshot, &clean).then(|| clean.clone());
                         confirmed_for_current = Some((clean, restore));
                     }
                 }
@@ -599,7 +599,7 @@ impl TabStateMachine {
                 }
                 entry.snapshot.loading = false;
                 delta.changed = true;
-                let mut maybe_visit: Option<(String, String, String, bool, bool)> = None;
+                let mut maybe_visit = None;
                 if let Some(round) = entry.rounds.get_mut(&binding.nav_seq) {
                     if round.commit_visible_url.is_none() {
                         round.commit_visible_url = Some(clean.clone());
@@ -617,23 +617,18 @@ impl TabStateMachine {
                         && is_valid_web_url(&clean)
                     {
                         round.recorded = true;
-                        let is_simple_https = is_safe_auto_restore_url(&clean);
+                        let can_restore = round.can_restore(&entry.snapshot, &clean);
                         maybe_visit = Some((
                             round.nav_id.clone(),
                             binding.tab_id.clone(),
-                            clean.clone(),
-                            round.user_initiated && !round.saw_redirect,
-                            is_simple_https,
+                            clean,
+                            can_restore,
                         ));
                     }
                 }
-                if let Some((nav_id, tab_id, url, user_initiated, is_simple_https)) = maybe_visit {
+                if let Some((nav_id, tab_id, url, can_restore)) = maybe_visit {
                     entry.snapshot.confirmed_url = url.clone();
-                    entry.snapshot.restore_url = if user_initiated && is_simple_https {
-                        Some(url.clone())
-                    } else {
-                        None
-                    };
+                    entry.snapshot.restore_url = can_restore.then(|| url.clone());
                     entry.snapshot.revision = entry.snapshot.revision.saturating_add(1);
                     delta.visits.push(ConfirmedVisit {
                         nav_id,

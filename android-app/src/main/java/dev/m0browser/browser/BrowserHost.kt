@@ -68,10 +68,12 @@ class BrowserHost(
         val callbackTracker: NavigationCallbackTracker = NavigationCallbackTracker(),
         var sessionGroupId: String? = null,
         var sslErrorPending: Boolean = false,
+        var pageStatus: String? = null,
     )
 
     interface Listener {
         fun onStateChanged(snapshot: BrowserSnapshotDto, statusMessage: String?)
+        fun onVisitRecorded() = Unit
     }
 
     fun interface FileChooserListener : Listener {
@@ -132,9 +134,24 @@ class BrowserHost(
         synchronized(listeners) { listeners.remove(listener) }
     }
 
-    private fun emitState(status: String? = lastStatusMessage) {
-        if (status != null) lastStatusMessage = status
+    // Background WebViews can finish after a tab switch. Never carry their URLs, queries or
+    // security messages into the selected tab, particularly across a private/normal switch.
+    private var lastSelectedId: String? = null
+
+    private fun emitPageState(inst: ViewInstance, status: String) {
+        inst.pageStatus = status
+        emitState(source = inst)
+    }
+
+    private fun emitState(status: String? = null, source: ViewInstance? = null) {
         val snap = bridge.snapshot()
+        val selectedId = snap.selectedTabId
+        lastStatusMessage = when {
+            status != null -> status
+            selectedId != lastSelectedId || source?.tabId == selectedId -> instances[selectedId]?.pageStatus
+            else -> lastStatusMessage
+        }
+        lastSelectedId = selectedId
         val copy = synchronized(listeners) { listeners.toList() }
         for (l in copy) {
             try {
@@ -168,7 +185,8 @@ class BrowserHost(
         if (mode == 1 && !profileController.isFeatureSupportedNow()) {
             profileController.acquireOrCreateSessionForTab("__capability_probe__")
         }
-        val beforeIds = bridge.snapshot().tabs.map { it.tabId }.toSet()
+        val before = bridge.snapshot()
+        val beforeIds = before.tabs.map { it.tabId }.toSet()
         val snap = bridge.openTab(mode.toUInt(), selectNew)
         val newTab = snap.tabs.firstOrNull { it.tabId !in beforeIds }
             ?: snap.tabs.firstOrNull { it.tabId == snap.selectedTabId }
@@ -177,7 +195,7 @@ class BrowserHost(
 
         if (mode == 1) {
             try {
-                val session = profileController.acquireOrCreateSessionForTab(tabId, sessionGroupId)
+                profileController.acquireOrCreateSessionForTab(tabId, sessionGroupId)
                 if (selectNew) {
                     bridge.selectTab(tabId)
                     try {
@@ -197,6 +215,8 @@ class BrowserHost(
                 if (bridge.snapshot().tabs.any { it.tabId == tabId }) {
                     bridge.closeTab(tabId)
                 }
+                before.selectedTabId?.let { bridge.selectTab(it) }
+                renderSelectedTab()
                 emitState(e.message)
                 throw e
             }
@@ -212,6 +232,7 @@ class BrowserHost(
 
     fun selectTab(tabId: String) {
         ensureMainThread()
+        val previous = bridge.snapshot().selectedTabId
         cancelPendingFileChooser()
         bridge.selectTab(tabId)
         val tab = bridge.snapshot().tabs.firstOrNull { it.tabId == tabId } ?: return
@@ -219,6 +240,8 @@ class BrowserHost(
             try {
                 ensureViewForTab(tabId, allowRestoreUrl = true)
             } catch (e: PrivateSessionException) {
+                previous?.let { bridge.selectTab(it) }
+                renderSelectedTab()
                 emitState(e.message)
                 return
             }
@@ -230,7 +253,10 @@ class BrowserHost(
 
     fun closeTab(tabId: String) {
         ensureMainThread()
-        val mode = bridge.snapshot().tabs.firstOrNull { it.tabId == tabId }?.mode ?: return
+        val before = bridge.snapshot()
+        val mode = before.tabs.firstOrNull { it.tabId == tabId }?.mode ?: return
+        val neighbor = before.tabs.lastOrNull { it.mode == mode && it.tabId != tabId }
+        var cleanupMessage: String? = null
         if (mode == 1u) {
             bridge.closeTab(tabId)
             pendingPrivateTabIds.remove(tabId)
@@ -239,7 +265,7 @@ class BrowserHost(
                 tabId,
                 destroyViewsHook = { ids -> ids.forEach { destroyViewForTab(it, saveBundle = false) } },
             )
-            lastStatusMessage = when (outcome) {
+            cleanupMessage = when (outcome) {
                 ProfileController.SessionCloseOutcome.ClosedSessionAndCleanupAccepted ->
                     PrivateCleanupState.CleanupAccepted.label
                 ProfileController.SessionCloseOutcome.ClosedSessionAlreadyAbsent ->
@@ -249,16 +275,17 @@ class BrowserHost(
                         PrivateCleanupState.PendingColdStart.label
                     else
                         PrivateCleanupState.PendingRetry.label
-                else -> lastStatusMessage
+                else -> null
             }
         } else {
             bridge.closeTab(tabId)
             destroyViewForTab(tabId, saveBundle = false)
         }
+        if (before.selectedTabId == tabId && neighbor != null) bridge.selectTab(neighbor.tabId)
         ensureSelectedViewAlive()
         applyViewBudget()
         renderSelectedTab()
-        emitState()
+        emitState(cleanupMessage)
     }
 
     private fun ensureSelectedViewAlive() {
@@ -301,7 +328,7 @@ class BrowserHost(
 
     fun submitAddressInput(tabId: String, input: String, engineId: String = DEFAULT_SEARCH_ENGINE_ID): String {
         ensureMainThread()
-        val inst = getViewInstance(tabId) ?: ensureViewForTab(tabId)
+        val inst = getViewInstance(tabId) ?: ensureViewForTab(tabId, allowRestoreUrl = false)
         cancelPendingFileChooser()
 
         val decision = bridge.resolveInput(input, engineId, "address_bar")
@@ -318,7 +345,7 @@ class BrowserHost(
                     else -> decision.reasonCode ?: "rejected"
                 }
                 val msg = "已拒绝：$reasonText"
-                emitState(msg)
+                emitPageState(inst, msg)
                 "reject:${decision.reasonCode}"
             }
             "load", "search" -> {
@@ -345,7 +372,7 @@ class BrowserHost(
                     decision.action == "search" -> "正在搜索：${input.trim()}"
                     else -> "正在打开：$url"
                 }
-                emitState(msg)
+                emitPageState(inst, msg)
                 "${decision.action}:$url"
             }
             else -> "noop"
@@ -362,17 +389,6 @@ class BrowserHost(
         }
         val tabId = openTab(0, selectNew = true)
         return submitAddressInput(tabId, externalUrl, "duckduckgo")
-    }
-
-    fun openSafeRestoreUrlForTab(tabId: String) {
-        ensureMainThread()
-        val tab = bridge.snapshot().tabs.firstOrNull { it.tabId == tabId } ?: return
-        val restoreUrl = tab.restoreUrl ?: return
-        getViewInstance(tabId) ?: ensureViewForTab(tabId, allowRestoreUrl = false)
-        submitAddressInput(tabId, restoreUrl)
-        val inst = getViewInstance(tabId)
-        inst?.lastManualError = null
-        lastStatusMessage = null
     }
 
     private fun ensureViewForTab(
@@ -502,6 +518,7 @@ class BrowserHost(
             webView = webView,
             profileName = sessionProfileName,
             sessionId = session?.sessionId,
+            sessionGroupId = session?.groupId,
             lastTopUrl = tab.confirmedUrl,
         )
         instances[tabId] = inst
@@ -600,12 +617,12 @@ class BrowserHost(
         // external download handlers without explicit user confirmation (network security audit).
         webView.setDownloadListener { url, _, _, mimetype, _ ->
             val scheme = NavigationSecurityPolicy.schemeOf(url)
-            lastStatusMessage = if (scheme != "http" && scheme != "https") {
+            val message = if (scheme != "http" && scheme != "https") {
                 "已拦截非 HTTP/HTTPS 下载请求"
             } else {
                 "已阻止自动下载文件（${mimetype ?: "未知类型"}）：M0 暂不启用下载功能"
             }
-            emitState(lastStatusMessage)
+            viewInstanceByWebView[webView]?.let { emitPageState(it, message) }
         }
     }
 
@@ -625,7 +642,7 @@ class BrowserHost(
             val url = request.url.toString()
             // Non-http(s) schemes are ALWAYS blocked (never return false to let WebView / Intent parse them).
             if (!NavigationSecurityPolicy.isWebUrl(url)) {
-                emitState("已拦截非网页协议跳转（仅允许 http/https）")
+                emitPageState(inst, "已拦截非网页协议跳转（仅允许 http/https）")
                 return true
             }
             if (!request.isForMainFrame) {
@@ -635,15 +652,15 @@ class BrowserHost(
             val sourceTag = if (request.hasGesture()) "address_bar" else "in_page"
             val decision = bridge.resolveInput(url, "duckduckgo", sourceTag)
             if (decision.action != "load" && decision.action != "search") {
-                emitState("页面跳转已被安全策略拦截")
+                emitPageState(inst, "页面跳转已被安全策略拦截")
                 return true
             }
             val target = decision.url ?: url
             if (request.isRedirect) {
                 inst.redirectUrls.add(target)
                 inst.callbackTracker.onRedirectUrl(target)
-                    if (NavigationSecurityPolicy.isHttp(target) && NavigationSecurityPolicy.isHttps(inst.navStartTopUrl.ifBlank { inst.lastTopUrl })) {
-                        emitState(NavigationSecurityPolicy.statusForNavigation(target, inst.navStartTopUrl.ifBlank { inst.lastTopUrl }, downgradeFromHttps = true))
+                if (NavigationSecurityPolicy.isHttp(target) && NavigationSecurityPolicy.isHttps(inst.navStartTopUrl.ifBlank { inst.lastTopUrl })) {
+                    emitPageState(inst, NavigationSecurityPolicy.statusForNavigation(target, inst.navStartTopUrl.ifBlank { inst.lastTopUrl }, downgradeFromHttps = true))
                 }
                 return false
             }
@@ -653,9 +670,9 @@ class BrowserHost(
                 inst.callbackTracker.onBeginNavigation(target, nb.navSeq.toLong())
                 inst.redirectUrls.clear()
                 inst.lastManualError = null
-                    inst.navStartTopUrl = inst.lastTopUrl
+                inst.navStartTopUrl = inst.lastTopUrl
                 cancelPendingFileChooser()
-                    emitState(NavigationSecurityPolicy.statusForNavigation(target, inst.navStartTopUrl))
+                emitPageState(inst, NavigationSecurityPolicy.statusForNavigation(target, inst.navStartTopUrl))
                 false
             } catch (_: Throwable) {
                 true
@@ -668,7 +685,7 @@ class BrowserHost(
             if (!NavigationSecurityPolicy.isWebUrl(url)) {
                 // Non-web scheme attempt slipped through: stop and refuse to treat as secure content.
                 try { view.stopLoading() } catch (_: Throwable) {}
-                emitState("已拦截非网页协议加载")
+                emitPageState(inst, "已拦截非网页协议加载")
                 return
             }
             val platformIsRedir = inst.redirectUrls.remove(url)
@@ -699,7 +716,7 @@ class BrowserHost(
                 val prevTop = (inst.navStartTopUrl.ifBlank { inst.lastTopUrl }).takeIf {
                     NavigationSecurityPolicy.isHttps(it) || NavigationSecurityPolicy.isHttp(it)
                 }
-                emitState(NavigationSecurityPolicy.statusForNavigation(url, prevTop))
+                emitPageState(inst, NavigationSecurityPolicy.statusForNavigation(url, prevTop))
             } catch (_: BridgeException) {
             }
         }
@@ -715,7 +732,7 @@ class BrowserHost(
                     inst.lastManualError = null
                     inst.sslErrorPending = false
                     lastSelectedFirstPaintMs = System.currentTimeMillis() - lastSelectedLoadStartedMs
-                    emitState(NavigationSecurityPolicy.statusForNavigation(delta.confirmedUrl.ifBlank { url }, inst.navStartTopUrl))
+                    emitPageState(inst, NavigationSecurityPolicy.statusForNavigation(delta.confirmedUrl.ifBlank { url }, inst.navStartTopUrl))
                 }
             } catch (_: BridgeException) {
             }
@@ -728,15 +745,18 @@ class BrowserHost(
             val seq = inst.callbackTracker.resolveForUrlEvent(topUrl, view.url) ?: return
             try {
                 val delta = bridge.applyPageEvent(inst.binding.copy(navSeq = seq.toULong()), "page_finished", topUrl, "", 0, false)
+                if (delta.persistedVisitCount > 0u) {
+                    synchronized(listeners) { listeners.toList() }.forEach { it.onVisitRecorded() }
+                }
                 if (delta.activeNavSeq != inst.binding.navSeq) return
                 if (inst.lastManualError == null) {
                     inst.lastTopUrl = topUrl
                     val statusText = if (delta.toastCode == "ssl_error_cancelled") {
                         "证书验证失败，已中止连接"
                     } else {
-                            NavigationSecurityPolicy.statusForNavigation(topUrl, inst.navStartTopUrl)
+                        NavigationSecurityPolicy.statusForNavigation(topUrl, inst.navStartTopUrl)
                     }
-                    emitState(statusText)
+                    emitPageState(inst, statusText)
                 }
             } catch (_: BridgeException) {
             }
@@ -758,7 +778,7 @@ class BrowserHost(
                         bridge.applyPageEvent(inst.binding.copy(navSeq = seq.toULong()), "main_frame_error", u, "", error.errorCode, false)
                     }
                     val secureHint = if (NavigationSecurityPolicy.isHttp(view.url ?: u)) "（当前为 HTTP 明文页面）" else ""
-                    emitState("${inst.lastManualError}$secureHint，可检查网络或换用其他网址")
+                    emitPageState(inst, "${inst.lastManualError}$secureHint，可检查网络或换用其他网址")
                     return
                 }
                 bridge.applyPageEvent(inst.binding, "subresource_error", u, "", error.errorCode, false)
@@ -777,7 +797,7 @@ class BrowserHost(
                         bridge.applyPageEvent(inst.binding.copy(navSeq = seq.toULong()), "main_frame_http_error", u, "", errorResponse.statusCode, false)
                     }
                     val extra = NavigationSecurityPolicy.securityBadgeForUrl(u)
-                    emitState("${inst.lastManualError}：$u" + if (extra.isNotEmpty()) "（$extra）" else "")
+                    emitPageState(inst, "${inst.lastManualError}：$u" + if (extra.isNotEmpty()) "（$extra）" else "")
                     return
                 } else {
                     bridge.applyPageEvent(inst.binding, "subresource_error", u, "", errorResponse.statusCode, false)
@@ -794,9 +814,9 @@ class BrowserHost(
             try {
                 bridge.applyPageEvent(inst.binding, "ssl_error", error.url, "", error.primaryError, false)
                 inst.lastManualError = "SSL 证书错误，已中止连接"
-                emitState("SSL 证书错误，已取消加载（HTTP/HTTPS 证书无效均不会继续）")
+                emitPageState(inst, "SSL 证书错误，已取消加载（HTTP/HTTPS 证书无效均不会继续）")
             } catch (_: BridgeException) {
-                emitState("SSL 证书错误，已取消加载")
+                emitPageState(inst, "SSL 证书错误，已取消加载")
             }
         }
 
@@ -828,11 +848,12 @@ class BrowserHost(
             isUserGesture: Boolean,
             resultMsg: android.os.Message?,
         ): Boolean {
-            lastStatusMessage = if (isUserGesture) {
+            val message = if (isUserGesture) {
                 "弹窗窗口未在 M0 打开，请在当前标签继续操作"
             } else {
                 "已拦截非用户手势触发的弹窗"
             }
+            viewInstanceByWebView[view]?.let { emitPageState(it, message) }
             return false
         }
 
@@ -1045,13 +1066,30 @@ class BrowserHost(
 
     fun canGoBackSelected(): Boolean = getSelectedViewInstance()?.webView?.canGoBack() == true
 
-    fun goBackSelected(): Boolean {
+    fun goBackSelected(): Boolean = stepHistory(-1)
+
+    fun goForwardSelected(): Boolean = stepHistory(1)
+
+    private fun stepHistory(offset: Int): Boolean {
+        ensureMainThread()
         val inst = getSelectedViewInstance() ?: return false
-        if (inst.webView.canGoBack()) {
-            inst.webView.goBack()
-            return true
-        }
-        return false
+        val view = inst.webView
+        if (!view.canGoBackOrForward(offset)) return false
+        val history = view.copyBackForwardList()
+        val target = history.getItemAtIndex(history.currentIndex + offset)?.url ?: return false
+        if (!NavigationSecurityPolicy.isAllowedExternalViewUri(target)) return false
+        // Explicitly own this history traversal. Otherwise the tracker correctly rejects a URL
+        // from a previous round as a stale callback and the address bar stays on the old page.
+        val binding = bridge.beginNavigation(inst.binding, target, DEFAULT_SEARCH_ENGINE_ID, "restore", target)
+        cancelPendingFileChooser()
+        inst.binding = binding
+        inst.callbackTracker.onBeginNavigation(target, binding.navSeq.toLong())
+        inst.redirectUrls.clear()
+        inst.navStartTopUrl = inst.lastTopUrl
+        inst.lastManualError = null
+        view.goBackOrForward(offset)
+        emitPageState(inst, NavigationSecurityPolicy.statusForNavigation(target, inst.navStartTopUrl))
+        return true
     }
 
     fun reloadSelected(): String {
@@ -1152,7 +1190,7 @@ class BrowserHost(
         } else {
             "页面渲染进程已退出，请点击重新打开"
         }
-        emitState(msg)
+        emitState(if (wasSelected) msg else null)
         return true
     }
 
