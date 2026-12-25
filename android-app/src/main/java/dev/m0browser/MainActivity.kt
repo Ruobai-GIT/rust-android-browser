@@ -13,9 +13,13 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import dev.m0browser.browser.BrowserHost
+import dev.m0browser.browser.core.BrowserBridge
 import dev.m0browser.ui.SafariBrowser
+
+private const val PENDING_VIEW_URLS = "pending_view_urls"
 
 class MainActivity : ComponentActivity() {
     private lateinit var webContainer: FrameLayout
@@ -23,6 +27,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var viewModel: BrowserViewModel
     private var pendingFileRequestId: Long? = null
     private var privatePreviewVisible = false
+    private val pendingViewUrls = ArrayDeque<String>()
 
     private val filePickerLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -61,13 +66,12 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         (application as M0Application).pendingActivity = this
         viewModel = ViewModelProvider(this)[BrowserViewModel::class.java]
+        receiveIntent(intent, savedInstanceState?.getStringArrayList(PENDING_VIEW_URLS))
 
         webContainer = FrameLayout(this).apply {
             id = android.view.View.generateViewId()
         }
-        host = createOrReuseHost()
-        host.attachActivity(this)
-        viewModel.attachHost(host)
+        initializeHost()
         setContent {
             val state by viewModel.uiState.collectAsState()
             SafariBrowser(state, viewModel, webContainer) { visible ->
@@ -77,9 +81,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private var placeholderHost: BrowserHost? = null
-    private var placeholderBridgeRef: dev.m0browser.browser.core.BrowserBridge? = null
-    private var hostReplaced: Boolean = false
+    private var placeholderBridgeRef: BrowserBridge? = null
     @Volatile
     private var destroyedForHost: Boolean = false
 
@@ -100,41 +102,37 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun createOrReuseHost(): BrowserHost {
+    private fun initializeHost() {
         val app = application as M0Application
-        val pc = app.ensureProfileController()
-        val memBridge = dev.m0browser.browser.core.BrowserBridge.createInMemory()
-        val placeholder = BrowserHost(this, memBridge, pc, webContainer)
-        placeholderHost = placeholder
-        placeholderBridgeRef = memBridge
         app.getBrowserBridge(onReady = { realBridge ->
             if (destroyedForHost || isFinishing || isDestroyed) return@getBrowserBridge
             switchHost(realBridge, app.ensureProfileController(), clearWebContainer = true)
-            consumeAndHandleStoredIntent()
         }, onError = { err ->
             if (!destroyedForHost && !isFinishing && !isDestroyed) {
                 toastBridgeError(err)
             }
         })
-        // Return whatever is currently attached (realHost if callback ran synchronously, else placeholder).
-        return if (::host.isInitialized) host else placeholder
+        // Only the Activity needs a placeholder while SQLite opens. Never route input to it.
+        if (!::host.isInitialized) {
+            val temporary = BrowserBridge.createInMemory()
+            placeholderBridgeRef = temporary
+            host = BrowserHost(this, temporary, app.ensureProfileController(), webContainer)
+            host.attachActivity(this)
+        }
     }
 
     private fun switchHost(
-        realBridge: dev.m0browser.browser.core.BrowserBridge,
+        realBridge: BrowserBridge,
         pc: dev.m0browser.browser.ProfileController,
         clearWebContainer: Boolean,
         force: Boolean = false,
     ) {
         if (destroyedForHost || isFinishing || isDestroyed) return
-        if (hostReplaced && !force) return
+        if (realBridgeReady && !force) return
         if (clearWebContainer) {
             webContainer.removeAllViews()
         }
-        val oldRealHost: BrowserHost? = if (::host.isInitialized) host else null
-        runCatching { oldRealHost?.releaseAll() }
-        runCatching { placeholderHost?.releaseAll() }
-        placeholderHost = null
+        if (::host.isInitialized) runCatching { host.releaseAll() }
         placeholderBridgeRef?.let { pb -> runCatching { pb.close() } }
         placeholderBridgeRef = null
 
@@ -149,9 +147,6 @@ class MainActivity : ComponentActivity() {
             }
         })
         host = realHost
-        hostReplaced = true
-        realBridgeReady = true
-        viewModel.attachHost(realHost)
 
         // Restore selected tab (or open a normal tab) on the new host so the screen is never blank.
         val snap = realBridge.snapshot()
@@ -164,6 +159,9 @@ class MainActivity : ComponentActivity() {
         if (realBridge.snapshot().selectedTabId == null) {
             runCatching { realHost.openTab(0, selectNew = true) }
         }
+        viewModel.attachHost(realHost)
+        realBridgeReady = true
+        openPendingUrls()
     }
 
     private fun rebuildHostWithBridge(pc: dev.m0browser.browser.ProfileController) {
@@ -175,15 +173,28 @@ class MainActivity : ComponentActivity() {
         })
     }
 
-    private fun consumeAndHandleStoredIntent() {
-        val current = intent ?: return
-        val action = current.action
-        val dataStr = current.dataString
-        // Consume data so Activity recreation does not reopen the same ACTION_VIEW URL a second time.
-        if (action == Intent.ACTION_VIEW) {
-            setIntent(Intent(this, MainActivity::class.java).setAction(Intent.ACTION_MAIN))
+    private fun receiveIntent(incoming: Intent, restoredUrls: List<String>? = null) {
+        val isView = incoming.action == Intent.ACTION_VIEW
+        setIntent(if (isView) Intent(this, MainActivity::class.java).setAction(Intent.ACTION_MAIN) else incoming)
+        // Android may replay the original launch intent on recreation. An empty saved queue
+        // means the previous Activity already opened it, even for a repeated URL.
+        if (restoredUrls != null) {
+            pendingViewUrls.addAll(restoredUrls)
+        } else if (isView) {
+            incoming.dataString?.takeIf { it.isNotBlank() }?.let(pendingViewUrls::addLast)
         }
-        viewModel.handleExternalIntent(action, dataStr)
+    }
+
+    private fun openPendingUrls() {
+        if (!realBridgeReady || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+        while (pendingViewUrls.isNotEmpty()) {
+            viewModel.openExternalUrl(pendingViewUrls.removeFirst())
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putStringArrayList(PENDING_VIEW_URLS, ArrayList(pendingViewUrls))
+        super.onSaveInstanceState(outState)
     }
 
     private fun toastBridgeError(message: String) {
@@ -215,16 +226,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (intent.action == Intent.ACTION_VIEW) {
-            setIntent(Intent(this, MainActivity::class.java).setAction(Intent.ACTION_MAIN))
-        } else {
-            setIntent(intent)
-        }
-        viewModel.handleExternalIntent(intent.action, intent.dataString)
+        receiveIntent(intent)
+        openPendingUrls()
     }
 
     override fun onResume() {
         super.onResume()
+        openPendingUrls()
         val snap = if (::host.isInitialized) host.currentSnapshot() else return
         updateSecureWindowFlag(snap)
     }
@@ -262,8 +270,6 @@ class MainActivity : ComponentActivity() {
                 runCatching { pc.reconcileWithOpenTabs(survivingPrivate) }
             }
         }
-        runCatching { placeholderHost?.releaseAll() }
-        placeholderHost = null
         placeholderBridgeRef?.let { pb -> runCatching { pb.close() } }
         placeholderBridgeRef = null
         if ((application as M0Application).pendingActivity === this) {

@@ -248,6 +248,7 @@ run_class "StorageAndRulesTest"
 # End-to-end address bar UI input test (simulated IME typing + Go button).
 run_class "AddressBarInputUiTest"
 run_class "SafariUiTest"
+run_class "ExternalViewIntentTest"
 
 if [ "$SUITE" = "api29" ]; then
   run_method "PrivateIsolationTest#t03_normal_privateA_sameRound_privateB_isolationMatrix"

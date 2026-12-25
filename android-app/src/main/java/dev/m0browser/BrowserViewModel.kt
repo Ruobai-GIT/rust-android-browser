@@ -95,21 +95,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
-    private var removeProfileListener: (() -> Unit)? = null
-
-    init {
-        appRef.getBrowserBridge(onReady = { created ->
-            _bridge.value = created
-            flushPendingInput()
-            _uiState.value = _uiState.value.copy(
-                snapshot = created.snapshot(),
-                privateSupported = profileController.isFeatureSupportedNow(),
-                privateStatusLabel = profileController.statusState.label,
-            )
-            removeProfileListener = profileController.addListener(profileListener)
-            refreshLibrary()
-        })
-    }
+    private val removeProfileListener = profileController.addListener(profileListener)
 
     fun attachHost(h: BrowserHost) {
         if (host === h) return
@@ -118,6 +104,9 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
             fileChooserListener?.let { old.removeListener(it) }
         }
         host = h
+        // The Activity attaches only its real host. A separate database callback could arrive
+        // after a synchronous Activity callback and lose the first external navigation.
+        _bridge.value = h.bridgeForLifecycleCheck()
         h.addListener(hostListener)
         val fcl = object : BrowserHost.FileChooserListener {
             override fun onStateChanged(snapshot: BrowserSnapshotDto, statusMessage: String?) = Unit
@@ -131,23 +120,16 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         // so UI never stays on a stale/empty snapshot while waiting for the next event.
         hostListener.onStateChanged(h.currentSnapshot(), h.lastStatusMessage)
         flushPendingInput()
+        refreshLibrary()
     }
 
     private var fileChooserListener: BrowserHost.FileChooserListener? = null
 
-    fun handleExternalIntent(action: String?, dataString: String?) {
-        val h = host ?: return
-        val b = _bridge.value ?: return
-        if (action == android.content.Intent.ACTION_VIEW && !dataString.isNullOrBlank()) {
-            capturePreview()
-            toggleLibraryPanel(false)
-            h.openExternalViewUrl(dataString)
-            return
-        }
-        val snap = b.snapshot()
-        if (snap.selectedTabId == null) {
-            h.openTab(0, selectNew = true)
-        }
+    fun openExternalUrl(url: String) {
+        val h = checkNotNull(host)
+        capturePreview()
+        toggleLibraryPanel(false)
+        h.openExternalViewUrl(url)
     }
 
     fun submitInput(text: String): String {
@@ -349,7 +331,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         previews.clear()
-        removeProfileListener?.invoke()
+        removeProfileListener()
         host?.removeListener(hostListener)
         fileChooserListener?.let { host?.removeListener(it) }
         fileChooserListener = null
