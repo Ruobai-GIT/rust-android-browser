@@ -1,9 +1,11 @@
 package dev.m0browser.test
 
+import android.view.View
 import android.view.WindowManager
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
@@ -72,16 +74,30 @@ class SafariUiTest {
         val address = rule.onNodeWithTag("address_bar")
         address.performTextClearance()
         address.performTextInput(url)
+        rule.waitForIdle()
+        address.assertTextEquals(url)
         address.performImeAction()
         awaitPage(url)
     }
 
     private fun awaitPage(url: String) {
         M0TestSupport.waitUntil("visible, committed page $url", 25_000L) {
+            // The start page hides the WebView's parent. Pump Compose frames while waiting
+            // for native navigation callbacks so AndroidView.update can reveal it.
+            rule.waitForIdle()
             M0TestSupport.runOnMainSyncReturn {
-                val tab = host.currentSnapshot().tabs.single { it.isSelected }
-                val view = host.getSelectedViewInstance()?.webView
-                tab.tabId == tabId && !tab.loading && tab.confirmedUrl == url && view?.url == url && view.isShown
+                val snapshot = host.currentSnapshot()
+                val tab = snapshot.tabs.singleOrNull { it.isSelected }
+                val view = host.getViewInstance(tabId)?.webView
+                val ready = snapshot.selectedTabId == tabId && tab?.tabId == tabId &&
+                    !tab.loading && tab.confirmedUrl == url && view?.url == url && view.isShown
+                if (!ready) throw AssertionError(
+                    "expectedTab=$tabId selected=${snapshot.selectedTabId} marked=${tab?.tabId} " +
+                        "loading=${tab?.loading} confirmed=${tab?.confirmedUrl} webUrl=${view?.url} " +
+                        "shown=${view?.isShown} attached=${view?.isAttachedToWindow} visibility=${view?.visibility} " +
+                        "parent=${(view?.parent as? View)?.visibility} status=${host.lastStatusMessage}"
+                )
+                true
             }
         }
         rule.waitForIdle()
