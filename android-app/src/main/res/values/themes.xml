@@ -2,7 +2,8 @@
 <resources>
     <color name="browser_window">#F2F2F7</color>
     <bool name="light_system_bars">true</bool>
-    <style name="Theme.RustM0Browser" parent="android:style/Theme.Material.Light.NoActionBar">
+    <style name="Theme.RustM0Browser" parent="Base.Browser" />
+    <style name="Base.Browser" parent="android:style/Theme.Material.Light.NoActionBar">
         <item name="android:windowBackground">@color/browser_window</item>
         <item name="android:statusBarColor">@color/browser_window</item>
         <item name="android:navigationBarColor">@color/browser_window</item>

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.RustM0Browser" parent="Base.Browser">
+        <item name="android:windowSplashScreenBackground">@color/browser_window</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@mipmap/ic_browser</item>
+    </style>
+</resources>
