@@ -22,31 +22,65 @@ import org.junit.runner.RunWith
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
+private fun activity() = requireNotNull(M0TestSupport.app().pendingActivity)
+
+private fun recreate() {
+    val old = M0TestSupport.runOnMainSyncReturn { activity().also { it.recreate() } }
+    M0TestSupport.waitUntil("replacement Activity resumed on the real bridge", 30_000L) {
+        M0TestSupport.runOnMainSyncReturn {
+            val next = activity()
+            old.isDestroyed && next !== old && next.lifecycle.currentState == Lifecycle.State.RESUMED &&
+                next.isRealBridgeReadyForTest()
+        }
+    }
+}
+
+// Notification controls use the Compose test clock. Launch external URLs with the real
+// Activity clock, without a test scheduler driving a WebView while it is being recreated.
 @RunWith(AndroidJUnit4::class)
-class ExternalViewIntentTest {
+class DownloadNotificationTest {
     @get:Rule val compose = createEmptyComposeRule()
 
+    @Test
+    fun downloadNotificationIsConsumedOnceEvenAfterRotation() {
+        val notice = Intent(M0TestSupport.context(), MainActivity::class.java)
+            .setAction(DownloadService.SHOW_DOWNLOADS)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        fun expectDownloads() {
+            M0TestSupport.waitUntil("downloads opened by the notification") {
+                compose.onNodeWithTag("downloads_panel").assertIsDisplayed()
+                true
+            }
+        }
+        try {
+            InstrumentationRegistry.getInstrumentation().startActivitySync(
+                Intent(notice).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TASK)
+            )
+            expectDownloads()
+            recreate()
+            expectDownloads()
+            compose.onNodeWithTag("download_done").performClick()
+            compose.onNodeWithTag("downloads_panel").assertDoesNotExist()
+            recreate()
+            compose.onNodeWithTag("address_bar").assertIsDisplayed()
+            compose.onNodeWithTag("downloads_panel").assertDoesNotExist()
+            M0TestSupport.runOnMainSync { activity().startActivity(notice) }
+            expectDownloads()
+        } finally {
+            M0TestSupport.runOnMainSync { M0TestSupport.app().pendingActivity?.finish() }
+        }
+    }
+}
+
+@RunWith(AndroidJUnit4::class)
+class ExternalViewIntentTest {
     private fun viewIntent(url: String) =
         Intent(Intent.ACTION_VIEW, Uri.parse(url), M0TestSupport.context(), MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
-    private fun activity() = requireNotNull(M0TestSupport.app().pendingActivity)
-
-    private fun recreate() {
-        val old = M0TestSupport.runOnMainSyncReturn { activity().also { it.recreate() } }
-        M0TestSupport.waitUntil("replacement Activity resumed on the real bridge", 30_000L) {
-            M0TestSupport.runOnMainSyncReturn {
-                val next = activity()
-                old.isDestroyed && next !== old && next.lifecycle.currentState == Lifecycle.State.RESUMED &&
-                    next.isRealBridgeReadyForTest()
-            }
-        }
-    }
-
     private fun awaitPage(url: String, expectedCopies: Int): BrowserSnapshotDto {
         lateinit var snap: BrowserSnapshotDto
         M0TestSupport.waitUntil("$expectedCopies external tab(s) with visible $url", 30_000L) {
-            compose.waitForIdle()
             M0TestSupport.runOnMainSyncReturn {
                 val current = activity()
                 if (!current.isRealBridgeReadyForTest() || current.lifecycle.currentState != Lifecycle.State.RESUMED) {
@@ -81,36 +115,6 @@ class ExternalViewIntentTest {
         val after = awaitPage(url, expectedCopies)
         assertEquals(before.tabIds(), after.tabIds())
         assertEquals(before.selectedTabId, after.selectedTabId)
-    }
-
-    @Test
-    fun downloadNotificationIsConsumedOnceEvenAfterRotation() {
-        val notice = Intent(M0TestSupport.context(), MainActivity::class.java)
-            .setAction(DownloadService.SHOW_DOWNLOADS)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        fun expectDownloads() {
-            M0TestSupport.waitUntil("downloads opened by the notification") {
-                compose.onNodeWithTag("downloads_panel").assertIsDisplayed()
-                true
-            }
-        }
-        try {
-            InstrumentationRegistry.getInstrumentation().startActivitySync(
-                Intent(notice).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TASK)
-            )
-            expectDownloads()
-            recreate()
-            expectDownloads()
-            compose.onNodeWithTag("download_done").performClick()
-            compose.onNodeWithTag("downloads_panel").assertDoesNotExist()
-            recreate()
-            compose.onNodeWithTag("address_bar").assertIsDisplayed()
-            compose.onNodeWithTag("downloads_panel").assertDoesNotExist()
-            M0TestSupport.runOnMainSync { activity().startActivity(notice) }
-            expectDownloads()
-        } finally {
-            M0TestSupport.runOnMainSync { M0TestSupport.app().pendingActivity?.finish() }
-        }
     }
 
     @Test

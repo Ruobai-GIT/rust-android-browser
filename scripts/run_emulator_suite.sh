@@ -411,6 +411,7 @@ else
   run_class "AppLinkTest"
   run_class "DownloadTest"
 fi
+run_class "DownloadNotificationTest"
 run_class "ExternalViewIntentTest"
 
 if [ "$SUITE" = "api29" ]; then

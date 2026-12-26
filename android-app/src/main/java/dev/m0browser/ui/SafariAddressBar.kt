@@ -26,7 +26,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
@@ -130,10 +129,8 @@ internal fun SafariAddressBar(
             // The two circles fade in place while the compact URL retains a 48 dp target.
             Box(Modifier.width((side + gap) * (1f - editing)).height(buttonHeight), contentAlignment = Alignment.CenterStart) {
                 if (visible > 0f && editing < 1f) {
-                    Box(Modifier.requiredSize(side).graphicsLayer {
-                        // The glass shadow extends beyond the circle while it recedes.
-                        compositingStrategy = CompositingStrategy.ModulateAlpha
-                        alpha = visible * (1f - editing)
+                    Box(Modifier.requiredSize(side).glassLayer {
+                        alpha = visible * (1f - editing / .7f).coerceAtLeast(0f)
                         scaleX = 1f - .34f * compression - .24f * editing
                         scaleY = scaleX
                         translationY = 9.dp.toPx() * compression
@@ -191,8 +188,7 @@ internal fun SafariAddressBar(
                 }
             }
             Spacer(Modifier.width(gap))
-            Box(Modifier.width(side).height(buttonHeight).graphicsLayer {
-                compositingStrategy = CompositingStrategy.ModulateAlpha
+            Box(Modifier.width(side).height(buttonHeight).glassLayer {
                 alpha = visible
                 scaleX = 1f - .34f * compression
                 scaleY = scaleX
@@ -212,12 +208,12 @@ internal fun SafariAddressBar(
                             onClick = { if (cancel) onDraft(null) else onTabs() }), contentAlignment = Alignment.Center) {
                         Box(Modifier.pressFeedback(press, .84f), contentAlignment = Alignment.Center) {
                             Icon(SafariIcons.Tabs, null, Modifier.size(25.dp).graphicsLayer {
-                                alpha = (1f - editing * 2f).coerceAtLeast(0f)
+                                alpha = (1f - editing / .51f).coerceAtLeast(0f)
                                 rotationZ = -30f * editing
                                 scaleX = 1f - editing * .4f; scaleY = scaleX
                             })
                             Icon(SafariIcons.Close, null, Modifier.size(21.dp).graphicsLayer {
-                                alpha = (editing * 2f - .65f).coerceIn(0f, 1f)
+                                alpha = ((editing - .34f) / .52f).coerceIn(0f, 1f)
                                 rotationZ = (1f - editing) * 45f
                             })
                         }

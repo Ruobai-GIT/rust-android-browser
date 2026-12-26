@@ -28,7 +28,6 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
@@ -200,9 +199,8 @@ internal fun SafariBrowser(
                             .navigationBarsPadding().imePadding().onSizeChanged { controlsHeight.intValue = it.height }
                             .liftToOverview(lift, draft == null && !state.showTabsPanel && !overview.isRunning && !chrome.isRunning) {
                                 model.toggleTabsPanel(true)
-                            }.graphicsLayer {
+                            }.glassLayer {
                                 val hide = SafariMotion.hideControls(progress.value)
-                                compositingStrategy = CompositingStrategy.ModulateAlpha
                                 alpha = 1f - hide
                                 translationY = 16.dp.toPx() * hide
                                 scaleX = 1f - .06f * hide

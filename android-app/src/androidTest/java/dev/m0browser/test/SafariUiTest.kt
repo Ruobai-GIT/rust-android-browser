@@ -714,11 +714,6 @@ class SafariUiTest {
     fun toolbarCollapsesOnScrollAndManualRetryRestoresAQueryPage() {
         val url = TestPages.BASE + "p9703.html?q=one"
         visit(url)
-        M0TestSupport.evalJsBlocking(host, tabId, "document.body.style.height='6000px'; window.scrollTo(0, 900)")
-        rule.waitUntil(10_000L) { rule.onAllNodesWithTag("tabs_button").fetchSemanticsNodes().isEmpty() }
-        M0TestSupport.evalJsBlocking(host, tabId, "window.scrollTo(0, 0)")
-        rule.waitUntil(10_000L) { rule.onAllNodesWithTag("tabs_button").fetchSemanticsNodes().isNotEmpty() }
-
         fun assertPaused() {
             rule.onNodeWithText("重新打开").assertIsDisplayed()
             rule.onNodeWithTag("connection_https_secure", useUnmergedTree = true).assertDoesNotExist()
@@ -732,6 +727,43 @@ class SafariUiTest {
             assertEquals(url, tab.confirmedUrl)
             assertTrue(tab.needsManualRetry)
             assertFalse(tab.hasView)
+        }
+        fun scrollAndCheck(down: Boolean): Boolean {
+            // Wait on the real viewport and controls, not a JS callback which will never
+            // arrive if the sandbox exits. Only a lost view can take the recovery path.
+            M0TestSupport.runOnMainSync {
+                host.getViewInstance(tabId)?.webView?.evaluateJavascript(
+                    if (down) "document.body.style.height='6000px'; window.scrollTo(0, 900)"
+                    else "window.scrollTo(0, 0)", null
+                )
+            }
+            rule.waitUntil(10_000L) {
+                val y = M0TestSupport.runOnMainSyncReturn { host.getViewInstance(tabId)?.webView?.scrollY }
+                y == null || ((if (down) y > 0 else y == 0) &&
+                    rule.onAllNodesWithTag("tabs_button").fetchSemanticsNodes().isEmpty() == down)
+            }
+            val y = M0TestSupport.runOnMainSyncReturn { host.getViewInstance(tabId)?.webView?.scrollY } ?: return false
+            if (down) {
+                assertTrue(y > 0)
+                rule.onNodeWithTag("tabs_button").assertDoesNotExist()
+            } else {
+                assertEquals(0, y)
+                rule.onNodeWithTag("tabs_button").assertIsDisplayed()
+            }
+            return true
+        }
+        fun scrollCycle() = scrollAndCheck(true) && scrollAndCheck(false)
+        // Some API 36 images lose the first WebView process while the page is scrolling.
+        // Exercise the same manual recovery in that case, then require a complete scroll cycle.
+        if (!scrollCycle()) {
+            val version = WebView.getCurrentWebViewPackage()?.versionName
+            assertTrue("unexpected WebView loss on API ${android.os.Build.VERSION.SDK_INT}, WebView $version",
+                android.os.Build.VERSION.SDK_INT == 36 && version == "133.0.6943.137")
+            assertPaused()
+            File(reports, "scroll-renderer-recovery.txt").writeText("WebView $version exited during scroll\n")
+            rule.onNodeWithText("重新打开").performClick()
+            awaitPage(url)
+            assertTrue("scroll cycle after a confirmed renderer exit", scrollCycle())
         }
         M0TestSupport.runOnMainSync { host.handleRendererGoneForTest(tabId) }
         assertPaused()
@@ -826,8 +858,9 @@ class SafariUiTest {
         assertEquals(bar, bounds("address_capsule"))
         frame("23-scrolled")
         val geometry = StringBuilder("phase,ms,left,width,bottom\n")
+        val sampling = captureMotion && ValueAnimator.areAnimatorsEnabled()
         fun sampleEditor(tag: String, direction: String) {
-            if (!captureMotion || !ValueAnimator.areAnimatorsEnabled()) return click(tag)
+            if (!sampling) return click(tag)
             rule.mainClock.autoAdvance = false
             try {
                 rule.onNodeWithTag(tag).performSemanticsAction(SemanticsActions.OnClick)
@@ -836,24 +869,40 @@ class SafariUiTest {
                     val ms = index * 32
                     frame(direction + "-" + ms.toString().padStart(3, '0'))
                     val pill = bounds("address_capsule")
+                    assertEquals(bar.bottom, pill.bottom, 1f)
                     geometry.appendLine("$direction,$ms,${pill.left},${pill.width},${pill.bottom}")
                 }
-            } finally { rule.mainClock.autoAdvance = true }
+            } finally {
+                rule.mainClock.autoAdvance = true
+            }
             rule.waitForIdle()
         }
-        sampleEditor("address_bar", "33-focus")
-        rule.awaitAddressControl("cancel_edit")
-        rule.onNodeWithTag("address_bar").assertIsFocused()
-        val expanded = bounds("address_capsule")
-        assertTrue(expanded.left < bar.left && expanded.width > bar.width)
-        assertTrue(expanded.top <= bar.top + 1f)
-        rule.onNodeWithTag("back").assertDoesNotExist()
-        rule.onNodeWithTag("tabs_button").assertDoesNotExist()
-        frame("24-edit-start")
-        sampleEditor("cancel_edit", "34-cancel")
-        rule.awaitAddressControl("tabs_button")
-        assertEquals(bar, bounds("address_capsule"))
-        if (captureMotion && ValueAnimator.areAnimatorsEnabled()) File(reports, "edit-geometry.csv").writeText(geometry.toString())
+        // Isolate the width transition from IME motion only while sampling. The dedicated
+        // night run above verifies the live keyboard using its actual window insets.
+        val window = rule.activity.window
+        val flag = WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
+        val setFlag = sampling && M0TestSupport.runOnMainSyncReturn { window.attributes.flags and flag == 0 }
+        try {
+            if (setFlag) {
+                M0TestSupport.runOnMainSync { window.addFlags(flag) }
+                rule.waitForIdle()
+            }
+            sampleEditor("address_bar", "33-focus")
+            rule.awaitAddressControl("cancel_edit")
+            rule.onNodeWithTag("address_bar").assertIsFocused()
+            val expanded = bounds("address_capsule")
+            assertTrue(expanded.left < bar.left && expanded.width > bar.width)
+            assertTrue(expanded.top <= bar.top + 1f)
+            rule.onNodeWithTag("back").assertDoesNotExist()
+            rule.onNodeWithTag("tabs_button").assertDoesNotExist()
+            frame("24-edit-start")
+            sampleEditor("cancel_edit", "34-cancel")
+            rule.awaitAddressControl("tabs_button")
+            assertEquals(bar, bounds("address_capsule"))
+            if (sampling) File(reports, "edit-geometry.csv").writeText(geometry.toString())
+        } finally {
+            if (setFlag) M0TestSupport.runOnMainSync { window.clearFlags(flag) }
+        }
     }
 
     @Test

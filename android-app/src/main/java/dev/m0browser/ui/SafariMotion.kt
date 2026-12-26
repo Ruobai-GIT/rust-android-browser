@@ -15,12 +15,14 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.padding
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.GraphicsLayerScope
 import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.TransformOrigin
@@ -33,6 +35,7 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.offset
 
 internal object SafariMotion {
     val settle = CubicBezierEasing(.2f, .8f, .23f, 1f)
@@ -45,6 +48,19 @@ internal object SafariMotion {
     private const val handoff = .23f
     fun hideControls(t: Float) = (t / handoff).coerceIn(0f, 1f)
     fun showOverview(t: Float) = ((t - handoff) / (1f - handoff)).coerceIn(0f, 1f)
+}
+
+/** Fade the face and its shadow together. Reserve room inside the compositing layer only,
+ * keeping the original control bounds and hit targets. Per-draw alpha exposes the shadow's
+ * interior through the translucent glass, while a tightly bounded layer cuts off its edges. */
+internal fun Modifier.glassLayer(transform: GraphicsLayerScope.() -> Unit): Modifier {
+    val outset = 16.dp
+    return layout { measurable, constraints ->
+        val pad = outset.roundToPx()
+        val extra = pad * 2
+        val layer = measurable.measure(constraints.offset(extra, extra))
+        layout(layer.width - extra, layer.height - extra) { layer.place(-pad, -pad) }
+    }.graphicsLayer(transform).padding(outset)
 }
 
 /** The visual moves inside the clickable area, so a press never shrinks the hit target. */
