@@ -242,9 +242,20 @@ run_class() {
   local log="test-results/instrument-${cls//[^A-Za-z0-9_.]/_}.log"
   echo "=== Running $cls $* ==="
   adb_cmd logcat -c || true
+  # Keep the last test name and crash messages on the host even when the emulator exits.
+  local trace_pid=''
+  if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+    "$ADB_BIN" logcat -v threadtime TestRunner:I AndroidRuntime:E libc:F DEBUG:F '*:S' \
+      > "${log%.log}-runner.txt" 2>&1 &
+    trace_pid=$!
+  fi
   set +e
   run_with_timeout 900 "$ADB_BIN" shell am instrument -w -e class "$BASE.$cls" "$@" "$PKG" 2>&1 | tee "$log"
   local rc=${PIPESTATUS[0]}
+  if [[ -n "$trace_pid" ]]; then
+    kill "$trace_pid" 2>/dev/null || true
+    wait "$trace_pid" 2>/dev/null || true
+  fi
   set -e
   if [ "$rc" -ne 0 ] || ! grep -q "OK (" "$log"; then
     echo "FAILED class $cls (exit=$rc)"
