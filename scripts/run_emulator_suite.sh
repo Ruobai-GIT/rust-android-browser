@@ -62,8 +62,23 @@ require_device_after_failure() {
   fi
 }
 
+restore_keyboard() {
+  if [[ -z "${previous_ime:-}" ]]; then return; fi
+  if [[ "$previous_ime" == null ]]; then
+    adb_cmd shell settings delete secure show_ime_with_hard_keyboard
+  else
+    adb_cmd shell settings put secure show_ime_with_hard_keyboard "$previous_ime"
+  fi
+  local restored
+  restored=$(adb_cmd shell settings get secure show_ime_with_hard_keyboard | tr -d '\r')
+  echo "restored=$restored" >> test-results/keyboard-setting.txt
+  [[ "$restored" == "$previous_ime" ]] || return 1
+  previous_ime=''
+}
+
 collect_reports() {
   if [ "${DEVICE_DISCONNECTED:-0}" = 1 ]; then return; fi
+  restore_keyboard || echo "Unable to restore keyboard setting" >&2
   echo "=== Collecting device reports ==="
   mkdir -p test-results/device-info
   run_with_timeout 30 "$ADB_BIN" logcat -d -s M0DeviceInfo:I '*:S' > test-results/m0-device-info-logcat.txt 2>/dev/null || true
@@ -380,8 +395,14 @@ if [[ "${GITHUB_ACTIONS:-}" == true && "$(tr -d '\r' < test-results/sdk.txt)" -g
 fi
 if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ "$SUITE" = "full" ]; then
   run_class "SafariUiTest" -e captureMotion true
+  # Verify the actual IME inset separately from the deterministic Compose clock samples.
+  previous_ime=$(adb_cmd shell settings get secure show_ime_with_hard_keyboard | tr -d '\r')
+  [[ "$previous_ime" =~ ^(0|1|null)$ ]]
+  echo "initial=$previous_ime" > test-results/keyboard-setting.txt
+  adb_cmd shell settings put secure show_ime_with_hard_keyboard 1
   adb_cmd shell cmd uimode night yes
   run_class "SafariUiTest#startControlsStayPinnedWhileThePageScrollsAndTheEditorExpands" -e captureMotion true -e nightPreview true
+  restore_keyboard
   adb_cmd shell cmd uimode night no
   run_class "AppLinkTest" -e captureMotion true
   run_class "DownloadTest" -e captureDownloads true

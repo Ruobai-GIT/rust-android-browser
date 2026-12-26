@@ -26,6 +26,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
@@ -130,6 +131,8 @@ internal fun SafariAddressBar(
             Box(Modifier.width((side + gap) * (1f - editing)).height(buttonHeight), contentAlignment = Alignment.CenterStart) {
                 if (visible > 0f && editing < 1f) {
                     Box(Modifier.requiredSize(side).graphicsLayer {
+                        // The glass shadow extends beyond the circle while it recedes.
+                        compositingStrategy = CompositingStrategy.ModulateAlpha
                         alpha = visible * (1f - editing)
                         scaleX = 1f - .34f * compression - .24f * editing
                         scaleY = scaleX
@@ -189,6 +192,7 @@ internal fun SafariAddressBar(
             }
             Spacer(Modifier.width(gap))
             Box(Modifier.width(side).height(buttonHeight).graphicsLayer {
+                compositingStrategy = CompositingStrategy.ModulateAlpha
                 alpha = visible
                 scaleX = 1f - .34f * compression
                 scaleY = scaleX

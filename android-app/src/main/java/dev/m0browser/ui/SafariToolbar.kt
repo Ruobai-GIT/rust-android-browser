@@ -41,6 +41,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.m0browser.BrowserUiState
 import dev.m0browser.BrowserViewModel
 import dev.m0browser.browser.NavigationSecurityPolicy
@@ -49,6 +51,7 @@ import dev.m0browser.browser.NavigationSecurityPolicy
 internal fun PageActions(state: BrowserUiState, model: BrowserViewModel, afterDismiss: (() -> Unit) -> Unit) {
     val url = state.activePage?.confirmedUrl
     val context = LocalContext.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     val colors = MaterialTheme.colorScheme
     CompositionLocalProvider(LocalContentColor provides colors.primary) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 3.dp),
@@ -62,6 +65,7 @@ internal fun PageActions(state: BrowserUiState, model: BrowserViewModel, afterDi
                     putExtra(Intent.EXTRA_TEXT, url)
                 }
                 afterDismiss {
+                    if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@afterDismiss
                     try {
                         context.startActivity(Intent.createChooser(send, "分享网页"))
                     } catch (_: ActivityNotFoundException) {

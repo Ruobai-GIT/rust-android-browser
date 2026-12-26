@@ -118,9 +118,10 @@ internal fun SafariTabOverview(
     }
     SafariTheme(privateGroup) {
         val colors = MaterialTheme.colorScheme
-        Column(Modifier.fillMaxSize().background(colors.background).safeDrawingPadding().testTag("tab_overview")
+        Column(Modifier.fillMaxSize().background(colors.background).testTag("tab_overview")
             .then(if (state.showTabsPanel && settled) Modifier else Modifier.clearAndSetSemantics { })
-            .graphicsLayer { alpha = SafariMotion.showOverview(progress.value) },
+            // Let the controls travel into the bottom inset without clipping the buttons and shadows.
+            .graphicsLayer { alpha = SafariMotion.showOverview(progress.value) }.safeDrawingPadding(),
             horizontalAlignment = Alignment.CenterHorizontally) {
             Row(Modifier.fillMaxWidth().graphicsLayer { translationY = -18.dp.toPx() * (1f - progress.value) }
                 .padding(start = 21.dp, end = 12.dp, top = 8.dp, bottom = 2.dp).heightIn(min = 48.dp),

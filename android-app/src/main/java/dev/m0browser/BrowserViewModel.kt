@@ -28,7 +28,18 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
-class DownloadOffer(val binding: ViewBindingDto, val request: DownloadRequest)
+class DownloadOffer(val binding: ViewBindingDto, val request: DownloadRequest) {
+    internal fun stillCurrent(snapshot: BrowserSnapshotDto, page: BrowserHost.ViewInstance?): Boolean {
+        if (snapshot.selectedTabId != binding.tabId) return false
+        if (page != null) return page.binding == binding && page.sessionId == request.session &&
+            (page.mode == 1) == (request.session != null)
+        // A native, uncredentialed download can still be confirmed after losing the renderer.
+        // Never carry an offer across navigation, a replacement WebView or a private session.
+        return request.session == null && snapshot.tabs.any {
+            it.tabId == binding.tabId && it.mode == 0u && it.navSeq == binding.navSeq && !it.hasView && !it.loading
+        }
+    }
+}
 
 data class ReadingEntry(val url: String, val title: String, val added: Long)
 
@@ -130,7 +141,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
                 appLink = uiState.value.appLink?.takeIf {
                     page != null && it.binding == page.binding && it.source == page.lastTopUrl && page.lastManualError == null
                 },
-                downloadOffer = uiState.value.downloadOffer?.takeIf { it.binding == page?.binding },
+                downloadOffer = uiState.value.downloadOffer?.takeIf { it.stillCurrent(snapshot, page) },
                 panel = uiState.value.panel?.takeIf { uiState.value.selectedTab == null ||
                     uiState.value.snapshot?.selectedTabId == snapshot.selectedTabId },
                 statusMessage = statusMessage,
@@ -253,9 +264,9 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun confirmDownload(offer: DownloadOffer, count: Int): Boolean {
-        val page = selectedView() ?: return false
-        if (uiState.value.downloadOffer !== offer || page.binding != offer.binding ||
-            page.sessionId != offer.request.session || (page.mode == 1) != (page.sessionId != null)) return false
+        val current = host ?: return false
+        if (uiState.value.downloadOffer !== offer ||
+            !offer.stillCurrent(current.currentSnapshot(), current.getViewInstance(offer.binding.tabId))) return false
         downloads.enqueue(offer.request, count)
         dismissDownloadOffer()
         return true

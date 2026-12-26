@@ -28,6 +28,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
@@ -47,12 +48,15 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.toSize
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import dev.m0browser.BrowserPanel
 import dev.m0browser.BrowserUiState
 import dev.m0browser.BrowserViewModel
 import dev.m0browser.browser.NavigationSecurityPolicy
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 @Composable
@@ -198,6 +202,7 @@ internal fun SafariBrowser(
                                 model.toggleTabsPanel(true)
                             }.graphicsLayer {
                                 val hide = SafariMotion.hideControls(progress.value)
+                                compositingStrategy = CompositingStrategy.ModulateAlpha
                                 alpha = 1f - hide
                                 translationY = 16.dp.toPx() * hide
                                 scaleX = 1f - .06f * hide
@@ -252,44 +257,59 @@ private fun BrowserSheet(
     val colors = MaterialTheme.colorScheme
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
-    var closing by remember { mutableStateOf(false) }
-    fun finish(action: () -> Unit = {}) {
-        if (closing) return
+    var pending by remember { mutableStateOf<(() -> Unit)?>(null) }
+    fun completeClose() {
+        val commit = pending ?: return
+        pending = null
+        commit()
+    }
+    // The Activity can lose its frame clock before hide() returns. Consume an explicit
+    // tap once, while the originating host is still attached, even on rotation.
+    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) {
+        if (pending != null) completeClose()
+        else if (sheetState.isVisible && sheetState.targetValue == SheetValue.Hidden &&
+            model.uiState.value.panel == shown && model.uiState.value.snapshot?.selectedTabId == state.snapshot?.selectedTabId) {
+            model.dismissPanel()
+        }
+    }
+    fun finish(page: BrowserPanel, action: () -> Unit = {}) {
+        if (pending != null) return
         val origin = model.uiState.value
-        if (origin.snapshot?.selectedTabId != state.snapshot?.selectedTabId || origin.panel == null) return
-        closing = true
+        if (origin.snapshot?.selectedTabId != state.snapshot?.selectedTabId || origin.panel != page) return
+        pending = {
+            val current = model.uiState.value
+            if (current.snapshot?.selectedTabId == origin.snapshot?.selectedTabId && current.panel == origin.panel) {
+                model.dismissPanel()
+                action()
+            }
+        }
         scope.launch {
             try {
                 sheetState.hide()
-                // The visible content can change in place. Never close using flags captured by the menu
-                // that first opened the sheet, or run a deferred action on a different tab.
-                val current = model.uiState.value
-                if (current.snapshot?.selectedTabId == origin.snapshot?.selectedTabId && current.panel == origin.panel) {
-                    model.dismissPanel()
-                    action()
-                } else if (current.panel != null && !sheetState.isVisible) {
-                    sheetState.show()
-                }
             } finally {
-                closing = false
+                // A gesture may interrupt Material's animation. It must not strand a hidden dialog.
+                if (scope.isActive) completeClose()
+            }
+            if (model.uiState.value.panel != null && !sheetState.isVisible) {
+                sheetState.show()
             }
         }
     }
-    ModalBottomSheet(onDismissRequest = { if (!closing) model.dismissPanel() }, sheetState = sheetState,
+    ModalBottomSheet(onDismissRequest = { if (pending == null) model.dismissPanel() }, sheetState = sheetState,
         containerColor = colors.surfaceContainer, contentColor = colors.onSurface,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)) {
         val settings = updateTransition(shown, label = "page settings")
         val moving = settings.isRunning || settings.currentState != settings.targetState
-        settings.AnimatedContent(modifier = Modifier.blockWhen(moving || closing), transitionSpec = {
+        settings.AnimatedContent(modifier = Modifier.blockWhen(moving || pending != null), transitionSpec = {
             (slideInHorizontally(tween(SafariMotion.chromeMs, easing = SafariMotion.settle)) { it / 8 } +
                 fadeIn(tween(155, delayMillis = 40))) togetherWith fadeOut(tween(95))
         }) { page ->
             when (page) {
-                BrowserPanel.Library -> SafariLibrary(state, model, { finish() }, ::finish)
-                BrowserPanel.Downloads -> DownloadPanel(state, model) { finish() }
+                BrowserPanel.Library -> SafariLibrary(state, model, { finish(page) }) { finish(page, it) }
+                BrowserPanel.Downloads -> DownloadPanel(state, model) { finish(page) }
                 BrowserPanel.Page, BrowserPanel.Start -> Column(Modifier.verticalScroll(rememberScrollState())) {
-                    if (page == BrowserPanel.Page) PageMenu(state, model, ::finish) { model.showPanel(BrowserPanel.Start) }
-                    else StartSettings(prefs) { finish() }
+                    if (page == BrowserPanel.Page) PageMenu(state, model, { finish(page, it) }) { model.showPanel(BrowserPanel.Start) }
+                    else StartSettings(prefs) { finish(page) }
                 }
             }
         }

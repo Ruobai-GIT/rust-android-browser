@@ -2,15 +2,21 @@ package dev.m0browser.test
 
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
 import androidx.lifecycle.Lifecycle
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.m0browser.MainActivity
 import dev.m0browser.browser.TestPages
 import dev.m0browser.browser.core.BrowserSnapshotDto
+import dev.m0browser.browser.download.DownloadService
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.concurrent.CountDownLatch
@@ -18,6 +24,8 @@ import java.util.concurrent.TimeUnit
 
 @RunWith(AndroidJUnit4::class)
 class ExternalViewIntentTest {
+    @get:Rule val compose = createEmptyComposeRule()
+
     private fun viewIntent(url: String) =
         Intent(Intent.ACTION_VIEW, Uri.parse(url), M0TestSupport.context(), MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -38,6 +46,7 @@ class ExternalViewIntentTest {
     private fun awaitPage(url: String, expectedCopies: Int): BrowserSnapshotDto {
         lateinit var snap: BrowserSnapshotDto
         M0TestSupport.waitUntil("$expectedCopies external tab(s) with visible $url", 30_000L) {
+            compose.waitForIdle()
             M0TestSupport.runOnMainSyncReturn {
                 val current = activity()
                 if (!current.isRealBridgeReadyForTest() || current.lifecycle.currentState != Lifecycle.State.RESUMED) {
@@ -72,6 +81,36 @@ class ExternalViewIntentTest {
         val after = awaitPage(url, expectedCopies)
         assertEquals(before.tabIds(), after.tabIds())
         assertEquals(before.selectedTabId, after.selectedTabId)
+    }
+
+    @Test
+    fun downloadNotificationIsConsumedOnceEvenAfterRotation() {
+        val notice = Intent(M0TestSupport.context(), MainActivity::class.java)
+            .setAction(DownloadService.SHOW_DOWNLOADS)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        fun expectDownloads() {
+            M0TestSupport.waitUntil("downloads opened by the notification") {
+                compose.onNodeWithTag("downloads_panel").assertIsDisplayed()
+                true
+            }
+        }
+        try {
+            InstrumentationRegistry.getInstrumentation().startActivitySync(
+                Intent(notice).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TASK)
+            )
+            expectDownloads()
+            recreate()
+            expectDownloads()
+            compose.onNodeWithTag("download_done").performClick()
+            compose.onNodeWithTag("downloads_panel").assertDoesNotExist()
+            recreate()
+            compose.onNodeWithTag("address_bar").assertIsDisplayed()
+            compose.onNodeWithTag("downloads_panel").assertDoesNotExist()
+            M0TestSupport.runOnMainSync { activity().startActivity(notice) }
+            expectDownloads()
+        } finally {
+            M0TestSupport.runOnMainSync { M0TestSupport.app().pendingActivity?.finish() }
+        }
     }
 
     @Test

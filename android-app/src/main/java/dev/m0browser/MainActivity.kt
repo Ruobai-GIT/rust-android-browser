@@ -175,17 +175,15 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun receiveIntent(incoming: Intent, restoredUrls: List<String>? = null) {
-        if (incoming.action == DownloadService.SHOW_DOWNLOADS) {
-            setIntent(Intent(this, MainActivity::class.java).setAction(Intent.ACTION_MAIN))
-            viewModel.openDownloads()
-            return
-        }
         val isView = incoming.action == Intent.ACTION_VIEW
-        setIntent(if (isView) Intent(this, MainActivity::class.java).setAction(Intent.ACTION_MAIN) else incoming)
-        // Android may replay the original launch intent on recreation. An empty saved queue
-        // means the previous Activity already opened it, even for a repeated URL.
+        val isDownloads = incoming.action == DownloadService.SHOW_DOWNLOADS
+        setIntent(if (isView || isDownloads) Intent(this, MainActivity::class.java).setAction(Intent.ACTION_MAIN) else incoming)
+        // The launch intent can be replayed on recreation. Even an empty queue means it
+        // was consumed. The retained ViewModel already knows if Downloads is still open.
         if (restoredUrls != null) {
             pendingViewUrls.addAll(restoredUrls)
+        } else if (isDownloads) {
+            viewModel.openDownloads()
         } else if (isView) {
             incoming.dataString?.takeIf { it.isNotBlank() }?.let(pendingViewUrls::addLast)
         }

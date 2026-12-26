@@ -12,6 +12,7 @@ import android.os.Looper
 import android.util.TypedValue
 import android.view.PixelCopy
 import android.view.View
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.webkit.WebView
 import androidx.compose.ui.geometry.Offset
@@ -529,6 +530,61 @@ class SafariUiTest {
     }
 
     @Test
+    fun dismissingLibraryWithASwipeDoesNotReopenItOnRotation() {
+        click("library")
+        rule.onNodeWithTag("library_sheet").assertIsDisplayed()
+        rule.mainClock.autoAdvance = false
+        try {
+            rule.onNodeWithTag("library_sheet").performTouchInput {
+                swipe(Offset(center.x, height * .025f), Offset(center.x, height * .78f), durationMillis = 260L)
+            }
+            rule.mainClock.advanceTimeBy(48)
+            rule.activityRule.scenario.recreate()
+        } finally { rule.mainClock.autoAdvance = true }
+        M0TestSupport.waitUntil("real host after library swipe") {
+            rule.activity.isRealBridgeReadyForTest() && host.currentSnapshot().selectedTabId == tabId
+        }
+        rule.waitForIdle()
+        rule.onNodeWithTag("library_sheet").assertDoesNotExist()
+        click("tabs_button")
+        rule.onNodeWithTag("tab_overview").assertIsDisplayed()
+        click("tabs_done")
+    }
+
+    @Test
+    fun confirmedPanelActionsSurviveRecreationDuringDismissal() {
+        fun tapAndRotate(tag: String) {
+            if (tag == "new_normal_button") rule.onNodeWithTag(tag).performScrollTo()
+            rule.onNodeWithTag(tag).assertIsDisplayed()
+            rule.mainClock.autoAdvance = false
+            try {
+                rule.onNodeWithTag(tag).performSemanticsAction(SemanticsActions.OnClick)
+                rule.mainClock.advanceTimeBy(48)
+                rule.activityRule.scenario.recreate()
+            } finally { rule.mainClock.autoAdvance = true }
+            M0TestSupport.waitUntil("real host after panel dismissal") {
+                rule.activity.isRealBridgeReadyForTest() && host.currentSnapshot().selectedTabId != null
+            }
+            rule.waitForIdle()
+            rule.onNodeWithTag("downloads_panel").assertDoesNotExist()
+            rule.onNodeWithTag("new_normal_button").assertDoesNotExist()
+            rule.onNodeWithTag("tabs_button").assertIsDisplayed()
+        }
+        val before = host.currentSnapshot().tabs.map { it.tabId }
+        pageAction("menu_downloads")
+        tapAndRotate("download_done")
+        assertEquals(before, host.currentSnapshot().tabs.map { it.tabId })
+        click("page_menu")
+        tapAndRotate("new_normal_button")
+        val after = host.currentSnapshot()
+        val next = requireNotNull(after.selectedTabId)
+        assertFalse(next in before)
+        assertEquals(before.size + 1, after.tabs.size)
+        assertEquals(before, after.tabs.map { it.tabId } - next)
+        rule.onNodeWithTag("start_page").assertIsDisplayed()
+    }
+
+    @Test
     fun historyAndBookmarksFollowTheDisplayedPage() {
         val first = TestPages.BASE + "p9701.html"
         val second = TestPages.BASE + "p" + System.currentTimeMillis() + ".html"
@@ -699,13 +755,40 @@ class SafariUiTest {
         if (InstrumentationRegistry.getArguments().getString("nightPreview") == "true") {
             val mode = rule.activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
             assertEquals(Configuration.UI_MODE_NIGHT_YES, mode)
+            // The API 35 runner enables the real soft keyboard for this case only. PixelCopy
+            // deliberately omits the IME window, so verify its actual edge via WindowInsets.
+            check(android.os.Build.VERSION.SDK_INT >= 30)
+            fun keyboardHeight(): Int = M0TestSupport.runOnMainSyncReturn {
+                val insets = rule.activity.window.decorView.rootWindowInsets ?: return@runOnMainSyncReturn -1
+                if (insets.isVisible(WindowInsets.Type.ime())) insets.getInsets(WindowInsets.Type.ime()).bottom else 0
+            }
+            rule.waitUntil(10_000L) { keyboardHeight() == 0 }
+            val resting = bounds("address_capsule")
+            val windowHeight = M0TestSupport.runOnMainSyncReturn { rule.activity.window.decorView.height }
+            val density = rule.activity.resources.displayMetrics.density
             frame("29-dark-start")
-            click("address_bar")
+            rule.onNodeWithTag("address_bar").performTouchInput { tap() }
+            rule.onNodeWithTag("address_bar").assertIsFocused()
+            rule.waitUntil(15_000L) { keyboardHeight() > 80 * density }
             rule.awaitAddressControl("cancel_edit")
+            val height = keyboardHeight()
+            val editor = bounds("address_capsule")
+            val gap = windowHeight - height - editor.bottom
+            assertTrue("ime=$height window=$windowHeight editor=$editor", gap in 0f..(16f * density))
+            assertTrue(editor.bottom < resting.bottom && editor.width > resting.width)
             frame("30-dark-edit")
-            click("cancel_edit")
+            rule.onNodeWithTag("cancel_edit").performTouchInput { tap() }
+            rule.waitUntil(10_000L) { keyboardHeight() == 0 }
             rule.awaitAddressControl("tabs_button")
+            val returned = bounds("address_capsule")
+            assertEquals(resting, returned)
+            File(reports, "keyboard-insets.txt").writeText(
+                "windowHeight=$windowHeight\nkeyboardHeight=$height\ngap=$gap\n" +
+                    "initialBottom=${resting.bottom}\neditorBottom=${editor.bottom}\nfinalBottom=${returned.bottom}\n"
+            )
             visit(TestPages.BASE + "p9718.html")
+            rule.waitUntil(10_000L) { keyboardHeight() == 0 }
+            rule.awaitAddressControl("tabs_button")
             M0TestSupport.evalJsBlocking(host, tabId, """
                 document.body.style='margin:0;background:#131c29;color:#e7f4ff;font-family:sans-serif';
                 document.body.innerHTML='<div style="padding:9vw 7vw;font-size:4vw">夜航日志 &nbsp; / &nbsp; 07'+
@@ -742,7 +825,23 @@ class SafariUiTest {
         assertEquals(top, bounds("start_sections"))
         assertEquals(bar, bounds("address_capsule"))
         frame("23-scrolled")
-        click("address_bar")
+        val geometry = StringBuilder("phase,ms,left,width,bottom\n")
+        fun sampleEditor(tag: String, direction: String) {
+            if (!captureMotion || !ValueAnimator.areAnimatorsEnabled()) return click(tag)
+            rule.mainClock.autoAdvance = false
+            try {
+                rule.onNodeWithTag(tag).performSemanticsAction(SemanticsActions.OnClick)
+                for (index in 1..9) {
+                    rule.mainClock.advanceTimeBy(32)
+                    val ms = index * 32
+                    frame(direction + "-" + ms.toString().padStart(3, '0'))
+                    val pill = bounds("address_capsule")
+                    geometry.appendLine("$direction,$ms,${pill.left},${pill.width},${pill.bottom}")
+                }
+            } finally { rule.mainClock.autoAdvance = true }
+            rule.waitForIdle()
+        }
+        sampleEditor("address_bar", "33-focus")
         rule.awaitAddressControl("cancel_edit")
         rule.onNodeWithTag("address_bar").assertIsFocused()
         val expanded = bounds("address_capsule")
@@ -751,9 +850,10 @@ class SafariUiTest {
         rule.onNodeWithTag("back").assertDoesNotExist()
         rule.onNodeWithTag("tabs_button").assertDoesNotExist()
         frame("24-edit-start")
-        click("cancel_edit")
+        sampleEditor("cancel_edit", "34-cancel")
         rule.awaitAddressControl("tabs_button")
         assertEquals(bar, bounds("address_capsule"))
+        if (captureMotion && ValueAnimator.areAnimatorsEnabled()) File(reports, "edit-geometry.csv").writeText(geometry.toString())
     }
 
     @Test

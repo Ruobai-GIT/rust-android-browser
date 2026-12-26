@@ -317,6 +317,36 @@ class DownloadTest {
     }
 
     @Test
+    fun normalDownloadSurvivesRendererLossOnlyUntilTheTabOrNavigationChanges() {
+        val before = manager.items.value.map { it.id }.toSet()
+        fun offerAndLoseRenderer(): String {
+            val tab = main { host.openTab(0, true) }.also(tabs::add)
+            main { host.submitAddressInput(tab, origin.url("renderer.bin")) }
+            rule.waitUntil(15_000L) { rule.onAllNodesWithTag("download_prompt").fetchSemanticsNodes().size == 1 }
+            click("download_minus")
+            main {
+                if (host.getViewInstance(tab) != null) host.handleRendererGoneForTest(tab)
+                assertNull(host.getViewInstance(tab))
+            }
+            rule.onNodeWithTag("download_count").assertIsDisplayed().assertTextEquals("3")
+            assertEquals(0, origin.probes.get())
+            assertEquals(before, manager.items.value.map { it.id }.toSet())
+            return tab
+        }
+        val first = offerAndLoseRenderer()
+        main { host.submitAddressInput(first, origin.url("login")) }
+        rule.onNodeWithTag("download_prompt").assertDoesNotExist()
+        offerAndLoseRenderer()
+        main { host.selectTab(first) }
+        rule.onNodeWithTag("download_prompt").assertDoesNotExist()
+        offerAndLoseRenderer()
+        click("download_confirm")
+        M0TestSupport.waitUntil("explicitly confirmed attachment") { manager.items.value.any { it.id !in before } }
+        val id = manager.items.value.single { it.id !in before }.id.also(created::add)
+        complete(id, 3)
+    }
+
+    @Test
     fun webViewRequiresExplicitConsentAndExposesWorkingControls() {
         val tab = main { host.openTab(0, true) }.also(tabs::add)
         fun offer(path: String) {
