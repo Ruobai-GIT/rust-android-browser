@@ -20,6 +20,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
@@ -30,6 +31,7 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.Density
@@ -68,6 +70,18 @@ internal fun Modifier.blockWhen(inactive: Boolean): Modifier = if (!inactive) th
         }
     }
 
+/** The Column measures the controls before its weighted page. During a collapse or expansion,
+ * measure Chromium at the taller viewport once and animate just the visible region. At rest,
+ * always accept the actual constraints, including large fonts, keyboard and split-screen insets. */
+internal fun Modifier.stableWebViewport(controlsHeight: IntState, resizing: Boolean): Modifier =
+    clipToBounds().layout { measurable, constraints ->
+        val compact = CompactAddressHeight.roundToPx() + 2 * AddressVerticalPadding.roundToPx()
+        val extra = if (resizing) (controlsHeight.intValue - compact).coerceAtLeast(0) else 0
+        val height = constraints.maxHeight + extra
+        val page = measurable.measure(constraints.copy(minHeight = height, maxHeight = height))
+        layout(page.width, constraints.maxHeight) { page.place(0, 0) }
+    }
+
 /** Direct tab changes have no grid anchor. Never keep a second page or animate the first launch. */
 @Composable
 internal fun Modifier.arrivingTab(id: String?, inOverview: Boolean): Modifier {
@@ -97,56 +111,60 @@ internal class OverviewSession(privateMode: Boolean) {
     val tiles = mutableStateMapOf<String, Rect>()
 }
 
-private class PageClip(val top: Float, val height: Float, val radius: Float) : Shape {
+private class PageClip(val bounds: Rect, val radius: Float) : Shape {
     override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline =
-        Outline.Rounded(RoundRect(Rect(0f, top, size.width, top + height), CornerRadius(radius)))
+        Outline.Rounded(RoundRect(bounds, CornerRadius(radius)))
 }
 
-/** Move the single live browser surface into the measured preview. The layer clips the bottom
- * instead of stretching text or resizing the WebView on every frame. Read progress at draw time. */
+/** Move the document independently of the stationary browser controls. The wallpaper shares
+ * the document's transform but extends under the bars at rest. No per-frame WebView resize. */
 internal fun Modifier.pageToTile(
     session: OverviewSession,
     tabId: String?,
     progress: State<Float>,
-    topInset: Int,
-    viewportHeight: IntState,
+    viewport: State<Rect>,
+    wallpaper: Boolean = false,
+    placeholder: Boolean = false,
 ): Modifier = graphicsLayer {
     val t = progress.value.coerceIn(0f, 1f)
-    // While the grid scrolls, its changing rectangles need not invalidate an invisible page.
+    // A parked page should not observe the positions of scrolling tiles.
     if (t == 1f) {
         alpha = 0f
         return@graphicsLayer
     }
     val tile = tabId?.let { session.tiles[it] }
-    val body = viewportHeight.intValue.toFloat()
-    if (session.adding || tile == null || tile.width <= 0f || size.width <= 0f ||
-        tile.height > body * tile.width / size.width ||
-        tile.bottom <= 0f || tile.top >= size.height) {
+    val body = viewport.value
+    if (session.adding || tile == null || tile.isEmpty || body.isEmpty ||
+        tile.height > body.height * tile.width / body.width ||
+        tile.bottom <= 0f || tile.top >= body.bottom) {
         // New tabs and off-screen cards have no visible source rectangle.
-        val scale = 1f - .055f * t
-        scaleX = scale
-        scaleY = scale
+        scaleX = 1f - .055f * t
+        scaleY = scaleX
         translationY = 36.dp.toPx() * t
         alpha = 1f - t
         clip = true
-        shape = PageClip(0f, size.height, 26.dp.toPx() * t)
+        shape = PageClip(Rect(0f, 0f, size.width, size.height), 26.dp.toPx() * t)
     } else {
-        val scale = 1f + (tile.width / size.width - 1f) * t
+        val scale = 1f + (tile.width / body.width - 1f) * t
         transformOrigin = TransformOrigin(0f, 0f)
         scaleX = scale
         scaleY = scale
-        translationX = tile.left * t
-        // Trim system padding and browser controls as they fade. The clip must touch the
-        // actual document edges early, otherwise the page stays square during most of its flight.
+        translationX = (tile.left - body.left) * t
+        translationY = (tile.top - body.top) * t
+        val height = (body.height + (tile.height - body.height) * t) / scale
         val trim = (t * 4.5f).coerceAtMost(1f)
-        val top = topInset * trim
-        translationY = tile.top * t + topInset * (1f - t) - topInset * scale
-        val height = (body + (tile.height - body) * t) / scale + (size.height - body - top) * (1f - trim)
+        val bounds = if (wallpaper) {
+            translationX += body.left * (1f - scale)
+            translationY += body.top * (1f - scale)
+            Rect(body.left * trim, body.top * trim, size.width + (body.right - size.width) * trim,
+                body.top + height + (size.height - body.bottom) * (1f - trim))
+        } else Rect(0f, 0f, size.width, height.coerceIn(0f, size.height))
         val radius = 13.dp.toPx() * (1f - (1f - t) * (1f - t) * (1f - t))
         clip = true
-        shape = PageClip(top, height.coerceIn(0f, (size.height - top).coerceAtLeast(0f)), radius / scale)
-        shadowElevation = 8.dp.toPx() * trim * (1f - t)
-        // Hand off to the small cached preview only near the end of the movement.
-        alpha = ((1f - t) / .12f).coerceIn(0f, 1f)
+        shape = PageClip(bounds, radius / scale)
+        if (!wallpaper) shadowElevation = 7.dp.toPx() * trim * (1f - t)
+        // A translucent live document over the stationary preview produces duplicate text.
+        // Only placeholders (whose cards are icons) dissolve. Web pages stay opaque to contact.
+        if (placeholder) alpha = ((1f - t) / .14f).coerceIn(0f, 1f)
     }
 }

@@ -29,9 +29,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -45,6 +48,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.unit.toSize
 import androidx.compose.ui.viewinterop.AndroidView
 import dev.m0browser.BrowserUiState
 import dev.m0browser.BrowserViewModel
@@ -98,7 +102,16 @@ internal fun SafariBrowser(
     DisposableEffect(view, threshold, url, start, state.showTabsPanel, wide) {
         if (!start && !state.showTabsPanel && !wide) {
             var anchor = view?.scrollY ?: 0
-            view?.setOnScrollChangeListener { _, _, y, _, old ->
+            var previousHeight = view?.height ?: 0
+            view?.setOnScrollChangeListener { page, _, y, _, old ->
+                val gain = page.height - previousHeight
+                previousHeight = page.height
+                // At the end of a document Chromium clamps scrollY as the viewport gets taller.
+                // Do not interpret that correction as a swipe in the opposite direction.
+                if (collapsed && gain > 0 && y > 0 && old - y in 1..(gain + 1) && !page.canScrollVertically(1)) {
+                    anchor = y
+                    return@setOnScrollChangeListener
+                }
                 if (y <= 0 || y < anchor - threshold / 2) {
                     collapsed = false
                     anchor = y
@@ -126,7 +139,8 @@ internal fun SafariBrowser(
     val parked by remember { derivedStateOf { progress.value == 1f } }
     val active = state.showTabsPanel || overview.currentState || overview.isRunning
     val session = if (active) remember { OverviewSession(privateMode) } else null
-    val viewportHeight = remember { mutableIntStateOf(0) }
+    val viewport = remember { mutableStateOf(Rect.Zero) }
+    val controlsHeight = remember { mutableIntStateOf(0) }
     val chrome = updateTransition(when {
         draft != null -> Chrome.Editing
         compact -> Chrome.Compact
@@ -136,6 +150,9 @@ internal fun SafariBrowser(
         label = "address edit") { if (it == Chrome.Editing) 1f else 0f }
     val shrink = chrome.animateFloat(transitionSpec = { tween(SafariMotion.chromeMs, easing = SafariMotion.settle) },
         label = "address collapse") { if (it == Chrome.Compact) 1f else 0f }
+    val changingControls = chrome.isRunning || chrome.currentState != chrome.targetState
+    val resizing = changingControls && chrome.currentState != Chrome.Editing && chrome.targetState != Chrome.Editing
+    val controlsReady = !changingControls && chrome.targetState == Chrome.Browsing
     val previewing = session?.privateGroup == true && state.showTabsPanel
     val wallpaper = rememberWallpaper(prefs.wallpaper, (start && !privateMode) ||
         (session != null && !session.privateGroup && state.tabs.any { it.mode == 0u && it.confirmedUrl.isEmpty() }))
@@ -151,46 +168,61 @@ internal fun SafariBrowser(
             val hidden = parked || (state.showTabsPanel && !sameGroup)
             val surface = if (session == null) Modifier else Modifier
                 .zIndex(if (hidden) -1f else 0f).blockWhen(true)
-                .pageToTile(session, tab?.tabId, progress, WindowInsets.safeDrawing.getTop(LocalDensity.current), viewportHeight)
             Box(Modifier.fillMaxSize().then(surface)) {
-                if (start && !privateMode) StartBackground(prefs.wallpaper, wallpaper, Modifier.fillMaxSize())
+                if (start && !privateMode) {
+                    val background = if (session == null) Modifier else Modifier
+                        .pageToTile(session, tab?.tabId, progress, viewport, wallpaper = true, placeholder = true)
+                    StartBackground(prefs.wallpaper, wallpaper, Modifier.fillMaxSize().then(background))
+                }
                 Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(
                     WindowInsetsSides.Horizontal + WindowInsetsSides.Top))) {
-                    if (wide) WideTabStrip(state, model)
-                    Box(Modifier.weight(1f).fillMaxWidth().onSizeChanged { viewportHeight.intValue = it.height }
-                        .arrivingTab(tab?.tabId, active), contentAlignment = Alignment.Center) {
-                        AndroidView(factory = { webContainer }, modifier = Modifier.fillMaxSize(), update = {
-                            it.importantForAccessibility = if (active || draft != null) View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-                                else View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
-                            it.visibility = if (start || restore || hidden) View.INVISIBLE else View.VISIBLE
-                        })
-                        when {
-                            restore -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text("页面已暂停", color = colors.onBackground)
-                                TextButton(onClick = model::reopen) { Text("重新打开") }
+                    if (wide) Box(Modifier.graphicsLayer { alpha = (1f - progress.value * 4f).coerceIn(0f, 1f) }) {
+                        WideTabStrip(state, model)
+                    }
+                    // The parent stays fixed, so its reported position does not follow its animated child.
+                    Box(Modifier.weight(1f).fillMaxWidth().onGloballyPositioned {
+                        viewport.value = Rect(it.positionInRoot(), it.size.toSize())
+                    }) {
+                        val flight = if (session == null) Modifier else Modifier
+                            .pageToTile(session, tab?.tabId, progress, viewport, placeholder = start || restore)
+                        Box(Modifier.fillMaxSize().then(flight).arrivingTab(tab?.tabId, active)
+                            .then(if (start && !privateMode) Modifier else Modifier.background(colors.background)),
+                            contentAlignment = Alignment.Center) {
+                            AndroidView(factory = { webContainer }, modifier = Modifier.fillMaxSize()
+                                .stableWebViewport(controlsHeight, resizing), update = {
+                                it.importantForAccessibility = if (active || draft != null) View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                                    else View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+                                it.visibility = if (start || restore || hidden) View.INVISIBLE else View.VISIBLE
+                            })
+                            when {
+                                restore -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text("页面已暂停", color = colors.onBackground)
+                                    TextButton(onClick = model::reopen) { Text("重新打开") }
+                                }
+                                start && privateMode -> Box(Modifier.verticalScroll(rememberScrollState())) {
+                                    SafariPrivatePage { model.openNewTab(true, newSessionGroup = true) }
+                                }
+                                start -> SafariStartPage(state, model, prefs) { sheet = Sheet.Start }
                             }
-                            start && privateMode -> Box(Modifier.verticalScroll(rememberScrollState())) {
-                                SafariPrivatePage { model.openNewTab(true, newSessionGroup = true) }
+                            PageFeedback(state, Modifier.align(Alignment.BottomCenter))
+                            if (page != null && !hidden) key(page, tab?.navSeq) {
+                                NavigationProgress(page.loadProgress, tab?.loading == true, state.pageError != null,
+                                    Modifier.align(Alignment.BottomCenter))
                             }
-                            start -> SafariStartPage(state, model, prefs) { sheet = Sheet.Start }
-                        }
-                        PageFeedback(state, Modifier.align(Alignment.BottomCenter))
-                        if (page != null && !hidden) key(page, tab?.navSeq) {
-                            NavigationProgress(page.loadProgress, tab?.loading == true, state.pageError != null,
-                                Modifier.align(Alignment.BottomCenter))
-                        }
-                        if (draft != null || chrome.currentState == Chrome.Editing) {
-                            Box(Modifier.fillMaxSize().graphicsLayer { alpha = edit.value }
-                                .background(colors.background.copy(.60f))
-                                .clickable(interactionSource = null, indication = null, onClickLabel = "取消编辑") { endEdit() })
+                            if (draft != null || chrome.currentState == Chrome.Editing) {
+                                Box(Modifier.fillMaxSize().graphicsLayer { alpha = edit.value }
+                                    .background(colors.background.copy(.60f))
+                                    .clickable(interactionSource = null, indication = null, onClickLabel = "取消编辑") { endEdit() })
+                            }
                         }
                     }
                     val glass = colors.surfaceContainer.copy(if (start && !privateMode) .64f else .96f)
                     Column(Modifier.fillMaxWidth().graphicsLayer {
                         alpha = (1f - progress.value * 4.5f).coerceIn(0f, 1f)
-                        translationY = 64.dp.toPx() * progress.value
+                        translationY = 33.dp.toPx() * (progress.value * 4.5f).coerceAtMost(1f)
                     }.background(Brush.verticalGradient(listOf(glass, colors.surfaceContainer.copy(.94f))))
-                        .navigationBarsPadding().imePadding().padding(top = 3.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                        .navigationBarsPadding().imePadding().padding(top = 3.dp)
+                        .onSizeChanged { controlsHeight.intValue = it.height }, horizontalAlignment = Alignment.CenterHorizontally) {
                         // A finishing IME can send one last composing update after Cancel or Go.
                         SafariAddressBar(state, draft, onDraft = { if (it == null) endEdit() else if (draft != null) draft = it },
                             onSubmit = { text ->
@@ -200,13 +232,13 @@ internal fun SafariBrowser(
                             onEdit = { draft = TextFieldValue(url, TextRange(0, url.length)) },
                             onPageMenu = { sheet = Sheet.Page }, onReload = model::reload,
                             onNew = { model.openNewTab(privateMode) }, compact = compact, onExpand = { collapsed = false },
-                            editProgress = edit, compactProgress = shrink)
-                        AnimatedVisibility(visible = !compact && draft == null,
+                            editProgress = edit, compactProgress = shrink, controlsReady = controlsReady)
+                        chrome.AnimatedVisibility(visible = { it == Chrome.Browsing },
                             enter = expandVertically(tween(SafariMotion.chromeMs, easing = SafariMotion.settle),
                                 expandFrom = Alignment.Top) + fadeIn(tween(150, delayMillis = 45)),
                             exit = shrinkVertically(tween(195, easing = SafariMotion.settle),
                                 shrinkTowards = Alignment.Top) + fadeOut(tween(100))) {
-                            Box(Modifier.blockWhen(compact || draft != null)) { SafariToolbar(state, model) }
+                            Box(Modifier.blockWhen(!controlsReady)) { SafariToolbar(state, model) }
                         }
                     }
                 }

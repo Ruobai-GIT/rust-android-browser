@@ -40,6 +40,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
@@ -58,6 +59,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.m0browser.BrowserUiState
 import dev.m0browser.browser.NavigationSecurityPolicy
+
+internal val CompactAddressHeight = 40.dp
+internal val AddressVerticalPadding = 5.dp
 
 internal fun siteName(url: String): String {
     val uri = Uri.parse(url)
@@ -79,6 +83,7 @@ internal fun SafariAddressBar(
     onExpand: () -> Unit,
     editProgress: State<Float>,
     compactProgress: State<Float>,
+    controlsReady: Boolean,
 ) {
     val tab = state.selectedTab
     val privateMode = tab?.mode == 1u
@@ -88,15 +93,18 @@ internal fun SafariAddressBar(
     val shape = RoundedCornerShape(50)
     val compression = compactProgress.value.coerceIn(0f, 1f)
     val editing = editProgress.value.coerceIn(0f, 1f)
-    val height = 50.dp - 10.dp * compression
+    val height = CompactAddressHeight + 10.dp * (1f - compression)
     val margin = 14.dp + 12.dp * compression - 4.dp * editing
-    val edge = if (editing > 0f) colors.primary.copy(alpha = .36f * editing)
-        else Color.White.copy(alpha = if (privateMode) .14f else .32f)
-    val action = Modifier.blockWhen(compact || compression > .6f)
+    val edge = lerp(Color.White.copy(alpha = if (privateMode) .14f else .32f), colors.primary.copy(.36f), editing)
+    val action = Modifier.blockWhen(!controlsReady)
         .width(48.dp * (1f - compression)).height(48.dp - 8.dp * compression)
-        .graphicsLayer { alpha = (1f - compression * 1.65f).coerceIn(0f, 1f) }
+        .graphicsLayer {
+            alpha = (1f - compression * 1.65f).coerceIn(0f, 1f) * (1f - editing)
+            scaleX = 1f - .18f * editing
+            scaleY = scaleX
+        }
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = margin, vertical = 5.dp),
+        Modifier.fillMaxWidth().padding(horizontal = margin, vertical = AddressVerticalPadding),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Row(
@@ -119,7 +127,8 @@ internal fun SafariAddressBar(
                         Text(buildAnnotatedString {
                             withStyle(SpanStyle(fontSize = 14.sp)) { append("A") }
                             append("A")
-                        }, fontSize = 20.sp, fontWeight = FontWeight.Medium, color = colors.onSurface)
+                        }, maxLines = 1, softWrap = false, fontSize = 20.sp,
+                            fontWeight = FontWeight.Medium, color = colors.onSurface)
                     }
                 }
                 Row(
@@ -221,7 +230,12 @@ private fun androidx.compose.foundation.layout.RowScope.AddressEditor(
         Modifier.size(48.dp).clip(CircleShape).testTag("address_go").safariTap { onSubmit(draft.text) },
         contentAlignment = Alignment.Center,
     ) {
-        Box(Modifier.size(34.dp).background(colors.primary, CircleShape), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(34.dp).graphicsLayer {
+            val t = editProgress.value.coerceIn(0f, 1f)
+            scaleX = .74f + .26f * t
+            scaleY = scaleX
+            alpha = .30f + .70f * t
+        }.background(colors.primary, CircleShape), contentAlignment = Alignment.Center) {
             Icon(SafariIcons.Enter, "前往", Modifier.size(21.dp), colors.onPrimary)
         }
     }

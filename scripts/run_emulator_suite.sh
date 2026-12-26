@@ -90,6 +90,9 @@ adb_cmd shell getprop ro.build.version.sdk | tee test-results/sdk.txt
 adb_cmd shell getprop ro.product.cpu.abi | tee test-results/cpu_abi.txt
 adb_cmd shell getprop ro.build.version.release | tee test-results/release.txt
 echo "PAGE_SIZE=$(adb_cmd shell getconf PAGE_SIZE | tr -d '\r')" | tee test-results/page_size.txt
+for scale in animator_duration_scale transition_animation_scale window_animation_scale; do
+  echo "$scale=$(adb_cmd shell settings get global "$scale" | tr -d '\r')"
+done | tee test-results/animation-scales.txt
 dumpsys_out="$(adb_cmd shell dumpsys package com.google.android.webview 2>/dev/null || true)"
 echo "$dumpsys_out" | grep -E "versionName|versionCode" | head -n 5 | tee test-results/webview.txt || true
 

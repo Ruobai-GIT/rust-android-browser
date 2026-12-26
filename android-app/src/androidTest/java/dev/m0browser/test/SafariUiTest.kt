@@ -1,9 +1,13 @@
 package dev.m0browser.test
 
 import android.animation.ValueAnimator
+import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.drawable.AdaptiveIconDrawable
 import android.os.Handler
 import android.os.Looper
+import android.util.TypedValue
 import android.view.PixelCopy
 import android.view.View
 import android.view.WindowManager
@@ -122,9 +126,12 @@ class SafariUiTest {
         rule.onNodeWithTag("connection_https_secure", useUnmergedTree = true).assertIsDisplayed()
     }
 
+    private val captureMotion get() = InstrumentationRegistry.getArguments().getString("captureMotion") == "true"
+    private val reports get() = File(M0TestSupport.context().getExternalFilesDir(null), "m0-reports").apply { mkdirs() }
+
     // Only enabled on a fresh GitHub emulator. Capture this app window, never the display or a private tab.
     private fun frame(name: String) {
-        if (InstrumentationRegistry.getArguments().getString("captureMotion") != "true") return
+        if (!captureMotion) return
         rule.waitForIdle()
         val window = rule.activity.window
         val ready = CountDownLatch(1)
@@ -144,10 +151,47 @@ class SafariUiTest {
         try {
             assertTrue(ready.await(8, TimeUnit.SECONDS))
             assertEquals(PixelCopy.SUCCESS, status)
-            val reports = File(M0TestSupport.context().getExternalFilesDir(null), "m0-reports").apply { mkdirs() }
             File(reports, "motion-$name.png").outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
         } finally {
             bitmap.recycle()
+        }
+    }
+
+    // PixelCopy reads one settled window frame at a time. These are animation samples, not FPS.
+    private fun sampleFlight(direction: String, frames: IntRange) {
+        if (!captureMotion || !ValueAnimator.areAnimatorsEnabled()) {
+            rule.mainClock.advanceTimeBy(frames.count() * 16L)
+            return
+        }
+        for (index in frames) {
+            rule.mainClock.advanceTimeByFrame()
+            frame(direction + "-" + (index * 16).toString().padStart(3, '0'))
+        }
+    }
+
+    @Test
+    fun launchResourcesMatchTheDayAndNightBrowser() {
+        val app = M0TestSupport.context()
+        val icon = app.applicationInfo.loadIcon(app.packageManager)
+        assertTrue("launcher must resolve the packaged adaptive icon", icon is AdaptiveIconDrawable)
+        fun color(mode: Int): Int {
+            val config = Configuration(app.resources.configuration)
+            config.uiMode = (config.uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or mode
+            val theme = app.createConfigurationContext(config).resources.newTheme()
+            theme.applyStyle(app.applicationInfo.theme, true)
+            val background = TypedValue()
+            assertTrue(theme.resolveAttribute(android.R.attr.windowBackground, background, true))
+            return background.data
+        }
+        assertEquals(0xFFF2F2F7.toInt(), color(Configuration.UI_MODE_NIGHT_NO))
+        assertEquals(0xFF090A0D.toInt(), color(Configuration.UI_MODE_NIGHT_YES))
+        if (captureMotion) {
+            val image = Bitmap.createBitmap(288, 288, Bitmap.Config.ARGB_8888)
+            try {
+                icon.setBounds(0, 0, image.width, image.height)
+                icon.draw(Canvas(image))
+                File(reports, "launcher-icon.png").outputStream().use { check(image.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+            } finally { image.recycle() }
         }
     }
 
@@ -177,19 +221,11 @@ class SafariUiTest {
         rule.mainClock.autoAdvance = false
         try {
             rule.onNodeWithTag("tabs_button").performSemanticsAction(SemanticsActions.OnClick)
-            rule.mainClock.advanceTimeBy(64)
-            frame("01b-lift")
-            rule.mainClock.advanceTimeBy(48)
+            sampleFlight("02-enter", 1..7)
             rule.waitForIdle()
             rule.onNodeWithTag("tab_overview").assertExists()
             if (ValueAnimator.areAnimatorsEnabled()) assertTrue(M0TestSupport.runOnMainSyncReturn { view.isShown })
-            frame("02-shrink")
-            rule.mainClock.advanceTimeBy(32)
-            frame("02b-shrink")
-            rule.mainClock.advanceTimeBy(48)
-            frame("03-handoff")
-            rule.mainClock.advanceTimeBy(48)
-            frame("03b-handoff")
+            sampleFlight("02-enter", 8..21)
         } finally { rule.mainClock.autoAdvance = true }
         rule.waitForIdle()
         assertFalse(M0TestSupport.runOnMainSyncReturn { view.isShown })
@@ -199,12 +235,7 @@ class SafariUiTest {
         rule.mainClock.autoAdvance = false
         try {
             rule.onNodeWithTag("tab_card_$tabId").performSemanticsAction(SemanticsActions.OnClick)
-            rule.mainClock.advanceTimeBy(64)
-            frame("04b-open")
-            rule.mainClock.advanceTimeBy(48)
-            frame("05-expand")
-            rule.mainClock.advanceTimeBy(64)
-            frame("05b-expand")
+            sampleFlight("05-return", 1..20)
         } finally { rule.mainClock.autoAdvance = true }
         awaitPage(url)
         rule.onNodeWithTag("tab_overview").assertDoesNotExist()
@@ -356,6 +387,71 @@ class SafariUiTest {
         assertFalse(host.currentSnapshot().tabs.any { it.tabId == other })
         click("tab_card_$tabId")
         awaitPage(url)
+    }
+
+    @Test
+    fun scrollingClipsThePageWithoutResizingChromiumOnEveryFrame() {
+        val url = TestPages.BASE + "p9713.html"
+        M0TestSupport.runOnMainSync { host.submitAddressInput(tabId, url, "duckduckgo") }
+        awaitPage(url)
+        val view = M0TestSupport.runOnMainSyncReturn { requireNotNull(host.getViewInstance(tabId)?.webView) }
+        val heights = mutableListOf<Int>()
+        val measure = View.OnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
+            if (bottom - top != oldBottom - oldTop) heights.add(bottom - top)
+        }
+        val normal = M0TestSupport.runOnMainSyncReturn {
+            view.addOnLayoutChangeListener(measure)
+            view.height
+        }
+        try {
+            M0TestSupport.evalJsBlocking(host, tabId, "document.body.style.height='6000px'; window.scrollTo(0, 500)")
+            rule.waitUntil(10_000L) { rule.onAllNodesWithTag("tabs_button").fetchSemanticsNodes().isEmpty() }
+            rule.waitForIdle()
+            val compact = M0TestSupport.runOnMainSyncReturn { view.height }
+            assertTrue("collapsed controls must reveal more page", compact > normal)
+            M0TestSupport.evalJsBlocking(host, tabId, "window.scrollTo(0, 0)")
+            rule.waitUntil(10_000L) { rule.onAllNodesWithTag("tabs_button").fetchSemanticsNodes().isNotEmpty() }
+            rule.waitForIdle()
+            val changes = M0TestSupport.runOnMainSyncReturn {
+                assertEquals(normal, view.height)
+                heights.toList()
+            }
+            // Allow one endpoint rounding correction per direction, including larger text.
+            assertTrue("unexpected WebView resizes: $changes", changes.size in 2..4)
+            if (captureMotion) {
+                File(reports, "viewport-heights.txt").writeText((listOf(normal) + changes).joinToString(","))
+            }
+            // A taller viewport lowers the maximum scroll offset at the bottom. It must not
+            // immediately reverse its own animation or strand the page with no toolbar.
+            M0TestSupport.evalJsBlocking(host, tabId, "window.scrollTo(0, document.body.scrollHeight)")
+            M0TestSupport.waitUntil("bottom reached with controls compact") {
+                rule.waitForIdle()
+                M0TestSupport.runOnMainSyncReturn {
+                    view.height == compact && view.scrollY > 0 && !view.canScrollVertically(1)
+                }
+            }
+            rule.onNodeWithTag("tabs_button").assertDoesNotExist()
+            M0TestSupport.runOnMainSync { heights.clear() }
+            rule.mainClock.autoAdvance = false
+            try {
+                M0TestSupport.runOnMainSync { view.scrollTo(0, 0) }
+                rule.mainClock.advanceTimeBy(80)
+                if (ValueAnimator.areAnimatorsEnabled()) rule.onNodeWithTag("tabs_button").assertDoesNotExist()
+                M0TestSupport.runOnMainSync { view.scrollTo(0, 500) }
+                rule.mainClock.advanceTimeBy(80)
+                M0TestSupport.runOnMainSync { view.scrollTo(0, 0) }
+            } finally { rule.mainClock.autoAdvance = true }
+            rule.waitForIdle()
+            rule.onNodeWithTag("tabs_button").assertIsDisplayed()
+            M0TestSupport.runOnMainSync {
+                assertEquals(normal, view.height)
+                assertEquals(0, view.scrollY)
+                assertTrue("interrupted resizes: $heights", heights.size in 1..4)
+            }
+            awaitPage(url)
+        } finally {
+            M0TestSupport.runOnMainSync { view.removeOnLayoutChangeListener(measure) }
+        }
     }
 
     @Test
