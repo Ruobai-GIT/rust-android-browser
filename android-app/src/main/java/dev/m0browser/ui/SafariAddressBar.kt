@@ -1,67 +1,53 @@
 package dev.m0browser.ui
 
+import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.Intent
 import android.net.Uri
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandHorizontally
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkHorizontally
+import android.speech.RecognizerIntent
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.State
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.m0browser.BrowserUiState
 import dev.m0browser.browser.NavigationSecurityPolicy
 
-internal val CompactAddressHeight = 40.dp
-internal val AddressVerticalPadding = 5.dp
+internal val CompactAddressHeight = 34.dp
+internal val CompactTouchHeight = 48.dp
+internal val CompactPadding = 3.dp
 
 internal fun siteName(url: String): String {
     val uri = Uri.parse(url)
@@ -70,16 +56,44 @@ internal fun siteName(url: String): String {
 }
 
 @Composable
+private fun VoiceSearch(onText: (String) -> Unit, onEdit: () -> Unit, modifier: Modifier) {
+    val context = LocalContext.current
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
+                ?.takeIf { it.isNotBlank() }?.let(onText)
+        }
+    }
+    fun keyboard() {
+        Toast.makeText(context, "语音服务不可用，请用键盘输入", Toast.LENGTH_SHORT).show()
+        onEdit()
+    }
+    GlyphButton(SafariIcons.Mic, "语音搜索", modifier.testTag("voice_search"), size = 21.dp) {
+        try {
+            launcher.launch(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1))
+        } catch (_: ActivityNotFoundException) { keyboard() }
+        catch (_: SecurityException) { keyboard() }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
 internal fun SafariAddressBar(
     state: BrowserUiState,
     draft: TextFieldValue?,
     onDraft: (TextFieldValue?) -> Unit,
     onSubmit: (String) -> Unit,
     onEdit: () -> Unit,
+    onVoice: (String) -> Unit,
     onPageMenu: () -> Unit,
-    downloads: @Composable (Modifier) -> Unit,
+    downloadAction: @Composable (Modifier, @Composable () -> Unit) -> Unit,
     onReload: () -> Unit,
     onNew: () -> Unit,
+    onTabs: () -> Unit,
+    onBack: () -> Unit,
+    start: Boolean,
     compact: Boolean,
     onExpand: () -> Unit,
     editProgress: State<Float>,
@@ -91,99 +105,115 @@ internal fun SafariAddressBar(
     val url = tab?.confirmedUrl.orEmpty()
     val loading = tab?.loading == true
     val colors = MaterialTheme.colorScheme
-    val shape = RoundedCornerShape(50)
     val compression = compactProgress.value.coerceIn(0f, 1f)
     val editing = editProgress.value.coerceIn(0f, 1f)
-    val height = CompactAddressHeight + 10.dp * (1f - compression)
-    val margin = 14.dp + 12.dp * compression - 4.dp * editing
-    val edge = lerp(Color.White.copy(alpha = if (privateMode) .14f else .32f), colors.primary.copy(.36f), editing)
-    fun slot(collapse: Float) = Modifier.blockWhen(!controlsReady)
-        .width(48.dp * (1f - collapse)).height(48.dp - 8.dp * compression)
-        .graphicsLayer {
-            // Fade the glyphs while their slots can still fit the entire icon or AA label.
-            alpha = (1f - collapse * 2.6f).coerceIn(0f, 1f) * (1f - editing)
-            scaleX = 1f - .18f * editing
-            scaleY = scaleX
-        }
-    val action = slot(compression)
-    Row(
-        Modifier.fillMaxWidth().padding(horizontal = margin, vertical = AddressVerticalPadding),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        // Give the leading shortcut its space back gradually as the trailing Cancel button enters.
-        val hideDownload = (compression + editing).coerceAtMost(1f)
-        if (hideDownload < 1f) downloads(slot(hideDownload))
-        Row(
-            Modifier.weight(1f).shadow(3.5.dp - 2.dp * compression, shape,
-                ambientColor = Color(0xFF384459), spotColor = Color(0xFF384459))
-                .clip(shape).background(colors.surface.copy(alpha = .94f))
-                .border(.7.dp + .6.dp * editing, edge, shape)
-                .heightIn(min = height),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (draft != null) {
-                AddressEditor(draft, onDraft, onSubmit, editProgress)
-            } else {
-                if (compression < 1f) {
-                    Box(
-                        action.clip(CircleShape).testTag("page_menu")
-                            .safariTap("页面设置", onPageMenu),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(buildAnnotatedString {
-                            withStyle(SpanStyle(fontSize = 14.sp)) { append("A") }
-                            append("A")
-                        }, maxLines = 1, softWrap = false, fontSize = 20.sp,
-                            fontWeight = FontWeight.Medium, color = colors.onSurface)
-                    }
-                }
-                Row(
-                    Modifier.weight(1f).heightIn(min = height)
-                        .testTag("address_bar").safariTap { if (compact) onExpand() else onEdit() }
-                        .graphicsLayer { alpha = 1f - .48f * editProgress.value }
-                        .padding(horizontal = 4.dp, vertical = 5.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (privateMode) Icon(SafariIcons.Private, "无痕浏览", Modifier.size(20.dp), colors.onSurface)
-                    when {
-                        state.pageError != null -> Icon(SafariIcons.Warning, "连接异常", Modifier.size(17.dp), colors.error)
-                        NavigationSecurityPolicy.isHttp(url) -> Icon(SafariIcons.Warning, "HTTP 明文连接，不安全",
-                            Modifier.size(17.dp).testTag("connection_http_warning"), colors.error)
-                        state.showSecureConnection -> Icon(SafariIcons.Lock, "HTTPS 加密连接",
-                            Modifier.size(15.dp).testTag("connection_https_secure"), colors.onSurfaceVariant)
-                        !privateMode && !loading && url.isBlank() -> Icon(SafariIcons.Search, null, Modifier.size(18.dp), colors.onSurfaceVariant)
-                    }
-                    Text(
-                        when {
-                            url.isNotBlank() -> siteName(url).ifBlank { url }
-                            loading -> "正在加载…"
-                            privateMode -> "无痕搜索或输入网址"
-                            else -> "搜索或输入网站名称"
-                        },
-                        color = if (url.isBlank()) colors.onSurfaceVariant else colors.onSurface,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        fontSize = (16f - 2f * compression).sp,
-                    )
-                }
-                if (compression < 1f) {
-                    if (url.isEmpty() && !loading) {
-                        GlyphButton(SafariIcons.Plus, if (privateMode) "新建无痕标签页" else "新建标签页",
-                            modifier = action, enabled = tab != null, size = 20.dp, onClick = onNew)
-                    } else {
-                        GlyphButton(SafariIcons.Reload, "重新加载", action.testTag("reload"),
-                            enabled = url.isNotEmpty() && !loading, size = 21.dp, onClick = onReload)
+    val visible = (1f - 2.25f * compression).coerceIn(0f, 1f)
+    val count = state.tabs.count { it.mode == tab?.mode }
+    val press = remember { MutableInteractionSource() }
+    BoxWithConstraints(Modifier.widthIn(max = 650.dp).fillMaxWidth().testTag("floating_bar")) {
+        val side = if (maxWidth >= 395.dp) 52.dp else 48.dp
+        val gap = if (maxWidth < 340.dp) 5.dp else 8.dp
+        val inset = if (maxWidth < 350.dp) 10.dp else (maxWidth * .075f).coerceAtMost(36.dp)
+        val margin = inset + (9.dp - inset) * editing + (maxWidth * .022f) * compression
+        val height = side + (CompactAddressHeight - side) * compression
+        val buttonHeight = side + (CompactTouchHeight - side) * compression
+        val outer = CompactPadding + 5.dp * (1f - compression)
+        val action = Modifier.width(48.dp * (1f - compression)).height(48.dp)
+            .blockWhen(!controlsReady).graphicsLayer { alpha = visible * (1f - editing) }
+        Row(Modifier.fillMaxWidth().padding(horizontal = margin, vertical = outer),
+            verticalAlignment = Alignment.CenterVertically) {
+            // The two circles fade in place while the compact URL retains a 48 dp target.
+            Box(Modifier.width((side + gap) * (1f - editing)).height(buttonHeight), contentAlignment = Alignment.CenterStart) {
+                if (visible > 0f && editing < 1f) {
+                    Box(Modifier.requiredSize(side).graphicsLayer {
+                        alpha = visible * (1f - editing)
+                        scaleX = 1f - .34f * compression - .24f * editing
+                        scaleY = scaleX
+                        translationY = 9.dp.toPx() * compression
+                    }.glass().blockWhen(!controlsReady), contentAlignment = Alignment.Center) {
+                        GlyphButton(SafariIcons.Back, "后退", Modifier.testTag("back"), state.canGoBack, 23.dp, onBack)
                     }
                 }
             }
-        }
-        AnimatedVisibility(visible = draft != null,
-            enter = expandHorizontally(tween(SafariMotion.chromeMs, easing = SafariMotion.settle),
-                expandFrom = Alignment.End) + fadeIn(tween(150)),
-            exit = shrinkHorizontally(tween(185, easing = SafariMotion.settle),
-                shrinkTowards = Alignment.End) + fadeOut(tween(95))) {
-            TextButton(enabled = draft != null, onClick = { onDraft(null) }, modifier = Modifier.testTag("cancel_edit")) {
-                Text("取消", fontSize = 16.sp)
+            val compactAction = if (compact) Modifier.testTag("address_bar").safariTap("展开地址栏", onExpand) else Modifier
+            Box(Modifier.weight(1f).heightIn(min = CompactTouchHeight).then(compactAction), contentAlignment = Alignment.Center) {
+                Row(Modifier.fillMaxWidth().glass(4.dp - 1.5.dp * compression, editing)
+                    .heightIn(min = height).testTag("address_capsule"), verticalAlignment = Alignment.CenterVertically) {
+                    if (draft != null) {
+                        AddressEditor(draft, onDraft, onSubmit, editProgress)
+                    } else {
+                        if (visible > 0f && (!start || privateMode)) {
+                            GlyphButton(SafariIcons.Page, "页面设置", action.testTag("page_menu"), size = 20.dp, onClick = onPageMenu)
+                        } else if (!start || privateMode) Spacer(Modifier.width(48.dp * (1f - compression)))
+                        val tap = if (compact) Modifier else Modifier.blockWhen(!controlsReady).testTag("address_bar").safariTap("编辑地址", onEdit)
+                        Row(Modifier.weight(1f).heightIn(min = height).then(tap)
+                            .graphicsLayer { alpha = 1f - .50f * editing }
+                            .padding(start = if (start && !privateMode) 12.dp else 2.dp, end = 2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            if (privateMode) Icon(SafariIcons.Private, "无痕浏览", Modifier.size(17.dp), colors.onSurface)
+                            when {
+                                state.pageError != null -> Icon(SafariIcons.Warning, "连接异常", Modifier.size(16.dp), colors.error)
+                                NavigationSecurityPolicy.isHttp(url) -> Icon(SafariIcons.Warning, "HTTP 明文连接，不安全",
+                                    Modifier.size(16.dp).testTag("connection_http_warning"), colors.error)
+                                state.showSecureConnection -> Icon(SafariIcons.Lock, "HTTPS 加密连接",
+                                    Modifier.size(13.dp).testTag("connection_https_secure"), colors.onSurfaceVariant)
+                                !privateMode && start -> Icon(SafariIcons.Search, null, Modifier.size(20.dp), colors.onSurface)
+                            }
+                            Text(when {
+                                url.isNotBlank() -> siteName(url).ifBlank { url }
+                                loading -> "正在加载…"
+                                privateMode -> "无痕搜索或输入网址"
+                                else -> "搜索或输入网站"
+                            }, color = if (url.isBlank()) colors.onSurfaceVariant else colors.onSurface,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = (15f - 2f * compression).sp)
+                        }
+                        when {
+                            visible == 0f -> Spacer(Modifier.width(48.dp * (1f - compression)))
+                            else -> downloadAction(action) {
+                                when {
+                                    start && !privateMode -> VoiceSearch(onVoice, onEdit, Modifier.fillMaxSize())
+                                    start -> GlyphButton(SafariIcons.Plus, "新建无痕标签页", onClick = onNew)
+                                    else -> GlyphButton(SafariIcons.Reload, "重新加载", Modifier.testTag("reload"),
+                                        enabled = url.isNotEmpty() && !loading, size = 20.dp, onClick = onReload)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.width(gap))
+            Box(Modifier.width(side).height(buttonHeight).graphicsLayer {
+                alpha = visible
+                scaleX = 1f - .34f * compression
+                scaleY = scaleX
+                translationY = 9.dp.toPx() * compression
+            }, contentAlignment = Alignment.Center) {
+                if (visible > 0f) {
+                    val cancel = draft != null
+                    val label = if (cancel) "取消编辑" else if (privateMode) "$count 个无痕标签页" else "$count 个标签页"
+                    Box(Modifier.fillMaxSize().glass().blockWhen(!cancel && !controlsReady)
+                        .then(when {
+                            cancel -> Modifier.testTag("cancel_edit")
+                            controlsReady -> Modifier.testTag("tabs_button")
+                            else -> Modifier
+                        }).semantics { contentDescription = label }
+                        .combinedClickable(interactionSource = press, indication = null, role = Role.Button,
+                            onLongClickLabel = if (cancel) null else "新建标签页", onLongClick = if (cancel) null else onNew,
+                            onClick = { if (cancel) onDraft(null) else onTabs() }), contentAlignment = Alignment.Center) {
+                        Box(Modifier.pressFeedback(press, .84f), contentAlignment = Alignment.Center) {
+                            Icon(SafariIcons.Tabs, null, Modifier.size(25.dp).graphicsLayer {
+                                alpha = (1f - editing * 2f).coerceAtLeast(0f)
+                                rotationZ = -30f * editing
+                                scaleX = 1f - editing * .4f; scaleY = scaleX
+                            })
+                            Icon(SafariIcons.Close, null, Modifier.size(21.dp).graphicsLayer {
+                                alpha = (editing * 2f - .65f).coerceIn(0f, 1f)
+                                rotationZ = (1f - editing) * 45f
+                            })
+                        }
+                    }
+                }
             }
         }
     }
@@ -207,7 +237,7 @@ private fun androidx.compose.foundation.layout.RowScope.AddressEditor(
     // action. A touch down, a late title callback or a new commit must not erase the draft.
     BasicTextField(
         value = draft, onValueChange = onDraft,
-        modifier = Modifier.weight(1f).padding(start = 17.dp).graphicsLayer {
+        modifier = Modifier.weight(1f).padding(start = 15.dp).graphicsLayer {
             alpha = .65f + .35f * editProgress.value
             translationX = 9.dp.toPx() * (1f - editProgress.value)
         }.focusRequester(requester)
@@ -219,7 +249,7 @@ private fun androidx.compose.foundation.layout.RowScope.AddressEditor(
         cursorBrush = SolidColor(colors.primary),
         decorationBox = { field ->
             Box(Modifier.heightIn(min = 48.dp), contentAlignment = Alignment.CenterStart) {
-                if (draft.text.isEmpty()) Text("搜索或输入网址", color = colors.onSurfaceVariant, maxLines = 1,
+                if (draft.text.isEmpty()) Text("搜索或输入网站名称", color = colors.onSurfaceVariant, maxLines = 1,
                     overflow = TextOverflow.Ellipsis, fontSize = 16.sp)
                 field()
             }

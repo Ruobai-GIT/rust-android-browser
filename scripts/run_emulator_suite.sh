@@ -356,6 +356,9 @@ if [[ "${GITHUB_ACTIONS:-}" == true && "$(tr -d '\r' < test-results/sdk.txt)" -g
 fi
 if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ "$SUITE" = "full" ]; then
   run_class "SafariUiTest" -e captureMotion true
+  adb_cmd shell cmd uimode night yes
+  run_class "SafariUiTest#startControlsStayPinnedWhileThePageScrollsAndTheEditorExpands" -e captureMotion true -e nightPreview true
+  adb_cmd shell cmd uimode night no
   run_class "AppLinkTest" -e captureMotion true
   run_class "DownloadTest" -e captureDownloads true
 else

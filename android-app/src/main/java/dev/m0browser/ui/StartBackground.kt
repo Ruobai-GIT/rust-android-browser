@@ -66,11 +66,14 @@ internal class StartPreferences(context: Context) {
     var frequent by mutableStateOf(prefs.getBoolean("frequent", true))
     var recent by mutableStateOf(prefs.getBoolean("recent", true))
     var suggestions by mutableStateOf(prefs.getBoolean("suggestions", true))
-    var wallpaper by mutableStateOf(prefs.getString("wallpaper", "lake") ?: "lake")
+    var wallpaper by mutableStateOf(prefs.getString("wallpaper", "plain") ?: "plain")
+    var intro by mutableStateOf(prefs.getBoolean("intro", true))
+    var privacy by mutableStateOf(prefs.getBoolean("privacy", true))
 
     fun save() {
         prefs.edit().putBoolean("favorites", favorites).putBoolean("frequent", frequent)
             .putBoolean("recent", recent).putBoolean("suggestions", suggestions)
+            .putBoolean("intro", intro).putBoolean("privacy", privacy)
             .putString("wallpaper", wallpaper).apply()
     }
 }
@@ -103,12 +106,14 @@ internal fun StartSettings(prefs: StartPreferences, onDone: () -> Unit) {
             Text("编辑起始页", fontWeight = FontWeight.Bold, fontSize = 22.sp, modifier = Modifier.weight(1f))
             TextButton(onClick = onDone) { Text("完成", fontSize = 17.sp) }
         }
-        SettingToggle("收藏夹", prefs.favorites) { prefs.favorites = it; prefs.save() }
-        AnimatedVisibility(visible = prefs.favorites,
+        SettingToggle("自定起始页提示", prefs.intro) { prefs.intro = it; prefs.save() }
+        SettingToggle("个人收藏", prefs.favorites) { prefs.favorites = it; prefs.save() }
+        AnimatedVisibility(visible = prefs.favorites, modifier = Modifier.blockWhen(!prefs.favorites),
             enter = fadeIn(tween(135)) + expandVertically(tween(200, easing = SafariMotion.settle)),
             exit = fadeOut(tween(100)) + shrinkVertically(tween(170, easing = SafariMotion.settle))) {
             SettingToggle("显示推荐网站", prefs.suggestions) { prefs.suggestions = it; prefs.save() }
         }
+        SettingToggle("隐私报告", prefs.privacy) { prefs.privacy = it; prefs.save() }
         SettingToggle("经常访问", prefs.frequent) { prefs.frequent = it; prefs.save() }
         SettingToggle("最近访问", prefs.recent) { prefs.recent = it; prefs.save() }
         Text("背景", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 16.dp))

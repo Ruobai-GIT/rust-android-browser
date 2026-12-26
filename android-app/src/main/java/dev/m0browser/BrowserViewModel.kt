@@ -26,8 +26,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 
 class DownloadOffer(val binding: ViewBindingDto, val request: DownloadRequest)
+
+data class ReadingEntry(val url: String, val title: String, val added: Long)
 
 data class BrowserUiState(
     val snapshot: BrowserSnapshotDto? = null,
@@ -37,7 +40,8 @@ data class BrowserUiState(
     val showDownloads: Boolean = false,
     val appLink: AppLinkOffer? = null,
     val downloadOffer: DownloadOffer? = null,
-    val libraryTab: String = "bookmarks", // bookmarks | history
+    val libraryTab: String = "bookmarks", // bookmarks | reading | history
+    val readingList: List<ReadingEntry> = emptyList(),
     val bookmarks: List<BookmarkDto> = emptyList(),
     val visits: List<VisitRowDto> = emptyList(),
     val privateStatusLabel: String = "",
@@ -65,7 +69,16 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     private val _bridge = MutableStateFlow<BrowserBridge?>(null)
     val bridge: StateFlow<BrowserBridge?> = _bridge
 
-    private val _uiState = MutableStateFlow(BrowserUiState())
+    // The reading queue is independent of Rust bookmarks. A single entry can be updated
+    // without rewriting the rest, and normal schema upgrades leave both collections intact.
+    private val reading = app.getSharedPreferences("reading_list", Application.MODE_PRIVATE)
+    private val _uiState = MutableStateFlow(BrowserUiState(readingList = reading.all.mapNotNull { (url, value) ->
+        if (value !is String || !NavigationSecurityPolicy.isAllowedExternalViewUri(url)) return@mapNotNull null
+        runCatching {
+            val row = JSONObject(value)
+            ReadingEntry(url, row.getString("title"), row.getLong("added"))
+        }.getOrNull()
+    }.sortedByDescending { it.added }))
     val uiState: StateFlow<BrowserUiState> = _uiState
 
     private var host: BrowserHost? = null
@@ -349,6 +362,27 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
 
     fun reload() {
         host?.reloadSelected()
+    }
+
+    fun saveForReading(expectedUrl: String) {
+        val state = uiState.value
+        val page = state.activePage ?: return
+        val url = page.confirmedUrl
+        if (page.mode != 0u || url != expectedUrl || state.readingList.any { it.url == url }) return
+        if (!NavigationSecurityPolicy.isAllowedExternalViewUri(url) || url.length > 8192) {
+            _uiState.value = state.copy(statusMessage = "此网址无法加入阅读列表")
+            return
+        }
+        val item = ReadingEntry(url, page.title.take(512), System.currentTimeMillis())
+        reading.edit().putString(url, JSONObject().put("title", item.title).put("added", item.added).toString()).apply()
+        _uiState.value = state.copy(readingList = listOf(item) + state.readingList, statusMessage = "已加入阅读列表")
+    }
+
+    fun removeFromReading(url: String) {
+        val state = uiState.value
+        if (state.selectedTab?.mode != 0u) return
+        reading.edit().remove(url).apply()
+        _uiState.value = state.copy(readingList = state.readingList.filterNot { it.url == url }, statusMessage = "已从阅读列表移除")
     }
 
     fun saveBookmark() {

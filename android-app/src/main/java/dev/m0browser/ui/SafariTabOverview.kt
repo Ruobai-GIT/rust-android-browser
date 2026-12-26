@@ -17,7 +17,9 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.graphics.Color
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -169,18 +171,21 @@ internal fun SafariTabOverview(
             }
             Row(Modifier.widthIn(max = 580.dp).fillMaxWidth().graphicsLayer {
                 translationY = 34.dp.toPx() * (1f - progress.value)
-            }.padding(horizontal = 8.dp, vertical = 9.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                CompositionLocalProvider(LocalContentColor provides colors.primary) {
+            }.padding(horizontal = 16.dp, vertical = 9.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                CompositionLocalProvider(LocalContentColor provides colors.onSurface) {
                     GlyphButton(SafariIcons.Plus, if (privateGroup) "新建无痕标签页" else "新建标签页",
-                        Modifier.testTag("overview_add"), enabled = !privateGroup || state.privateSupported, size = 26.dp) { newTab() }
+                        Modifier.glass().testTag("overview_add"), enabled = !privateGroup || state.privateSupported, size = 26.dp) { newTab() }
                 }
                 SegmentPicker(listOf("普通 (" + state.tabs.count { it.mode == 0u } + ")", "无痕"),
-                    if (privateGroup) 1 else 0, Modifier.weight(1f)) { if (canAct()) session.privateGroup = it == 1 }
-                TextButton(onClick = {
-                    if (tabs.isEmpty() || tabs.any { it.isSelected }) dismiss()
-                    else select(tabs.last().tabId)
-                }, modifier = Modifier.testTag("tabs_done")) { Text("完成", fontSize = 17.sp, fontWeight = FontWeight.SemiBold) }
+                    if (privateGroup) 1 else 0, Modifier.weight(1f).glass(3.dp)) { if (canAct()) session.privateGroup = it == 1 }
+                CompositionLocalProvider(LocalContentColor provides Color.White) {
+                    GlyphButton(SafariIcons.Check, "完成", Modifier.background(Color(0xFF1671E8), CircleShape)
+                        .testTag("tabs_done"), size = 25.dp) {
+                        if (tabs.isEmpty() || tabs.any { it.isSelected }) dismiss()
+                        else select(tabs.last().tabId)
+                    }
+                }
             }
         }
         if (confirmClose) AlertDialog(onDismissRequest = { confirmClose = false },
@@ -308,7 +313,7 @@ private fun TabCard(
                         StartBackground(prefs.wallpaper, photo, Modifier.fillMaxSize())
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             if (prefs.favorites && prefs.suggestions) {
-                                Suggested.forEach { SiteIcon(it.url, 26.dp) }
+                                Suggested.take(3).forEach { SiteIcon(it.url, 26.dp) }
                             } else Icon(SafariIcons.Search, null, tint = colors.onSurfaceVariant)
                         }
                     }

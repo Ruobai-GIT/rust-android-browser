@@ -3,15 +3,8 @@ package dev.m0browser.ui
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.widget.Toast
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
-import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -28,7 +21,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -36,7 +28,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -46,8 +37,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -57,54 +46,35 @@ import dev.m0browser.BrowserViewModel
 import dev.m0browser.browser.NavigationSecurityPolicy
 
 @Composable
-internal fun SafariToolbar(state: BrowserUiState, model: BrowserViewModel) {
-    val tab = state.selectedTab
-    val privateMode = tab?.mode == 1u
+internal fun PageActions(state: BrowserUiState, model: BrowserViewModel, afterDismiss: (() -> Unit) -> Unit) {
     val url = state.activePage?.confirmedUrl
     val context = LocalContext.current
-    val count = state.tabs.count { it.mode == tab?.mode }
     val colors = MaterialTheme.colorScheme
     CompositionLocalProvider(LocalContentColor provides colors.primary) {
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 14.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            GlyphButton(SafariIcons.Back, "后退", Modifier.testTag("back"), state.canGoBack) { model.back() }
-            GlyphButton(SafariIcons.Forward, "前进", Modifier.testTag("forward"), state.canGoForward) { model.forward() }
-            GlyphButton(SafariIcons.Share, "分享网页", Modifier.testTag("share"),
-                enabled = url != null, size = 25.dp) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 3.dp),
+            horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
+            GlyphButton(SafariIcons.Forward, "前进", Modifier.testTag("forward"), state.canGoForward) {
+                afterDismiss { model.forward() }
+            }
+            GlyphButton(SafariIcons.Share, "分享网页", Modifier.testTag("share"), enabled = url != null) {
                 val send = Intent(Intent.ACTION_SEND).apply {
                     type = "text/plain"
                     putExtra(Intent.EXTRA_TEXT, url)
                 }
-                try {
-                    context.startActivity(Intent.createChooser(send, "分享网页"))
-                } catch (_: ActivityNotFoundException) {
-                    Toast.makeText(context, "找不到可分享的应用", Toast.LENGTH_SHORT).show()
-                }
-            }
-            GlyphButton(SafariIcons.Book, "书签与历史记录", Modifier.testTag("library"), size = 26.dp) {
-                model.toggleLibraryPanel(true)
-            }
-            val interaction = remember { MutableInteractionSource() }
-            IconButton(onClick = { model.toggleTabsPanel(true) }, interactionSource = interaction, modifier = Modifier.testTag("tabs_button")
-                .semantics { contentDescription = if (privateMode) "$count 个无痕标签页" else "$count 个标签页" }) {
-                Box(Modifier.pressFeedback(interaction, .84f), contentAlignment = Alignment.Center) {
-                    Icon(SafariIcons.Tabs, null, Modifier.size(26.dp))
-                    key(privateMode) {
-                        AnimatedContent(count, modifier = Modifier.padding(start = 5.dp, top = 5.dp),
-                            transitionSpec = {
-                                val sign = if (targetState > initialState) 1 else -1
-                                (slideInVertically(tween(190, easing = SafariMotion.settle)) { sign * it } +
-                                    fadeIn(tween(120))) togetherWith
-                                    (slideOutVertically(tween(130)) { -sign * it } + fadeOut(tween(90)))
-                            }, label = "tab count") { number ->
-                            Text(if (number > 99) "99+" else number.toString(), fontWeight = FontWeight.SemiBold,
-                                fontSize = if (number > 9) 9.sp else 11.sp, lineHeight = 12.sp)
-                        }
+                afterDismiss {
+                    try {
+                        context.startActivity(Intent.createChooser(send, "分享网页"))
+                    } catch (_: ActivityNotFoundException) {
+                        Toast.makeText(context, "找不到可分享的应用", Toast.LENGTH_SHORT).show()
                     }
                 }
+            }
+            GlyphButton(SafariIcons.Book, "书签与历史记录", Modifier.testTag("menu_library")) {
+                afterDismiss { model.setLibraryTab("bookmarks"); model.toggleLibraryPanel(true) }
+            }
+            GlyphButton(SafariIcons.Reload, "重新加载", Modifier.testTag("menu_reload"),
+                enabled = state.selectedTab?.confirmedUrl?.isNotBlank() == true && state.selectedTab?.loading == false) {
+                afterDismiss { model.reload() }
             }
         }
     }
@@ -165,6 +135,7 @@ internal fun PageMenu(state: BrowserUiState, model: BrowserViewModel, afterDismi
     val colors = MaterialTheme.colorScheme
     val bookmark = state.bookmarks.firstOrNull { it.url == url }
     Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp)) {
+        PageActions(state, model, afterDismiss)
         if (url.isNotBlank()) {
             Text(siteName(url), fontSize = 20.sp, fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.padding(horizontal = 18.dp), maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -201,6 +172,12 @@ internal fun PageMenu(state: BrowserUiState, model: BrowserViewModel, afterDismi
                 }
             }
             if (!privateMode && state.pageError == null) {
+                val saved = state.readingList.any { it.url == url }
+                SheetAction(if (saved) "从阅读列表移除" else "加入阅读列表", SafariIcons.Reading,
+                    Modifier.testTag("save_reading"), enabled = state.activePage != null) {
+                    if (saved) model.removeFromReading(url) else model.saveForReading(url)
+                    afterDismiss { }
+                }
                 SheetAction(if (bookmark == null) "添加到收藏夹" else "已在收藏夹中",
                     if (bookmark == null) SafariIcons.Bookmark else SafariIcons.Check,
                     Modifier.testTag("save_bookmark"), enabled = state.activePage != null && bookmark == null) {

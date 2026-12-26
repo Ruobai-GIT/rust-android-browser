@@ -26,7 +26,8 @@ import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.click as tap
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
-import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
@@ -93,6 +94,7 @@ class SafariUiTest {
 
     private fun pageAction(tag: String) {
         click("page_menu")
+        rule.onNodeWithTag(tag).performScrollTo()
         click(tag)
     }
 
@@ -190,7 +192,7 @@ class SafariUiTest {
             return background.data
         }
         assertEquals(0xFFF2F2F7.toInt(), color(Configuration.UI_MODE_NIGHT_NO))
-        assertEquals(0xFF090A0D.toInt(), color(Configuration.UI_MODE_NIGHT_YES))
+        assertEquals(0xFF1A1A1C.toInt(), color(Configuration.UI_MODE_NIGHT_YES))
         if (captureMotion) {
             val image = Bitmap.createBitmap(288, 288, Bitmap.Config.ARGB_8888)
             try {
@@ -248,6 +250,11 @@ class SafariUiTest {
         click("cancel_edit")
         M0TestSupport.evalJsBlocking(host, tabId, "document.body.style.height='6000px'; window.scrollTo(0, 300)")
         rule.waitUntil(10_000L) { rule.onAllNodesWithTag("tabs_button").fetchSemanticsNodes().isEmpty() }
+        val touch = rule.onNodeWithTag("address_bar").fetchSemanticsNode().boundsInRoot
+        val capsule = rule.onNodeWithTag("address_capsule", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        val density = rule.activity.resources.displayMetrics.density
+        assertTrue("compact control must retain a 48dp target: $touch", touch.height >= 48f * density - 1f)
+        assertTrue("compact pill should be smaller than touch area: $capsule", capsule.height < touch.height)
         frame("08-compact")
         click("address_bar")
         rule.onNodeWithTag("tabs_button").assertIsDisplayed()
@@ -366,7 +373,7 @@ class SafariUiTest {
     fun openingOverviewInterruptsNewTabAndSwitchingGroupsBlocksHiddenCards() {
         rule.mainClock.autoAdvance = false
         try {
-            rule.onNodeWithContentDescription("新建标签页").performSemanticsAction(SemanticsActions.OnClick)
+            rule.onNodeWithTag("tabs_button").performSemanticsAction(SemanticsActions.OnLongClick)
             rule.mainClock.advanceTimeBy(64)
             assertNotEquals(tabId, host.currentSnapshot().selectedTabId)
             rule.onNodeWithTag("tabs_button").performSemanticsAction(SemanticsActions.OnClick)
@@ -514,13 +521,13 @@ class SafariUiTest {
         visit(second)
         click("back")
         awaitPage(first)
-        click("forward")
+        pageAction("forward")
         awaitPage(second)
 
         pageAction("save_bookmark")
         val bridge = M0TestSupport.app().getBrowserBridgeBlocking(timeoutMs = 10_000L)
         val item = bridge.listBookmarks(second, null, 10u).items.single { it.url == second }
-        click("library")
+        pageAction("menu_library")
         val remove = "remove_" + item.id
         rule.waitUntil(10_000L) { rule.onAllNodesWithTag(remove).fetchSemanticsNodes().isNotEmpty() }
         click(remove)
@@ -643,7 +650,11 @@ class SafariUiTest {
         fun assertPaused() {
             rule.onNodeWithText("重新打开").assertIsDisplayed()
             rule.onNodeWithTag("connection_https_secure", useUnmergedTree = true).assertDoesNotExist()
+            click("page_menu")
             rule.onNodeWithTag("share").assertIsNotEnabled()
+            rule.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.Dismiss), useUnmergedTree = true)
+                .performSemanticsAction(SemanticsActions.Dismiss)
+            rule.waitForIdle()
             val tab = host.currentSnapshot().tabs.single { it.isSelected }
             assertEquals(tabId, tab.tabId)
             assertEquals(url, tab.confirmedUrl)
@@ -664,6 +675,163 @@ class SafariUiTest {
         rule.onNodeWithText("重新打开").performClick()
         awaitPage(url)
         assertFalse(host.currentSnapshot().tabs.single { it.isSelected }.needsManualRetry)
+    }
+
+    @Test
+    fun startControlsStayPinnedWhileThePageScrollsAndTheEditorExpands() {
+        fun bounds(tag: String) = rule.onNodeWithTag(tag, useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        if (InstrumentationRegistry.getArguments().getString("nightPreview") == "true") {
+            val mode = rule.activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+            assertEquals(Configuration.UI_MODE_NIGHT_YES, mode)
+            frame("29-dark-start")
+            click("address_bar")
+            rule.awaitAddressControl("cancel_edit")
+            frame("30-dark-edit")
+            click("cancel_edit")
+            rule.awaitAddressControl("tabs_button")
+            visit(TestPages.BASE + "p9718.html")
+            M0TestSupport.evalJsBlocking(host, tabId, """
+                document.body.style='margin:0;background:#131c29;color:#e7f4ff;font-family:sans-serif';
+                document.body.innerHTML='<div style="padding:9vw 7vw;font-size:4vw">夜航日志 &nbsp; / &nbsp; 07'+
+                  '<h1 style="font-size:10vw;margin:22vw 0 5vw">海岸线</h1></div>'+
+                  '<div style="height:50vw;background:radial-gradient(circle at 73% 34%,#ecdbb1 0 6%,transparent 6.5%),linear-gradient(158deg,#2f5373 47%,#417076 47% 63%,#214658 63%)"></div>'+
+                  '<div style="padding:7vw;font-size:5vw">海风停在灯塔下</div>';
+            """.trimIndent())
+            awaitDraw(M0TestSupport.runOnMainSyncReturn { requireNotNull(host.getViewInstance(tabId)?.webView) })
+            frame("31-dark-web")
+            click("tabs_button")
+            frame("32-dark-tabs")
+            click("tabs_done")
+            return
+        }
+        val bar = bounds("address_capsule")
+        val back = bounds("back")
+        val tabs = bounds("tabs_button")
+        val top = bounds("start_sections")
+        val density = rule.activity.resources.displayMetrics.density
+        assertTrue(back.right < bar.left && tabs.left > bar.right)
+        assertTrue(kotlin.math.abs(back.center.y - bar.center.y) < 2f)
+        assertTrue(kotlin.math.abs(tabs.center.y - bar.center.y) < 2f)
+        assertTrue(bar.width > back.width * 2.4f)
+        assertTrue(back.height >= 48f * density - 1f && tabs.height >= 48f * density - 1f)
+        rule.onNodeWithTag("voice_search").assertIsDisplayed()
+        rule.onNodeWithTag("customize_start").assertIsDisplayed()
+        val favorites = rule.onAllNodesWithTag("favorite_tile").fetchSemanticsNodes()
+        assertTrue(favorites.size >= 4)
+        val firstLine = favorites.first().boundsInRoot.top
+        assertEquals(4, favorites.count { it.boundsInRoot.top == firstLine })
+        rule.onNodeWithTag("start_content").performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, 112f * density) }
+        rule.waitForIdle()
+        assertTrue(rule.onAllNodesWithTag("favorite_tile").fetchSemanticsNodes().first().boundsInRoot.top < firstLine)
+        assertEquals(top, bounds("start_sections"))
+        assertEquals(bar, bounds("address_capsule"))
+        frame("23-scrolled")
+        click("address_bar")
+        rule.awaitAddressControl("cancel_edit")
+        rule.onNodeWithTag("address_bar").assertIsFocused()
+        val expanded = bounds("address_capsule")
+        assertTrue(expanded.left < bar.left && expanded.width > bar.width)
+        assertTrue(expanded.top <= bar.top + 1f)
+        rule.onNodeWithTag("back").assertDoesNotExist()
+        rule.onNodeWithTag("tabs_button").assertDoesNotExist()
+        frame("24-edit-start")
+        click("cancel_edit")
+        rule.awaitAddressControl("tabs_button")
+        assertEquals(bar, bounds("address_capsule"))
+    }
+
+    @Test
+    fun shortAddressDragReboundsAndUpwardSwipeKeepsTheLiveTab() {
+        val url = TestPages.BASE + "p9716.html"
+        visit(url)
+        rule.awaitAddressControl("tabs_button")
+        val view = M0TestSupport.runOnMainSyncReturn { requireNotNull(host.getViewInstance(tabId)?.webView) }
+        val origin = rule.onNodeWithTag("address_bar").fetchSemanticsNode().boundsInRoot.center
+        val density = rule.activity.resources.displayMetrics.density
+        rule.onRoot().performTouchInput { swipe(origin, origin - Offset(0f, 40f * density), durationMillis = 500L) }
+        rule.waitForIdle()
+        rule.onNodeWithTag("tab_overview").assertDoesNotExist()
+        rule.onNodeWithTag("address_go").assertDoesNotExist()
+        assertEquals(origin, rule.onNodeWithTag("address_bar").fetchSemanticsNode().boundsInRoot.center)
+        rule.onRoot().performTouchInput {
+            down(origin)
+            moveTo(origin - Offset(0f, 31f * density), 80L)
+            moveTo(origin - Offset(0f, 121f * density), 150L)
+        }
+        rule.waitForIdle()
+        try {
+            rule.onNodeWithTag("tab_overview").assertExists()
+            assertTrue(M0TestSupport.runOnMainSyncReturn { view.isShown })
+            frame("25-lifting")
+        } finally { rule.onRoot().performTouchInput { up() } }
+        rule.waitForIdle()
+        rule.onNodeWithTag("tab_card_$tabId").assertIsDisplayed()
+        assertFalse(M0TestSupport.runOnMainSyncReturn { view.isShown })
+        frame("26-lifted")
+        click("tabs_done")
+        awaitPage(url)
+        assertTrue(M0TestSupport.runOnMainSyncReturn { host.getViewInstance(tabId)?.webView === view })
+    }
+
+    @Test
+    fun readingQueueSurvivesRecreationWithoutChangingFavorites() {
+        val url = TestPages.BASE + "p9717.html"
+        click("history")
+        rule.onNodeWithText("历史记录").assertIsSelected()
+        rule.onNodeWithText("完成").performClick()
+        rule.waitForIdle()
+        val bridge = M0TestSupport.app().getBrowserBridgeBlocking(timeoutMs = 10_000L)
+        val before = bridge.listBookmarks("", null, 100u).items.map { it.id }
+        visit(url)
+        pageAction("save_reading")
+        val store = M0TestSupport.context().getSharedPreferences("reading_list", android.content.Context.MODE_PRIVATE)
+        val saved = org.json.JSONObject(requireNotNull(store.getString(url, null)))
+        assertTrue(saved.getLong("added") > 0L)
+        assertEquals(host.currentSnapshot().tabs.single { it.isSelected }.title.take(512), saved.getString("title"))
+        assertEquals(before, bridge.listBookmarks("", null, 100u).items.map { it.id })
+        pageAction("new_normal_button")
+        val fresh = host.currentSnapshot().selectedTabId
+        rule.activityRule.scenario.recreate()
+        M0TestSupport.waitUntil("normal tab reattached") {
+            rule.activity.isRealBridgeReadyForTest() && host.currentSnapshot().selectedTabId == fresh
+        }
+        click("reading")
+        rule.onNodeWithText("阅读列表").assertIsSelected()
+        rule.onNodeWithTag("reading_row").assertIsDisplayed()
+        frame("27-reading")
+        click("remove_reading")
+        assertFalse(store.contains(url))
+        rule.onNodeWithTag("reading_row").assertDoesNotExist()
+        rule.onNodeWithText("完成").performClick()
+        rule.waitForIdle()
+        click("reading")
+        rule.onNodeWithTag("reading_row").assertDoesNotExist()
+        rule.onNodeWithText("完成").performClick()
+        assertEquals(before, bridge.listBookmarks("", null, 100u).items.map { it.id })
+    }
+
+    @Test
+    fun startCardCanBeClosedAndRestoredInSettings() {
+        click("customize_start")
+        rule.onNodeWithText("自定起始页提示").assertIsDisplayed()
+        rule.onNodeWithText("完成").performClick()
+        rule.waitForIdle()
+        click("dismiss_intro")
+        rule.onNodeWithTag("start_intro").assertDoesNotExist()
+        try {
+            rule.activityRule.scenario.recreate()
+            M0TestSupport.waitUntil("start after dismissing card") {
+                rule.activity.isRealBridgeReadyForTest() && host.currentSnapshot().selectedTabId == tabId
+            }
+            rule.onNodeWithTag("start_intro").assertDoesNotExist()
+            frame("28-personalized")
+        } finally {
+            pageAction("menu_edit_start")
+            rule.onNodeWithText("自定起始页提示").performClick()
+            rule.onNodeWithText("完成").performClick()
+            rule.waitForIdle()
+        }
+        rule.onNodeWithTag("customize_start").assertIsDisplayed()
     }
 
     @Test
@@ -699,6 +867,14 @@ class SafariUiTest {
         assertNotEquals(first, second)
         val previous = requireNotNull(host.currentSnapshot().selectedTabId)
         visit(TestPages.BASE + "p9705.html", previous)
+        click("page_menu")
+        rule.onNodeWithTag("save_reading").assertDoesNotExist()
+        click("menu_library")
+        rule.onNodeWithText("阅读列表").performClick().assertIsSelected()
+        rule.onNodeWithTag("remove_reading").assertDoesNotExist()
+        rule.onNodeWithText("加入阅读列表").assertDoesNotExist()
+        rule.onNodeWithText("完成").performClick()
+        rule.waitForIdle()
         M0TestSupport.runOnMainSync { host.handleRendererGoneForTest(previous) }
         rule.onNodeWithText("重新打开").assertIsDisplayed()
         assertTrue(secure())

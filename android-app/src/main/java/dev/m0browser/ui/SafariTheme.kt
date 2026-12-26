@@ -4,6 +4,11 @@ import android.app.Activity
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.unit.Dp
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -49,12 +54,26 @@ private val Day = lightColorScheme(
 
 private val Night = darkColorScheme(
     primary = Color(0xFF65B5FF), onPrimary = Color(0xFF071522),
-    background = Color(0xFF090A0D), onBackground = Color(0xFFF4F4F8),
-    surface = Color(0xFF26272C), onSurface = Color(0xFFF4F4F8),
+    background = Color(0xFF1A1A1C), onBackground = Color(0xFFF4F4F8),
+    surface = Color(0xFF28282A), onSurface = Color(0xFFF4F4F8),
     surfaceVariant = Color(0xFF383A40), onSurfaceVariant = Color(0xFFC2C3CC),
     surfaceContainer = Color(0xFF1C1D21), outlineVariant = Color(0xFF464850),
     error = Color(0xFFFF8984), errorContainer = Color(0xFF471E23), onErrorContainer = Color(0xFFFFB7B3),
 )
+
+/** Separate translucent surfaces keep the page visible between the controls. */
+@Composable
+internal fun Modifier.glass(elevation: Dp = 4.dp, focus: Float = 0f): Modifier {
+    val colors = MaterialTheme.colorScheme
+    val dark = colors.background.luminance() < .4f
+    val fill = if (dark) listOf(Color(0xE246464A), Color(0xE536363A))
+        else listOf(Color(0xF7FFFFFF), Color(0xEBF9FAFE))
+    val edge = if (dark) listOf(Color.White.copy(.21f), Color.White.copy(.035f), Color.White.copy(.10f))
+        else listOf(Color.White, Color.White.copy(.45f), Color(0x22131827))
+    val outline = if (focus > 0f) edge.map { androidx.compose.ui.graphics.lerp(it, colors.primary.copy(.54f), focus) } else edge
+    return shadow(elevation, CircleShape, clip = false, ambientColor = Color(0xFF202331), spotColor = Color(0xFF202331))
+        .clip(CircleShape).background(Brush.verticalGradient(fill)).border(.65.dp + .5.dp * focus, Brush.verticalGradient(outline), CircleShape)
+}
 
 @Composable
 internal fun SafariSystemBars(privateMode: Boolean) {

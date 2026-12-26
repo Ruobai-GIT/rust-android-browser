@@ -340,6 +340,7 @@ class DownloadTest {
         val id = manager.items.value.single { it.id !in before }.id.also(created::add)
         partial(id)
         click("download_shortcut")
+        rule.onNodeWithTag("download_pause").assertIsDisplayed()
         capture("downloads_panel", "02-progress")
         click("download_pause")
         await(id, Paused)

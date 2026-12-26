@@ -12,6 +12,7 @@ import androidx.compose.animation.*
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.updateTransition
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -75,7 +76,7 @@ private fun visibleDownloads(state: BrowserUiState, model: BrowserViewModel): Li
 }
 
 @Composable
-internal fun DownloadShortcut(state: BrowserUiState, model: BrowserViewModel, modifier: Modifier) {
+internal fun DownloadShortcut(state: BrowserUiState, model: BrowserViewModel, modifier: Modifier, fallback: @Composable () -> Unit) {
     val rows = visibleDownloads(state, model)
     val active = rows.firstOrNull { it.active } ?: rows.firstOrNull { it.state != Completed }
     val colors = MaterialTheme.colorScheme
@@ -83,10 +84,14 @@ internal fun DownloadShortcut(state: BrowserUiState, model: BrowserViewModel, mo
         tween(260, easing = SafariMotion.settle), label = "download progress")
     val tint by animateColorAsState(if (active?.state == Failed) colors.error else colors.primary,
         tween(150), label = "download status")
-    AnimatedVisibility(rows.isNotEmpty(),
-        enter = expandHorizontally(tween(SafariMotion.chromeMs, easing = SafariMotion.settle)) + fadeIn(tween(140, 45)),
-        exit = shrinkHorizontally(tween(185, easing = SafariMotion.settle)) + fadeOut(tween(90))) {
-        Box(modifier.blockWhen(rows.isEmpty()).clip(CircleShape).testTag("download_shortcut").semantics { contentDescription = "下载项目" }
+    val action = updateTransition(rows.isNotEmpty(), label = "address action")
+    val switching = action.isRunning || action.currentState != action.targetState
+    action.AnimatedContent(modifier = modifier.blockWhen(switching), transitionSpec = {
+        (fadeIn(tween(140, 45)) + scaleIn(tween(200, easing = SafariMotion.settle), initialScale = .72f)) togetherWith
+            (fadeOut(tween(85)) + scaleOut(tween(125), targetScale = .8f))
+    }) { show ->
+        if (!show) Box(Modifier.fillMaxSize().blockWhen(rows.isNotEmpty()), contentAlignment = Alignment.Center) { fallback() }
+        else Box(Modifier.fillMaxSize().blockWhen(rows.isEmpty()).clip(CircleShape).testTag("download_shortcut").semantics { contentDescription = "下载项目" }
             .safariTap(onClick = model::openDownloads), contentAlignment = Alignment.Center) {
             Canvas(Modifier.size(24.dp)) {
                 val stroke = Stroke(2.dp.toPx(), cap = StrokeCap.Round)

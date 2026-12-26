@@ -1,6 +1,15 @@
 package dev.m0browser.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -43,7 +52,6 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -58,14 +66,18 @@ import dev.m0browser.BrowserViewModel
 internal data class Site(val title: String, val url: String)
 
 internal val Suggested = listOf(
-    Site("Google", "https://www.google.com/"), Site("百度", "https://www.baidu.com/"), Site("GitHub", "https://github.com/"),
+    Site("Apple", "https://www.apple.com/"), Site("iCloud", "https://www.icloud.com/"),
+    Site("百度", "https://www.baidu.com/"), Site("搜狗", "https://www.sogou.com/"),
+    Site("Google", "https://www.google.com/"), Site("Bing", "https://www.bing.com/"),
+    Site("GitHub", "https://github.com/"), Site("新浪网", "https://www.sina.com.cn/"),
 )
 
 @Composable
-internal fun SafariStartPage(state: BrowserUiState, model: BrowserViewModel, prefs: StartPreferences, edit: () -> Unit) {
+internal fun SafariStartPage(state: BrowserUiState, model: BrowserViewModel, prefs: StartPreferences,
+    onMenu: () -> Unit, edit: () -> Unit) {
     val favorites = remember(state.bookmarks, prefs.suggestions) {
         val pinned = state.bookmarks.map { Site(it.title.ifBlank { siteName(it.url) }, it.url) }
-        (pinned + if (prefs.suggestions) Suggested else emptyList()).distinctBy { it.url }.take(11)
+        (pinned + if (prefs.suggestions) Suggested else emptyList()).distinctBy { it.url }.take(if (pinned.size > 8) 12 else 8)
     }
     val frequent = remember(state.visits) {
         state.visits.groupBy { siteName(it.url) }.values.filter { it.size >= 2 }
@@ -74,46 +86,63 @@ internal fun SafariStartPage(state: BrowserUiState, model: BrowserViewModel, pre
     val recent = remember(state.visits) { state.visits.distinctBy { it.url }.take(5) }
     var editingFavorite by remember { mutableStateOf(false) }
     val colors = MaterialTheme.colorScheme
+    val scroll = rememberLazyListState()
+    fun openSection(name: String) {
+        model.setLibraryTab(name)
+        model.toggleLibraryPanel(true)
+    }
     BoxWithConstraints(Modifier.fillMaxSize().testTag("start_page"), contentAlignment = Alignment.TopCenter) {
-        val columns = when {
-            maxWidth >= 620.dp -> 6
-            maxWidth < 335.dp -> 3
-            else -> 4
-        }
-        // Keep the first row anchored when the IME eats into the available content height.
-        val top = if (LocalConfiguration.current.screenHeightDp < 560) 8.dp else 46.dp
-        LazyColumn(Modifier.widthIn(max = 684.dp).fillMaxSize().padding(horizontal = 19.dp),
-            horizontalAlignment = Alignment.CenterHorizontally) {
-            item { Spacer(Modifier.height(top)) }
+        val columns = if (maxWidth < 295.dp) 3 else 4
+        val margin = (maxWidth * .043f).coerceIn(12.dp, 22.dp)
+        val tileSize = (((maxWidth - margin * 2) / columns) * .805f).coerceIn(48.dp, 80.dp)
+        val width = Modifier.widthIn(max = 568.dp).fillMaxWidth().padding(horizontal = margin)
+        LazyColumn(width.fillMaxSize().testTag("start_content"), state = scroll,
+            contentPadding = PaddingValues(top = 73.dp, bottom = 78.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            item(key = "intro") {
+                AnimatedVisibility(prefs.intro, modifier = Modifier.blockWhen(!prefs.intro), exit = fadeOut(tween(115)) +
+                    shrinkVertically(tween(240, easing = SafariMotion.settle), shrinkTowards = Alignment.Top)) {
+                    StartIntroduction(edit) { prefs.intro = false; prefs.save() }
+                }
+            }
             if (prefs.favorites) {
-                item {
-                    SectionTitle("收藏夹")
-                    val tiles = favorites + listOf(null)
-                    tiles.chunked(columns).forEach { row ->
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                            row.forEach { site ->
-                                Column(
-                                    Modifier.weight(1f).clip(RoundedCornerShape(16.dp))
-                                        .then(if (site == null) Modifier.testTag("add_favorite") else Modifier).safariTap {
-                                        if (site == null) editingFavorite = true else model.submitInput(site.url)
-                                    }.padding(vertical = 7.dp, horizontal = 2.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                ) {
-                                    if (site == null) {
-                                        Box(Modifier.size(58.dp).background(colors.surface.copy(.68f), RoundedCornerShape(16.dp)),
-                                            contentAlignment = Alignment.Center) {
-                                            Icon(SafariIcons.Plus, null, Modifier.size(26.dp), colors.primary)
-                                        }
-                                    } else {
-                                        SiteIcon(site.url, 58.dp)
-                                    }
-                                    Text(site?.title ?: "添加", color = colors.onBackground, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.padding(top = 7.dp), fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                                }
-                            }
-                            repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
+                item(key = "favorites") {
+                    Row(Modifier.fillMaxWidth().padding(top = if (prefs.intro) 19.dp else 0.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Text("个人收藏", fontWeight = FontWeight.Bold, fontSize = 20.sp,
+                            modifier = Modifier.weight(1f), color = colors.onBackground)
+                        GlyphButton(SafariIcons.Plus, "添加个人收藏", Modifier.testTag("add_favorite"), size = 18.dp) {
+                            editingFavorite = true
                         }
                     }
+                    if (favorites.isEmpty()) {
+                        Text("轻点加号添加常用网站", color = colors.onSurfaceVariant, fontSize = 15.sp,
+                            modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp))
+                    }
+                    favorites.chunked(columns).forEach { row ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            row.forEach { site ->
+                                Column(Modifier.width(tileSize).clip(RoundedCornerShape(16.dp)).testTag("favorite_tile")
+                                    .safariTap { model.submitInput(site.url) }.padding(bottom = 12.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally) {
+                                    SiteIcon(site.url, tileSize)
+                                    Text(site.title, color = colors.onBackground, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(top = 6.dp), fontSize = 13.sp, lineHeight = 18.sp,
+                                        fontWeight = FontWeight.Medium)
+                                }
+                            }
+                            repeat(columns - row.size) { Spacer(Modifier.width(tileSize)) }
+                        }
+                    }
+                }
+            }
+            if (prefs.privacy) item(key = "privacy") {
+                SectionTitle("隐私报告")
+                Row(Modifier.fillMaxWidth().background(colors.surface.copy(.96f), RoundedCornerShape(20.dp))
+                    .padding(horizontal = 18.dp, vertical = 16.dp), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                    Icon(SafariIcons.Shield, null, Modifier.size(23.dp), colors.onSurface)
+                    Text("网页无法直接读取本机文件。HTTPS 页面会阻止加载不安全的 HTTP 内容。",
+                        color = colors.onSurface, fontSize = 15.sp, lineHeight = 21.sp)
                 }
             }
             if (prefs.frequent && frequent.isNotEmpty()) {
@@ -160,15 +189,36 @@ internal fun SafariStartPage(state: BrowserUiState, model: BrowserViewModel, pre
                     }
                 }
             }
+            item { Spacer(Modifier.navigationBarsPadding()) }
+        }
+        // Keep the picker stationary while content moves underneath it.
+        Row(width.padding(top = 6.dp).glass(3.dp).testTag("start_sections"),
+            verticalAlignment = Alignment.CenterVertically) {
+            StartAction(SafariIcons.Grid, "起始页菜单", "page_menu", true, onMenu)
+            StartAction(SafariIcons.Book, "书签", "library", false) { openSection("bookmarks") }
+            StartAction(SafariIcons.Reading, "阅读列表", "reading", false) { openSection("reading") }
+            StartAction(SafariIcons.History, "历史记录", "history", false) { openSection("history") }
         }
     }
     if (editingFavorite) AddFavoriteDialog(model, onDismiss = { editingFavorite = false })
 }
 
 @Composable
+private fun androidx.compose.foundation.layout.RowScope.StartAction(
+    icon: ImageVector, name: String, tag: String, selected: Boolean, onClick: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Box(Modifier.weight(1f).height(48.dp).testTag(tag).safariTap(onClick = onClick)
+        .padding(4.dp).then(if (selected) Modifier.background(colors.background, CircleShape) else Modifier),
+        contentAlignment = Alignment.Center) {
+        Icon(icon, name, Modifier.size(if (icon == SafariIcons.Reading) 26.dp else 20.dp), colors.onSurface)
+    }
+}
+
+@Composable
 private fun SectionTitle(title: String) {
-    Text(title, fontWeight = FontWeight.Bold, fontSize = 23.sp, color = MaterialTheme.colorScheme.onBackground,
-        modifier = Modifier.fillMaxWidth().padding(start = 4.dp, top = 18.dp, bottom = 11.dp))
+    Text(title, fontWeight = FontWeight.Bold, fontSize = 20.sp, color = MaterialTheme.colorScheme.onBackground,
+        modifier = Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 11.dp))
 }
 
 @Composable
@@ -194,13 +244,16 @@ internal fun SiteIcon(url: String, size: Dp) {
     val shape = RoundedCornerShape(27)
     val side = size * .63f
     val tint = when (name) {
-        "google.com", "baidu.com" -> Color.White
+        "google.com", "baidu.com", "icloud.com", "bing.com", "apple.com", "sina.com.cn" -> Color(0xFFF8F8FA)
+        "sogou.com" -> Color(0xFFC05512)
         "github.com" -> Color(0xFF191A20)
         else -> Color.hsl((name.hashCode() and 0x7fffffff) % 360f, .56f, .38f)
     }
     Box(Modifier.size(size).shadow(if (size > 40.dp) 5.dp else 0.dp, shape).background(tint, shape),
         contentAlignment = Alignment.Center) {
         when (name) {
+            "apple.com", "icloud.com", "bing.com", "sina.com.cn" -> SuggestedIcon(name, side)
+            "sogou.com" -> Text("搜", fontSize = (size.value * .55f).sp, color = Color.White, maxLines = 1)
             "google.com" -> Canvas(Modifier.size(side)) {
                 val w = this.size.width
                 val style = Stroke(w * .19f)

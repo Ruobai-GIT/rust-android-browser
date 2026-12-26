@@ -1,6 +1,13 @@
 package dev.m0browser.ui
 
+import android.webkit.WebView
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animate
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.runtime.*
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.platform.LocalDensity
+import kotlinx.coroutines.delay
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -8,17 +15,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.IntState
-import androidx.compose.runtime.SideEffect
-import androidx.compose.runtime.Stable
-import androidx.compose.runtime.State
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateMapOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.CornerRadius
@@ -40,9 +36,9 @@ import androidx.compose.ui.unit.dp
 
 internal object SafariMotion {
     val settle = CubicBezierEasing(.2f, .8f, .23f, 1f)
-    val travel = CubicBezierEasing(.32f, .04f, .16f, 1f)
+    val travel = CubicBezierEasing(.25f, .08f, .16f, 1f)
     const val chromeMs = 220
-    const val overviewMs = 315
+    const val overviewMs = 320
 
     // A single handoff point keeps the two bottom bars from appearing on top of each other.
     private const val handoff = .23f
@@ -75,17 +71,101 @@ internal fun Modifier.blockWhen(inactive: Boolean): Modifier = if (!inactive) th
         }
     }
 
-/** The Column measures the controls before its weighted page. During a collapse or expansion,
+/** The controls are measured before the page. During a collapse or expansion,
  * measure Chromium at the taller viewport once and animate just the visible region. At rest,
  * always accept the actual constraints, including large fonts, keyboard and split-screen insets. */
 internal fun Modifier.stableWebViewport(controlsHeight: IntState, resizing: Boolean): Modifier =
     clipToBounds().layout { measurable, constraints ->
-        val compact = CompactAddressHeight.roundToPx() + 2 * AddressVerticalPadding.roundToPx()
+        val compact = CompactTouchHeight.roundToPx() + 2 * CompactPadding.roundToPx()
         val extra = if (resizing) (controlsHeight.intValue - compact).coerceAtLeast(0) else 0
         val height = constraints.maxHeight + extra
         val page = measurable.measure(constraints.copy(minHeight = height, maxHeight = height))
         layout(page.width, constraints.maxHeight) { page.place(0, 0) }
     }
+
+/** The sibling bar is measured first. A start page fills the window behind it, while a
+ * document reserves its exact height so the last line and fixed page controls stay reachable. */
+internal fun Modifier.reserveControls(height: IntState, start: Boolean): Modifier = layout { measurable, constraints ->
+    val available = (constraints.maxHeight - if (start) 0 else height.intValue).coerceAtLeast(0)
+    val child = measurable.measure(constraints.copy(minHeight = available, maxHeight = available))
+    layout(child.width, constraints.maxHeight) { child.place(0, 0) }
+}
+
+/** Accumulate real scroll distance. Tiny reversals don't flip the entire bar mid-fling. */
+@Composable
+internal fun rememberBarCollapse(view: WebView?, page: String, enabled: Boolean, paused: Boolean): MutableFloatState {
+    val fraction = remember(view, page, enabled) { mutableFloatStateOf(0f) }
+    val distance = with(LocalDensity.current) { 64.dp.toPx() }
+    DisposableEffect(view, enabled, paused, fraction, distance) {
+        if (view != null && enabled && !paused) {
+            var previousHeight = view.height
+            var noise = 0f
+            view.setOnScrollChangeListener { source, _, y, _, old ->
+                val gain = source.height - previousHeight
+                previousHeight = source.height
+                // At the very end Chromium clamps scrollY when the viewport grows.
+                if (fraction.floatValue > 0f && gain > 0 && old - y in 1..(gain + 1) &&
+                    y > 0 && !source.canScrollVertically(1)) return@setOnScrollChangeListener
+                if (y <= 0) {
+                    noise = 0f
+                    fraction.floatValue = 0f
+                } else {
+                    val delta = (y - old).toFloat()
+                    if (delta * noise < 0f) noise = 0f
+                    noise += delta
+                    if (kotlin.math.abs(noise) >= distance / 12f) {
+                        val travel = if (noise > 0f) distance else distance * .72f
+                        fraction.floatValue = (fraction.floatValue + noise / travel).coerceIn(0f, 1f)
+                        noise = 0f
+                    }
+                }
+            }
+        }
+        onDispose { view?.setOnScrollChangeListener(null) }
+    }
+    val target = fraction.floatValue
+    LaunchedEffect(fraction, target) {
+        if (target > 0f && target < 1f) {
+            delay(130)
+            fraction.floatValue = if (target < .5f) 0f else 1f
+        }
+    }
+    return fraction
+}
+
+@Stable
+internal class OverviewLift {
+    var value by mutableFloatStateOf(0f)
+    var dragging by mutableStateOf(false)
+    suspend fun rebound() {
+        animate(value, 0f, animationSpec = spring(dampingRatio = .94f, stiffness = 515f)) { step, _ ->
+            value = step.coerceAtLeast(0f)
+        }
+    }
+}
+
+/** Track the swipe in the stationary input layer. Moving the visual layer never feeds back into dy. */
+internal fun Modifier.liftToOverview(lift: OverviewLift, enabled: Boolean,
+    onOpen: () -> Unit): Modifier = pointerInput(lift, enabled) {
+    if (!enabled) return@pointerInput
+    val tracker = VelocityTracker()
+    val distance = 242.dp.toPx()
+    detectVerticalDragGestures(onDragStart = {
+        tracker.resetTracking()
+        lift.dragging = true
+    }, onDragCancel = {
+        lift.dragging = false
+    }, onDragEnd = {
+        val speed = tracker.calculateVelocity().y
+        val commit = lift.value > .34f || (lift.value > .09f && speed < -720.dp.toPx())
+        lift.dragging = false
+        if (commit) onOpen()
+    }) { change, dy ->
+        tracker.addPosition(change.uptimeMillis, change.position)
+        change.consume()
+        lift.value = (lift.value - dy / distance).coerceIn(0f, .86f)
+    }
+}
 
 /** Direct tab changes have no grid anchor. Never keep a second page or animate the first launch. */
 @Composable

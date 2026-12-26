@@ -204,8 +204,9 @@ class AddressBarInputUiTest {
             assertTrue("server received HTTP navigation", requestReceived.await(15, TimeUnit.SECONDS))
             rule.onNodeWithTag("navigation_progress").assertIsDisplayed()
             rule.onNodeWithTag("connection_https_secure", useUnmergedTree = true).assertDoesNotExist()
-            rule.onNodeWithTag("share").assertIsNotEnabled()
             rule.onNodeWithTag("page_menu").performClick()
+            rule.onNodeWithTag("share").assertIsNotEnabled()
+            rule.onNodeWithTag("save_reading").assertIsNotEnabled()
             rule.onNodeWithTag("save_bookmark").assertIsNotEnabled()
             allowResponse.countDown()
             rule.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.Dismiss), useUnmergedTree = true)
@@ -229,7 +230,12 @@ class AddressBarInputUiTest {
             }
             rule.onNodeWithTag("connection_http_warning", useUnmergedTree = true).assertIsDisplayed()
             rule.onNodeWithTag("navigation_progress").assertDoesNotExist()
+            rule.onNodeWithTag("page_menu").performClick()
             rule.onNodeWithTag("share").assertIsEnabled()
+            rule.onNodeWithTag("save_reading").assertIsEnabled()
+            rule.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.Dismiss), useUnmergedTree = true)
+                .performSemanticsAction(SemanticsActions.Dismiss)
+            rule.waitForIdle()
             M0TestSupport.waitUntil("HTTP insecure warning shown in status bar", timeoutMs = 10_000L) {
                 M0TestSupport.runOnMainSyncReturn {
                     rule.activity.hostForTest().lastStatusMessage.orEmpty()

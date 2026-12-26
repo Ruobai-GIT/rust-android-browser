@@ -106,7 +106,12 @@ class DownloadOrigin : Closeable {
                 out.write(file, byte, count)
                 byte += count
                 if (path == "/truncated") return
-                if (slow && lane) Thread.sleep(85)
+                if (slow && lane) {
+                    // Keep the UI fixture in flight until the test can press Pause. Drip one chunk
+                    // per second after the first 128 KiB per lane to avoid transport timeouts.
+                    val interact = path == "/confirm" && byte - first >= 128 * 1024
+                    Thread.sleep(if (interact) 1000L else 85L)
+                }
             }
         } finally {
             if (lane) active.decrementAndGet()
