@@ -110,12 +110,23 @@ internal fun Modifier.arrivingTab(id: String?, inOverview: Boolean): Modifier {
 
 /** Only UI state and geometry live here. No retained page, bitmap, or cross-group screenshot. */
 @Stable
-internal class OverviewSession(privateMode: Boolean) {
+internal class OverviewSession(privateMode: Boolean, viewport: State<Rect>) {
+    val pageBounds by viewport
     var privateGroup by mutableStateOf(privateMode)
     var adding by mutableStateOf(false)
     var closingId by mutableStateOf<String?>(null)
     var gridBounds by mutableStateOf(Rect.Zero)
     val tiles = mutableStateMapOf<String, Rect>()
+
+    // The page and the grid must agree about the handoff. In short windows a uniformly
+    // scaled document may not cover the card. In that case both layers dissolve normally.
+    fun destination(tabId: String?): Rect? {
+        if (adding || tabId == null) return null
+        val bounds = tiles[tabId] ?: return null
+        val page = pageBounds
+        if (page.isEmpty || bounds.intersect(gridBounds).isEmpty) return null
+        return bounds.takeIf { it.height <= page.height * it.width / page.width }
+    }
 }
 
 private class PageClip(val bounds: Rect, val radius: Float) : Shape {
@@ -129,7 +140,6 @@ internal fun Modifier.pageToTile(
     session: OverviewSession,
     tabId: String?,
     progress: State<Float>,
-    viewport: State<Rect>,
     wallpaper: Boolean = false,
     placeholder: Boolean = false,
 ): Modifier = graphicsLayer {
@@ -139,19 +149,17 @@ internal fun Modifier.pageToTile(
         alpha = 0f
         return@graphicsLayer
     }
-    val tile = tabId?.let { session.tiles[it] }
-    val body = viewport.value
-    val visible = tile?.intersect(session.gridBounds) ?: Rect.Zero
-    if (session.adding || tile == null || visible.isEmpty || body.isEmpty ||
-        tile.height > body.height * tile.width / body.width) {
-        // New tabs and off-screen cards have no visible source rectangle.
+    val tile = session.destination(tabId)
+    if (tile == null) {
         scaleX = 1f - .055f * t
         scaleY = scaleX
         translationY = 36.dp.toPx() * t
-        alpha = 1f - t
+        alpha = (1f - t) * (1f - t)
         clip = true
         shape = PageClip(Rect(0f, 0f, size.width, size.height), 26.dp.toPx() * t)
     } else {
+        val body = session.pageBounds
+        val visible = tile.intersect(session.gridBounds)
         val scale = 1f + (tile.width / body.width - 1f) * t
         transformOrigin = TransformOrigin(0f, 0f)
         scaleX = scale

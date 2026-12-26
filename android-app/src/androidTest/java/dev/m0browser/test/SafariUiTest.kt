@@ -1,9 +1,11 @@
 package dev.m0browser.test
 
 import android.animation.ValueAnimator
+import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.drawable.AdaptiveIconDrawable
 import android.os.Handler
 import android.os.Looper
@@ -290,8 +292,7 @@ class SafariUiTest {
                 val x = slice.center.x.toInt()
                 fun pageAt(y: Float): Boolean {
                     val rgb = bitmap.getPixel(x, y.toInt())
-                    return android.graphics.Color.red(rgb) in 5..11 && android.graphics.Color.green(rgb) in 117..123 &&
-                        android.graphics.Color.blue(rgb) in 95..101
+                    return Color.red(rgb) in 5..11 && Color.green(rgb) in 117..123 && Color.blue(rgb) in 95..101
                 }
                 assertTrue("page missing within the card", pageAt(slice.center.y))
                 assertFalse("page over the header", pageAt(top - full.height * .12f))
@@ -299,6 +300,64 @@ class SafariUiTest {
         } finally { rule.mainClock.autoAdvance = true }
         awaitPage(url)
         assertTrue(M0TestSupport.runOnMainSyncReturn { host.getViewInstance(tabId)?.webView === view })
+    }
+
+    @Test
+    fun landscapeShowsTheSelectedCardWhileThePageDissolves() {
+        fun rotate(request: Int, orientation: Int) {
+            rule.activityRule.scenario.onActivity { it.requestedOrientation = request }
+            M0TestSupport.waitUntil("rotated host and bounds", 20_000L) {
+                M0TestSupport.runOnMainSyncReturn {
+                    val activity = rule.activity
+                    val decor = activity.window.decorView
+                    activity.resources.configuration.orientation == orientation &&
+                        decor.height > 0 && (decor.width > decor.height) == (orientation == Configuration.ORIENTATION_LANDSCAPE) &&
+                        activity.isRealBridgeReadyForTest() && host.currentSnapshot().selectedTabId == tabId
+                }
+            }
+            rule.waitForIdle()
+        }
+        val url = TestPages.BASE + "p9715.html"
+        try {
+            rotate(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE, Configuration.ORIENTATION_LANDSCAPE)
+            M0TestSupport.runOnMainSync { host.submitAddressInput(tabId, url, "duckduckgo") }
+            awaitPage(url)
+            val view = M0TestSupport.runOnMainSyncReturn { requireNotNull(host.getViewInstance(tabId)?.webView) }
+            M0TestSupport.evalJsBlocking(host, tabId, """
+                document.body.style='margin:0;background:#087862;color:white;font:5vw sans-serif';
+                document.body.innerHTML='<div style="padding:3vw">Coastline</div>';
+            """.trimIndent())
+            awaitDraw(view)
+            frame("18-wide-web")
+            val pageRatio = M0TestSupport.runOnMainSyncReturn { view.width.toFloat() / view.height }
+            rule.mainClock.autoAdvance = false
+            try {
+                rule.onNodeWithTag("tabs_button").performSemanticsAction(SemanticsActions.OnClick)
+                rule.mainClock.advanceTimeBy(208)
+                if (ValueAnimator.areAnimatorsEnabled()) {
+                    val preview = rule.onNodeWithTag("preview_$tabId", useUnmergedTree = true)
+                        .fetchSemanticsNode().boundsInRoot
+                    assertTrue("test needs a wider page than its preview", pageRatio > preview.width / preview.height)
+                    frame("19-wide-enter") { bitmap ->
+                        val green = (1..5).count { i ->
+                            val x = preview.left + preview.width * i / 6f
+                            val y = preview.top + preview.height * .73f
+                            val rgb = bitmap.getPixel(x.toInt(), y.toInt())
+                            Color.green(rgb) - Color.red(rgb) > 50 && Color.blue(rgb) - Color.red(rgb) > 40
+                        }
+                        assertTrue("selected preview is missing during dissolve", green >= 3)
+                    }
+                }
+            } finally { rule.mainClock.autoAdvance = true }
+            rule.waitForIdle()
+            rule.onNodeWithTag("tab_card_$tabId").assertIsDisplayed()
+            frame("20-wide-grid")
+            click("tab_card_$tabId")
+            awaitPage(url)
+        } finally {
+            rotate(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT, Configuration.ORIENTATION_PORTRAIT)
+        }
+        awaitPage(url)
     }
 
     @Test
@@ -547,6 +606,24 @@ class SafariUiTest {
                 assertTrue("interrupted resizes: $heights", heights.size in 1..4)
             }
             awaitPage(url)
+            if (captureMotion && ValueAnimator.areAnimatorsEnabled()) {
+                // Sample after recording the uninterrupted and reversed resize counts above.
+                fun sampleControls(direction: String, y: Int) {
+                    rule.mainClock.autoAdvance = false
+                    try {
+                        M0TestSupport.runOnMainSync { view.scrollTo(0, y) }
+                        for (index in 1..7) {
+                            rule.mainClock.advanceTimeBy(32)
+                            frame(direction + "-" + (index * 32).toString().padStart(3, '0'))
+                        }
+                    } finally { rule.mainClock.autoAdvance = true }
+                    rule.waitForIdle()
+                }
+                sampleControls("21-collapse", 500)
+                rule.onNodeWithTag("tabs_button").assertDoesNotExist()
+                sampleControls("22-expand", 0)
+                rule.onNodeWithTag("tabs_button").assertIsDisplayed()
+            }
         } finally {
             M0TestSupport.runOnMainSync { view.removeOnLayoutChangeListener(measure) }
         }

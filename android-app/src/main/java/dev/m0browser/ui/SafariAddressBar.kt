@@ -99,7 +99,8 @@ internal fun SafariAddressBar(
     val action = Modifier.blockWhen(!controlsReady)
         .width(48.dp * (1f - compression)).height(48.dp - 8.dp * compression)
         .graphicsLayer {
-            alpha = (1f - compression * 1.65f).coerceIn(0f, 1f) * (1f - editing)
+            // Fade the glyphs while their slots can still fit the entire icon or AA label.
+            alpha = (1f - compression * 2.6f).coerceIn(0f, 1f) * (1f - editing)
             scaleX = 1f - .18f * editing
             scaleY = scaleX
         }

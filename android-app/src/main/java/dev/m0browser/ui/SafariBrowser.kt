@@ -138,8 +138,8 @@ internal fun SafariBrowser(
     // Keep the same AndroidView mounted. Only change its visibility at the end of the flight.
     val parked by remember { derivedStateOf { progress.value == 1f } }
     val active = state.showTabsPanel || overview.currentState || overview.isRunning
-    val session = if (active) remember { OverviewSession(privateMode) } else null
     val viewport = remember { mutableStateOf(Rect.Zero) }
+    val session = if (active) remember { OverviewSession(privateMode, viewport) } else null
     val controlsHeight = remember { mutableIntStateOf(0) }
     val chrome = updateTransition(when {
         draft != null -> Chrome.Editing
@@ -171,7 +171,7 @@ internal fun SafariBrowser(
             Box(Modifier.fillMaxSize().then(surface)) {
                 if (start && !privateMode) {
                     val background = if (session == null) Modifier else Modifier
-                        .pageToTile(session, tab?.tabId, progress, viewport, wallpaper = true, placeholder = true)
+                        .pageToTile(session, tab?.tabId, progress, wallpaper = true, placeholder = true)
                     StartBackground(prefs.wallpaper, wallpaper, Modifier.fillMaxSize().then(background))
                 }
                 Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(
@@ -184,7 +184,7 @@ internal fun SafariBrowser(
                         viewport.value = Rect(it.positionInRoot(), it.size.toSize())
                     }) {
                         val flight = if (session == null) Modifier else Modifier
-                            .pageToTile(session, tab?.tabId, progress, viewport, placeholder = start || restore)
+                            .pageToTile(session, tab?.tabId, progress, placeholder = start || restore)
                         Box(Modifier.fillMaxSize().then(flight).arrivingTab(tab?.tabId, active)
                             .then(if (start && !privateMode) Modifier else Modifier.background(colors.background)),
                             contentAlignment = Alignment.Center) {
@@ -237,8 +237,9 @@ internal fun SafariBrowser(
                         chrome.AnimatedVisibility(visible = { it == Chrome.Browsing },
                             enter = expandVertically(tween(SafariMotion.chromeMs, easing = SafariMotion.settle),
                                 expandFrom = Alignment.Top) + fadeIn(tween(150, delayMillis = 45)),
-                            exit = shrinkVertically(tween(195, easing = SafariMotion.settle),
-                                shrinkTowards = Alignment.Top) + fadeOut(tween(100))) {
+                            // Let the icons disappear before the shrinking row can cut through them.
+                            exit = shrinkVertically(tween(SafariMotion.chromeMs, easing = SafariMotion.travel),
+                                shrinkTowards = Alignment.Top) + fadeOut(tween(65))) {
                             Box(Modifier.blockWhen(!controlsReady)) { SafariToolbar(state, model) }
                         }
                     }

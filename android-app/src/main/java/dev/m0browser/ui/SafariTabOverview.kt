@@ -144,6 +144,8 @@ internal fun SafariTabOverview(
                 } else key(privateGroup) {
                     val selected = tabs.indexOfFirst { it.isSelected }.coerceAtLeast(0)
                     val columns = if (maxWidth >= 700.dp) 4 else if (maxWidth >= 545.dp) 3 else 2
+                    // A portrait-shaped tile can be taller than an entire landscape grid.
+                    val cardRatio = if (maxWidth > maxHeight * 1.5f) 1.22f else .77f
                     val grid = rememberLazyGridState(initialFirstVisibleItemIndex = selected - selected % columns)
                     // Freeze the source grid on a plus-button exit, even when adding to an empty group.
                     LazyVerticalGrid(GridCells.Fixed(columns), state = grid,
@@ -153,7 +155,7 @@ internal fun SafariTabOverview(
                         contentPadding = PaddingValues(16.dp), horizontalArrangement = Arrangement.spacedBy(15.dp),
                         verticalArrangement = Arrangement.spacedBy(18.dp)) {
                         items(tabs, key = { it.tabId }) { tab ->
-                            TabCard(tab, model, prefs, photo, session, scope, progress,
+                            TabCard(tab, model, prefs, photo, session, scope, progress, cardRatio,
                                 Modifier.animateItem(fadeOutSpec = null,
                                     placementSpec = spring(dampingRatio = .91f, stiffness = 410f)),
                                 onSelect = { select(tab.tabId) }, onNew = { newTab(privateGroup) })
@@ -212,7 +214,7 @@ private class CardSwipe {
 @Composable
 private fun TabCard(
     tab: TabInfoDto, model: BrowserViewModel, prefs: StartPreferences, photo: ImageBitmap?,
-    session: OverviewSession, scope: CoroutineScope, progress: State<Float>, modifier: Modifier,
+    session: OverviewSession, scope: CoroutineScope, progress: State<Float>, cardRatio: Float, modifier: Modifier,
     onSelect: () -> Unit, onNew: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -269,7 +271,7 @@ private fun TabCard(
         }.combinedClickable(interactionSource = press, indication = null, enabled = enabled, onClick = onSelect,
             role = Role.Button, onLongClickLabel = "标签页选项", onLongClick = { menu = true })
         .testTag("tab_card_" + tab.tabId)) {
-        Column(Modifier.fillMaxWidth().aspectRatio(.77f).graphicsLayer {
+        Column(Modifier.fillMaxWidth().aspectRatio(cardRatio).graphicsLayer {
             val amount = (abs(swipe.x) / swipe.width).coerceIn(0f, 1f)
             val scale = 1f - .045f * amount - .10f * swipe.removed
             scaleX = scale
@@ -277,10 +279,10 @@ private fun TabCard(
             translationX = swipe.x
             // The live page moves over its own card header. Bring the selected frame and
             // title in together only as the page clears them. Icons dissolve a little sooner.
-            val reveal = if (!tab.isSelected) 1f else {
+            val reveal = if (tab.isSelected && progress.value < 1f && session.destination(tab.tabId) != null) {
                 val tail = if (url.isBlank() || !tab.hasView) .18f else .045f
                 (1f - (1f - progress.value) / tail).coerceIn(0f, 1f)
-            }
+            } else 1f
             alpha = reveal * (1f - amount * .78f) * (1f - swipe.removed)
         }.pressFeedback(press, .972f).shadow(3.dp, shape).clip(shape)
             .background(colors.surface).then(if (tab.isSelected) Modifier.border(2.dp, colors.primary, shape) else Modifier)
@@ -298,7 +300,8 @@ private fun TabCard(
                 contentAlignment = Alignment.Center) {
                 when {
                     preview != null -> Image(preview.asImageBitmap(), null, Modifier.fillMaxSize().testTag("preview_" + tab.tabId),
-                        contentScale = ContentScale.Crop, alignment = Alignment.TopCenter)
+                        contentScale = ContentScale.Crop,
+                        alignment = if (preview.width > preview.height) Alignment.TopStart else Alignment.TopCenter)
                     url.isNotBlank() -> SiteIcon(url, 48.dp)
                     privateMode -> Icon(SafariIcons.Private, null, Modifier.size(44.dp), tint = colors.onSurfaceVariant)
                     else -> {
