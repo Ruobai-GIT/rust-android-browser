@@ -32,6 +32,7 @@ import dev.m0browser.browser.core.BrowserBridge
 import dev.m0browser.browser.core.BrowserSnapshotDto
 import dev.m0browser.browser.core.TabInfoDto
 import dev.m0browser.browser.core.ViewBindingDto
+import dev.m0browser.browser.download.DownloadRequest
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.lang.ref.WeakReference
@@ -85,6 +86,7 @@ class BrowserHost(
     interface Listener {
         fun onStateChanged(snapshot: BrowserSnapshotDto, statusMessage: String?)
         fun onVisitRecorded() = Unit
+        fun onDownloadRequested(binding: ViewBindingDto, request: DownloadRequest) = Unit
     }
 
     fun interface FileChooserListener : Listener {
@@ -267,6 +269,7 @@ class BrowserHost(
         val neighbor = before.tabs.lastOrNull { it.mode == mode && it.tabId != tabId }
         var cleanupMessage: String? = null
         if (mode == 1u) {
+            val session = profileController.sessionIdForTab(tabId)
             bridge.closeTab(tabId)
             pendingPrivateTabIds.remove(tabId)
             destroyViewForTab(tabId, saveBundle = false)
@@ -274,6 +277,9 @@ class BrowserHost(
                 tabId,
                 destroyViewsHook = { ids -> ids.forEach { destroyViewForTab(it, saveBundle = false) } },
             )
+            if (session != null && profileController.openTabIdsForSession(session).isEmpty()) {
+                (appContext as? dev.m0browser.M0Application)?.downloads?.endPrivateSession(session)
+            }
             cleanupMessage = when (outcome) {
                 ProfileController.SessionCloseOutcome.ClosedSessionAndCleanupAccepted ->
                     PrivateCleanupState.CleanupAccepted.label
@@ -317,6 +323,7 @@ class BrowserHost(
 
     fun closeAllPrivateTabs() {
         ensureMainThread()
+        (appContext as? dev.m0browser.M0Application)?.downloads?.endAllPrivateSessions()
         val outcome = profileController.closeAllPrivateSessions(
             closeTabsInCore = { bridge.closePrivateTabs() },
             destroyViewsHook = { ids -> ids.forEach { destroyViewForTab(it, saveBundle = false) } },
@@ -627,16 +634,26 @@ class BrowserHost(
 
         webView.webViewClient = M0WebViewClient(tab.tabId)
         webView.webChromeClient = M0WebChromeClient(tab.tabId)
-        // Downloads are disabled in M0: never auto-save to public storage and never auto-launch
-        // external download handlers without explicit user confirmation (network security audit).
-        webView.setDownloadListener { url, _, _, mimetype, _ ->
-            val scheme = NavigationSecurityPolicy.schemeOf(url)
-            val message = if (scheme != "http" && scheme != "https") {
-                "已拦截非 HTTP/HTTPS 下载请求"
-            } else {
-                "已阻止自动下载文件（${mimetype ?: "未知类型"}）：M0 暂不启用下载功能"
+        webView.setDownloadListener { url, agent, disposition, mime, length ->
+            val inst = viewInstanceByWebView[webView] ?: return@setDownloadListener
+            if (inst.destroyed || url.isNullOrBlank()) return@setDownloadListener
+            // A main-frame attachment doesn't commit a document. Settle only the matching
+            // navigation, keeping the prior page, its address and history intact.
+            if (inst.callbackTracker.isUrlInActiveRound(url) && inst.binding.navSeq.toLong() == inst.callbackTracker.currentActiveSeq()) {
+                runCatching { bridge.applyPageEvent(inst.binding, "cancel_loading", "", "", 0, false) }
             }
-            viewInstanceByWebView[webView]?.let { emitPageState(it, message) }
+            if (getSelectedViewInstance() !== inst || (isPrivate && inst.sessionId == null)) {
+                emitPageState(inst, "已阻止后台标签页自动下载")
+                return@setDownloadListener
+            }
+            val request = DownloadRequest.create(url, disposition, mime, length, inst.sessionId, agent)
+            if (request == null) {
+                emitPageState(inst, "已拦截非 HTTP/HTTPS 下载请求或无效链接")
+                return@setDownloadListener
+            }
+            // No external intent, public file, or second request until a user confirms this offer.
+            emitPageState(inst, "已阻止自动下载，确认后才会保存文件")
+            synchronized(listeners) { listeners.toList() }.forEach { it.onDownloadRequested(inst.binding, request) }
         }
     }
 

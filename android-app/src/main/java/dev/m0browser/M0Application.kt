@@ -7,6 +7,7 @@ import android.webkit.WebView
 import dev.m0browser.browser.ProfileController
 import dev.m0browser.browser.PrivateProfileJanitor
 import dev.m0browser.browser.core.BrowserBridge
+import dev.m0browser.browser.download.BrowserDownloads
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -14,6 +15,8 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 class M0Application : Application() {
+    val downloads by lazy { BrowserDownloads(this) }
+
     @Volatile
     var pendingActivity: MainActivity? = null
 

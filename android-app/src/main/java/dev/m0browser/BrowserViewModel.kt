@@ -13,6 +13,7 @@ import dev.m0browser.browser.core.BrowserBridge
 import dev.m0browser.browser.core.BrowserSnapshotDto
 import dev.m0browser.browser.core.ViewBindingDto
 import dev.m0browser.browser.core.VisitRowDto
+import dev.m0browser.browser.download.DownloadRequest
 import dev.m0browser.ui.TabPreviews
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
@@ -21,11 +22,15 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+class DownloadOffer(val binding: ViewBindingDto, val request: DownloadRequest)
+
 data class BrowserUiState(
     val snapshot: BrowserSnapshotDto? = null,
     val statusMessage: String? = null,
     val showTabsPanel: Boolean = false,
     val showLibraryPanel: Boolean = false,
+    val showDownloads: Boolean = false,
+    val downloadOffer: DownloadOffer? = null,
     val libraryTab: String = "bookmarks", // bookmarks | history
     val bookmarks: List<BookmarkDto> = emptyList(),
     val visits: List<VisitRowDto> = emptyList(),
@@ -49,6 +54,7 @@ data class BrowserUiState(
 class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     private val appRef = app as M0Application
     val profileController: ProfileController = appRef.ensureProfileController()
+    val downloads = appRef.downloads
 
     private val _bridge = MutableStateFlow<BrowserBridge?>(null)
     val bridge: StateFlow<BrowserBridge?> = _bridge
@@ -74,11 +80,21 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     private val hostListener = object : BrowserHost.Listener {
         override fun onVisitRecorded() = refreshLibrary()
 
+        override fun onDownloadRequested(binding: ViewBindingDto, request: DownloadRequest) {
+            val state = uiState.value
+            if (state.showTabsPanel || state.showLibraryPanel || state.showDownloads || state.downloadOffer != null) return
+            if (selectedView()?.binding != binding) return
+            _uiState.value = state.copy(downloadOffer = DownloadOffer(binding, request), statusMessage = null)
+        }
+
         override fun onStateChanged(snapshot: BrowserSnapshotDto, statusMessage: String?) {
             val page = snapshot.selectedTabId?.let { host?.getViewInstance(it) }
             previews.retain(snapshot.tabs)
             _uiState.value = _uiState.value.copy(
                 snapshot = snapshot,
+                downloadOffer = uiState.value.downloadOffer?.takeIf { it.binding == page?.binding },
+                showDownloads = uiState.value.showDownloads && (uiState.value.selectedTab == null ||
+                    uiState.value.snapshot?.selectedTabId == snapshot.selectedTabId),
                 statusMessage = statusMessage,
                 canGoBack = page?.webView?.canGoBack() == true,
                 canGoForward = page?.webView?.canGoForward() == true,
@@ -132,7 +148,26 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         val h = checkNotNull(host)
         capturePreview()
         toggleLibraryPanel(false)
+        dismissDownloads()
         h.openExternalViewUrl(url)
+    }
+
+    fun openDownloads() {
+        _uiState.value = uiState.value.copy(showDownloads = true, showTabsPanel = false,
+            showLibraryPanel = false, downloadOffer = null)
+    }
+
+    fun dismissDownloads() {
+        _uiState.value = uiState.value.copy(showDownloads = false, downloadOffer = null)
+    }
+
+    fun confirmDownload(offer: DownloadOffer, count: Int): Boolean {
+        val page = selectedView() ?: return false
+        if (uiState.value.downloadOffer !== offer || page.binding != offer.binding ||
+            page.sessionId != offer.request.session || (page.mode == 1) != (page.sessionId != null)) return false
+        downloads.enqueue(offer.request, count)
+        dismissDownloads()
+        return true
     }
 
     fun submitInput(text: String): String {

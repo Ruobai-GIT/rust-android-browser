@@ -77,6 +77,7 @@ internal fun SafariAddressBar(
     onSubmit: (String) -> Unit,
     onEdit: () -> Unit,
     onPageMenu: () -> Unit,
+    downloads: @Composable (Modifier) -> Unit,
     onReload: () -> Unit,
     onNew: () -> Unit,
     compact: Boolean,
@@ -108,6 +109,7 @@ internal fun SafariAddressBar(
         Modifier.fillMaxWidth().padding(horizontal = margin, vertical = AddressVerticalPadding),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        if (draft == null && compression < 1f) downloads(action)
         Row(
             Modifier.weight(1f).shadow(3.5.dp - 2.dp * compression, shape,
                 ambientColor = Color(0xFF384459), spotColor = Color(0xFF384459))

@@ -277,11 +277,22 @@ class SafariUiTest {
         click("tabs_button")
         val grid = rule.onNodeWithTag("tab_grid")
         val card = rule.onNodeWithTag("tab_card_$tabId")
-        val top = grid.fetchSemanticsNode().boundsInRoot.top
-        val full = card.fetchSemanticsNode().boundsInRoot
+        // A lazy grid can recycle semantics nodes as it scrolls. Re-query until the card is
+        // placed, then read its coordinates on the layout owner thread.
+        fun bounds(tag: String): androidx.compose.ui.geometry.Rect {
+            var result: androidx.compose.ui.geometry.Rect? = null
+            rule.waitUntil(5_000L) {
+                val node = rule.onAllNodesWithTag(tag).fetchSemanticsNodes().singleOrNull()
+                result = if (node != null) rule.runOnIdle { node.boundsInRoot.takeUnless { it.isEmpty } } else null
+                result != null
+            }
+            return requireNotNull(result)
+        }
+        val top = bounds("tab_grid").top
+        val full = bounds("tab_card_$tabId")
         grid.performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, full.center.y - top) }
         rule.waitForIdle()
-        val slice = card.fetchSemanticsNode().boundsInRoot
+        val slice = bounds("tab_card_$tabId")
         assertTrue("expected half a card: $full -> $slice", slice.height / full.height in 0.4f..0.6f)
         frame("10-partial-grid")
         rule.mainClock.autoAdvance = false

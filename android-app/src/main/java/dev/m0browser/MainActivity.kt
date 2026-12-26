@@ -17,6 +17,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import dev.m0browser.browser.BrowserHost
 import dev.m0browser.browser.core.BrowserBridge
+import dev.m0browser.browser.download.DownloadService
 import dev.m0browser.ui.SafariBrowser
 
 private const val PENDING_VIEW_URLS = "pending_view_urls"
@@ -174,6 +175,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun receiveIntent(incoming: Intent, restoredUrls: List<String>? = null) {
+        if (incoming.action == DownloadService.SHOW_DOWNLOADS) {
+            setIntent(Intent(this, MainActivity::class.java).setAction(Intent.ACTION_MAIN))
+            viewModel.openDownloads()
+            return
+        }
         val isView = incoming.action == Intent.ACTION_VIEW
         setIntent(if (isView) Intent(this, MainActivity::class.java).setAction(Intent.ACTION_MAIN) else incoming)
         // Android may replay the original launch intent on recreation. An empty saved queue
@@ -255,6 +261,7 @@ class MainActivity : ComponentActivity() {
             if (isFinishing && !isChangingConfigurations && attachedToRealBridge) {
                 // User left the browser screen on the real bridge: close private sessions explicitly so they
                 // never resurrect from the process-shared Rust core on next launch. Never close on a placeholder bridge.
+                app.downloads.endAllPrivateSessions()
                 runCatching { host.closeAllPrivateTabs() }
             }
             host.detachActivity(this)

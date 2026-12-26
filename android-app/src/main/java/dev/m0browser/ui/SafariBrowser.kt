@@ -57,7 +57,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
-private enum class Sheet { Page, Start, Library }
+private enum class Sheet { Page, Start, Library, Downloads }
 private enum class Chrome { Browsing, Compact, Editing }
 
 @Composable
@@ -94,6 +94,7 @@ internal fun SafariBrowser(
     fun dismissSheet() {
         sheet = null
         if (state.showLibraryPanel) model.toggleLibraryPanel(false)
+        if (state.showDownloads) model.dismissDownloads()
     }
     var collapsed by remember(tab?.tabId, url) { mutableStateOf(false) }
     val page = model.selectedView()
@@ -232,6 +233,7 @@ internal fun SafariBrowser(
                             },
                             onEdit = { draft = TextFieldValue(url, TextRange(0, url.length)) },
                             onPageMenu = { sheet = Sheet.Page }, onReload = model::reload,
+                            downloads = { action -> key(tab?.tabId) { DownloadShortcut(state, model, action) } },
                             onNew = { model.openNewTab(privateMode) }, compact = compact, onExpand = { collapsed = false },
                             editProgress = edit, compactProgress = shrink, controlsReady = controlsReady)
                         chrome.AnimatedVisibility(visible = { it == Chrome.Browsing },
@@ -247,8 +249,15 @@ internal fun SafariBrowser(
             }
             // Alpha and clipping alone do not prevent taps reaching a moving WebView or toolbar.
             if (active && (!parked || !state.showTabsPanel)) Box(Modifier.matchParentSize().blockWhen(true))
-            val shown = if (state.showLibraryPanel) Sheet.Library else sheet
-            if (shown != null && !active) key(tab?.tabId) {
+            val shown = when {
+                state.showDownloads && tab != null -> Sheet.Downloads
+                state.showLibraryPanel -> Sheet.Library
+                else -> sheet
+            }
+            val offer = state.downloadOffer
+            if (offer != null && !active) key(offer) {
+                DownloadPrompt(offer, model)
+            } else if (shown != null && !active) key(tab?.tabId) {
                 BrowserSheet(shown, state, model, prefs, ::dismissSheet) { sheet = Sheet.Start }
             }
         }
@@ -292,7 +301,8 @@ private fun BrowserSheet(
                 (slideInHorizontally(tween(SafariMotion.chromeMs, easing = SafariMotion.settle)) { it / 8 } +
                     fadeIn(tween(155, delayMillis = 40))) togetherWith fadeOut(tween(95))
             }) { page ->
-                Column(Modifier.verticalScroll(rememberScrollState())) {
+                if (page == Sheet.Downloads) DownloadPanel(state, model) { finish() }
+                else Column(Modifier.verticalScroll(rememberScrollState())) {
                     if (page == Sheet.Page) PageMenu(state, model, ::finish, editStart)
                     else StartSettings(prefs) { finish() }
                 }

@@ -36,7 +36,22 @@ adb_cmd() {
   run_with_timeout 60 "$ADB_BIN" "$@"
 }
 
+# A vanished emulator makes plain adb logcat wait indefinitely. Save host diagnostics and
+# stop this job promptly, without obscuring the first instrument failure or timing out uploads.
+require_device_after_failure() {
+  if ! run_with_timeout 15 "$ADB_BIN" wait-for-device; then
+    DEVICE_DISCONNECTED=1
+    echo "Emulator disconnected after $1" | tee test-results/device-disconnected.txt
+    run_with_timeout 5 "$ADB_BIN" devices -l >> test-results/device-disconnected.txt 2>&1 || true
+    if [ -r /sys/fs/cgroup/memory.events ]; then
+      cat /sys/fs/cgroup/memory.events >> test-results/device-disconnected.txt
+    fi
+    exit 1
+  fi
+}
+
 collect_reports() {
+  if [ "${DEVICE_DISCONNECTED:-0}" = 1 ]; then return; fi
   echo "=== Collecting device reports ==="
   mkdir -p test-results/device-info
   run_with_timeout 30 "$ADB_BIN" logcat -d -s M0DeviceInfo:I '*:S' > test-results/m0-device-info-logcat.txt 2>/dev/null || true
@@ -141,7 +156,7 @@ adb_cmd shell cmd package compile -m speed -f dev.m0browser.test || true
 sleep 10
 adb_cmd shell am force-stop dev.m0browser || true
 adb_cmd shell am force-stop dev.m0browser.test || true
-"$ADB_BIN" logcat -c || true
+adb_cmd logcat -c || true
 echo "=== APKs installed, starting instrumented tests ==="
 
 FAILURES_COUNT=0
@@ -157,16 +172,17 @@ run_class() {
   shift
   local log="test-results/instrument-${cls//[^A-Za-z0-9_.]/_}.log"
   echo "=== Running $cls $* ==="
-  "$ADB_BIN" logcat -c || true
+  adb_cmd logcat -c || true
   set +e
   run_with_timeout 900 "$ADB_BIN" shell am instrument -w -e class "$BASE.$cls" "$@" "$PKG" 2>&1 | tee "$log"
   local rc=${PIPESTATUS[0]}
   set -e
   if [ "$rc" -ne 0 ] || ! grep -q "OK (" "$log"; then
     echo "FAILED class $cls (exit=$rc)"
+    require_device_after_failure "$cls"
     run_with_timeout 20 "$ADB_BIN" logcat -d -t 600 AndroidRuntime:E ActivityManager:E libc:F DEBUG:F '*:S' | tee -a "$log" || true
     record_failure "class $cls (exit=$rc)"
-    "$ADB_BIN" shell am force-stop dev.m0browser || true
+    adb_cmd shell am force-stop dev.m0browser || true
     sleep 2
   fi
 }
@@ -175,16 +191,17 @@ run_method() {
   local fq="$1"
   local log="test-results/instrument-${fq//[^A-Za-z0-9_.]/_}.log"
   echo "=== Running $fq ==="
-  "$ADB_BIN" logcat -c || true
+  adb_cmd logcat -c || true
   set +e
   run_with_timeout 900 "$ADB_BIN" shell am instrument -w -e class "$BASE.$fq" "$PKG" 2>&1 | tee "$log"
   local rc=${PIPESTATUS[0]}
   set -e
   if [ "$rc" -ne 0 ] || ! grep -q "OK (" "$log"; then
     echo "FAILED method $fq (exit=$rc)"
+    require_device_after_failure "$fq"
     run_with_timeout 20 "$ADB_BIN" logcat -d -t 600 AndroidRuntime:E ActivityManager:E libc:F DEBUG:F '*:S' | tee -a "$log" || true
     record_failure "method $fq (exit=$rc)"
-    "$ADB_BIN" shell am force-stop dev.m0browser || true
+    adb_cmd shell am force-stop dev.m0browser || true
     sleep 2
   fi
 }
@@ -209,11 +226,11 @@ run_t04_kill_test() {
   fi
   # Confirm process is really gone before cold-starting phase 2.
   for i in $(seq 1 20); do
-    PID=$("$ADB_BIN" shell pidof dev.m0browser 2>/dev/null | tr -d '\r' || true)
+    PID=$(adb_cmd shell pidof dev.m0browser 2>/dev/null | tr -d '\r' || true)
     if [ -z "$PID" ]; then break; fi
     sleep 1
   done
-  "$ADB_BIN" shell am force-stop dev.m0browser || true
+  adb_cmd shell am force-stop dev.m0browser || true
   sleep 3
 
   # Verify phase-1 marker file exists on device (proves kill happened AFTER markers were written, not at startup).
@@ -252,8 +269,10 @@ run_class "StorageAndRulesTest"
 run_class "AddressBarInputUiTest"
 if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ "$SUITE" = "full" ]; then
   run_class "SafariUiTest" -e captureMotion true
+  run_class "DownloadTest" -e captureDownloads true
 else
   run_class "SafariUiTest"
+  run_class "DownloadTest"
 fi
 run_class "ExternalViewIntentTest"
 

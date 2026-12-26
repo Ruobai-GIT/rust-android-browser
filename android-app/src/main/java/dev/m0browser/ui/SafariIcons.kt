@@ -29,6 +29,11 @@ internal object SafariIcons {
             )
         }.build()
 
+    val Download = outline("Download", "M12 3V16M6.5 10.5 12 16l5.5-5.5M4 20H20", 1.9f)
+    val ArrowDown = outline("ArrowDown", "M12 5V18M6.5 12.5 12 18l5.5-5.5", 2f)
+    val Pause = outline("Pause", "M8 5V19M16 5V19", 3.1f)
+    val Resume = outline("Resume", "M7 4L20 12L7 20Z", 2f)
+    val File = outline("File", "M14 2H6Q4 2 4 4V20Q4 22 6 22H18Q20 22 20 20V8L14 2V8H20M8 13H16M8 17H13")
     val Back = outline("Back", "M15.8 3.3 7 12l8.8 8.7", 2f)
     val Forward = outline("Forward", "M8.2 3.3 17 12l-8.8 8.7", 2f)
     val Share = outline("Share", "M7.8 8H5.5Q3.8 8 3.8 9.8V20Q3.8 21.6 5.5 21.6H18.5Q20.2 21.6 20.2 20V9.8Q20.2 8 18.5 8H16.2 M12 14V1.8 M8.5 5.3 12 1.8l3.5 3.5")

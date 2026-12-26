@@ -203,6 +203,7 @@ internal fun PageMenu(state: BrowserUiState, model: BrowserViewModel, afterDismi
         } else if (!privateMode) {
             SheetAction("编辑起始页", SafariIcons.Sliders, Modifier.testTag("menu_edit_start"), onClick = onEditStart)
         }
+        SheetAction("下载项目", SafariIcons.Download, Modifier.testTag("menu_downloads"), onClick = model::openDownloads)
         SheetAction("新建标签页", SafariIcons.Plus, Modifier.testTag("new_normal_button")) {
             afterDismiss { model.openNewTab(false) }
         }
