@@ -230,7 +230,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     fun openExternalUrl(url: String) {
         val h = checkNotNull(host)
         capturePreview()
-        toggleLibraryPanel(false)
+        dismissLibrary()
         dismissDownloads()
         h.openExternalViewUrl(url)
     }
@@ -420,13 +420,14 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         _uiState.value = _uiState.value.copy(showTabsPanel = show, showLibraryPanel = if (show) false else _uiState.value.showLibraryPanel)
     }
 
-    fun toggleLibraryPanel(show: Boolean) {
-        if (show) dismissAppLink()
-        _uiState.value = _uiState.value.copy(
-            showLibraryPanel = show,
-            showTabsPanel = false,
-        )
-        if (show) refreshLibrary()
+    fun openLibrary(tab: String) {
+        _uiState.value = uiState.value.copy(libraryTab = tab, showLibraryPanel = true,
+            showTabsPanel = false, showDownloads = false, appLink = null)
+        refreshLibrary()
+    }
+
+    fun dismissLibrary() {
+        _uiState.value = uiState.value.copy(showLibraryPanel = false, showTabsPanel = false)
     }
 
     fun setLibraryTab(tab: String) {

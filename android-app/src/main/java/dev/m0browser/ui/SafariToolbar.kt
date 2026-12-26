@@ -70,7 +70,7 @@ internal fun PageActions(state: BrowserUiState, model: BrowserViewModel, afterDi
                 }
             }
             GlyphButton(SafariIcons.Book, "书签与历史记录", Modifier.testTag("menu_library")) {
-                afterDismiss { model.setLibraryTab("bookmarks"); model.toggleLibraryPanel(true) }
+                model.openLibrary("bookmarks")
             }
             GlyphButton(SafariIcons.Reload, "重新加载", Modifier.testTag("menu_reload"),
                 enabled = state.selectedTab?.confirmedUrl?.isNotBlank() == true && state.selectedTab?.loading == false) {

@@ -107,18 +107,22 @@ internal fun SafariAddressBar(
     val colors = MaterialTheme.colorScheme
     val compression = compactProgress.value.coerceIn(0f, 1f)
     val editing = editProgress.value.coerceIn(0f, 1f)
-    val visible = (1f - 2.25f * compression).coerceIn(0f, 1f)
+    val visible = (1f - compression / .72f).coerceIn(0f, 1f)
     val count = state.tabs.count { it.mode == tab?.mode }
     val press = remember { MutableInteractionSource() }
     BoxWithConstraints(Modifier.widthIn(max = 650.dp).fillMaxWidth().testTag("floating_bar")) {
         val side = if (maxWidth >= 395.dp) 52.dp else 48.dp
         val gap = if (maxWidth < 340.dp) 5.dp else 8.dp
         val inset = if (maxWidth < 350.dp) 10.dp else (maxWidth * .075f).coerceAtMost(36.dp)
-        val margin = inset + (9.dp - inset) * editing + (maxWidth * .022f) * compression
+        // Keep the domain centered as both button slots recede, even on a narrow phone.
+        val compactWidth = (maxWidth * .65f).coerceIn(164.dp, 308.dp)
+        val compactInset = ((maxWidth - compactWidth) / 2 - side - gap).coerceAtLeast(0.dp)
+        val restMargin = inset + (compactInset - inset) * compression
+        val margin = restMargin + (9.dp - restMargin) * editing
         val height = side + (CompactAddressHeight - side) * compression
         val buttonHeight = side + (CompactTouchHeight - side) * compression
         val outer = CompactPadding + 5.dp * (1f - compression)
-        val action = Modifier.width(48.dp * (1f - compression)).height(48.dp)
+        val action = Modifier.width(48.dp * (1f - compression)).height(height.coerceAtMost(48.dp))
             .blockWhen(!controlsReady).graphicsLayer { alpha = visible * (1f - editing) }
         Row(Modifier.fillMaxWidth().padding(horizontal = margin, vertical = outer),
             verticalAlignment = Alignment.CenterVertically) {
@@ -148,7 +152,8 @@ internal fun SafariAddressBar(
                         val tap = if (compact) Modifier else Modifier.blockWhen(!controlsReady).testTag("address_bar").safariTap("编辑地址", onEdit)
                         Row(Modifier.weight(1f).heightIn(min = height).then(tap)
                             .graphicsLayer { alpha = 1f - .50f * editing }
-                            .padding(start = if (start && !privateMode) 12.dp else 2.dp, end = 2.dp),
+                            .padding(horizontal = 2.dp + 10.dp * compression)
+                            .padding(start = if (start && !privateMode) 10.dp else 0.dp),
                             horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
                             verticalAlignment = Alignment.CenterVertically) {
                             if (privateMode) Icon(SafariIcons.Private, "无痕浏览", Modifier.size(17.dp), colors.onSurface)
@@ -164,7 +169,7 @@ internal fun SafariAddressBar(
                                 url.isNotBlank() -> siteName(url).ifBlank { url }
                                 loading -> "正在加载…"
                                 privateMode -> "无痕搜索或输入网址"
-                                else -> "搜索或输入网站"
+                                else -> "搜索或输入网址"
                             }, color = if (url.isBlank()) colors.onSurfaceVariant else colors.onSurface,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = (15f - 2f * compression).sp)
                         }

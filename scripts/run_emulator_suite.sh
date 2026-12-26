@@ -232,8 +232,31 @@ record_failure() {
 save_failure_context() {
   local dest="test-results/failure-${1//#/_}"
   run_with_timeout 25 "$ADB_BIN" logcat -b all -d -t 10000 > "$dest-logcat.txt" 2>&1 || true
+  run_with_timeout 15 "$ADB_BIN" shell dumpsys window displays > "$dest-windows.txt" 2>&1 || true
   run_with_timeout 15 "$ADB_BIN" shell dumpsys activity exit-info dev.m0browser > "$dest-exit.txt" 2>&1 || true
   run_with_timeout 15 "$ADB_BIN" shell dumpsys meminfo > "$dest-memory.txt" 2>&1 || true
+}
+
+# A cold Pixel image can leave the launcher's own boot ANR on top of every Activity.
+# Only recover this exact system window on the disposable runner. Keep browser ANRs visible.
+check_launcher_focus() {
+  [[ "${GITHUB_ACTIONS:-}" == true ]] || return 0
+  local focus attempt
+  focus=$(adb_cmd shell dumpsys window displays | grep 'mCurrentFocus=' | tr -d '\r' || true)
+  printf '%s: %s\n' "$1" "$focus" >> test-results/window-focus.txt
+  if [[ "$focus" == *'Application Not Responding: com.google.android.apps.nexuslauncher}'* &&
+        "$(adb_cmd shell getprop ro.boot.qemu | tr -d '\r')" == 1 ]]; then
+    echo 'Recovering Pixel Launcher boot ANR before instrumentation' | tee -a test-results/window-focus.txt
+    adb_cmd shell am force-stop com.google.android.apps.nexuslauncher
+    for attempt in 1 2 3 4 5; do
+      sleep 1
+      focus=$(adb_cmd shell dumpsys window displays | grep 'mCurrentFocus=' | tr -d '\r' || true)
+      printf 'after recovery: %s\n' "$focus" >> test-results/window-focus.txt
+      [[ "$focus" != *'Application Not Responding: com.google.android.apps.nexuslauncher}'* ]] && return 0
+    done
+    echo 'Pixel Launcher ANR is still covering the emulator' >&2
+    return 1
+  fi
 }
 
 run_class() {
@@ -241,6 +264,7 @@ run_class() {
   shift
   local log="test-results/instrument-${cls//[^A-Za-z0-9_.]/_}.log"
   echo "=== Running $cls $* ==="
+  check_launcher_focus "$cls"
   adb_cmd logcat -c || true
   # Keep the last test name and crash messages on the host even when the emulator exits.
   local trace_pid=''

@@ -15,6 +15,8 @@ import android.view.View
 import android.view.WindowManager
 import android.webkit.WebView
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
@@ -382,6 +384,8 @@ class SafariUiTest {
         } finally { rule.mainClock.autoAdvance = true }
         rule.waitForIdle()
         val current = requireNotNull(host.currentSnapshot().selectedTabId)
+        rule.onNodeWithTag("start_preview_$current", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithTag("customize_start").assertDoesNotExist()
         val centerBeforeSwitch = rule.onNodeWithTag("tab_card_$current").assertIsDisplayed()
             .fetchSemanticsNode().boundsInRoot.center
         rule.onNodeWithText("无痕").performClick()
@@ -528,6 +532,7 @@ class SafariUiTest {
         val bridge = M0TestSupport.app().getBrowserBridgeBlocking(timeoutMs = 10_000L)
         val item = bridge.listBookmarks(second, null, 10u).items.single { it.url == second }
         pageAction("menu_library")
+        rule.onNodeWithTag("library_sheet").assertIsDisplayed()
         val remove = "remove_" + item.id
         rule.waitUntil(10_000L) { rule.onAllNodesWithTag(remove).fetchSemanticsNodes().isNotEmpty() }
         click(remove)
@@ -762,6 +767,8 @@ class SafariUiTest {
         try {
             rule.onNodeWithTag("tab_overview").assertExists()
             assertTrue(M0TestSupport.runOnMainSyncReturn { view.isShown })
+            rule.onNodeWithTag("close_tab_$tabId").assertDoesNotExist()
+            rule.onNodeWithTag("tabs_button").assertDoesNotExist()
             frame("25-lifting")
         } finally { rule.onRoot().performTouchInput { up() } }
         rule.waitForIdle()
@@ -798,7 +805,14 @@ class SafariUiTest {
         click("reading")
         rule.onNodeWithText("阅读列表").assertIsSelected()
         rule.onNodeWithTag("reading_row").assertIsDisplayed()
-        frame("27-reading")
+        if (captureMotion) {
+            M0TestSupport.runOnMainSync {
+                check(rule.activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE == 0)
+                check(host.currentSnapshot().tabs.none { it.mode == 1u })
+            }
+            val image = rule.onNodeWithTag("library_sheet").captureToImage().asAndroidBitmap()
+            File(reports, "motion-27-reading.png").outputStream().use { check(image.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+        }
         click("remove_reading")
         assertFalse(store.contains(url))
         rule.onNodeWithTag("reading_row").assertDoesNotExist()
@@ -847,6 +861,7 @@ class SafariUiTest {
         rule.onNodeWithText("无痕").performClick()
         rule.waitForIdle()
         assertTrue(secure())
+        rule.onNodeWithTag("start_preview_$tabId", useUnmergedTree = true).assertDoesNotExist()
         rule.onNodeWithText("普通 (", substring = true).performClick()
         rule.waitForIdle()
         assertFalse(secure())
@@ -870,11 +885,15 @@ class SafariUiTest {
         click("page_menu")
         rule.onNodeWithTag("save_reading").assertDoesNotExist()
         click("menu_library")
+        rule.onNodeWithTag("library_sheet").assertIsDisplayed()
+        rule.onNodeWithTag("new_private_button").assertDoesNotExist()
         rule.onNodeWithText("阅读列表").performClick().assertIsSelected()
         rule.onNodeWithTag("remove_reading").assertDoesNotExist()
         rule.onNodeWithText("加入阅读列表").assertDoesNotExist()
         rule.onNodeWithText("完成").performClick()
         rule.waitForIdle()
+        rule.onNodeWithTag("library_sheet").assertDoesNotExist()
+        rule.onNodeWithTag("new_private_button").assertDoesNotExist()
         M0TestSupport.runOnMainSync { host.handleRendererGoneForTest(previous) }
         rule.onNodeWithText("重新打开").assertIsDisplayed()
         assertTrue(secure())

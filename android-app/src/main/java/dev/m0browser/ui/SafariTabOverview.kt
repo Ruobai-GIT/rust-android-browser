@@ -25,6 +25,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.ImageBitmap
@@ -36,9 +37,13 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.toSize
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -71,9 +76,11 @@ internal fun SafariTabOverview(
     onPrivatePreview: (Boolean) -> Unit,
 ) {
     val privateGroup = session.privateGroup
+    val favorites = if (privateGroup || !prefs.favorites) emptyList() else startFavorites(state, prefs)
     val scope = rememberCoroutineScope()
     // Rotation can dispose the grid (and cancel its frame clock) during a confirmed close.
     LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { session.finishClose(model) }
+    val settled by remember(progress) { derivedStateOf { progress.value >= 1f } }
     val canAct = { state.showTabsPanel && session.closingId == null }
     val tabs = state.tabs.filter { it.mode == if (privateGroup) 1u else 0u }
         .filterNot { session.adding && it.isSelected }
@@ -112,6 +119,7 @@ internal fun SafariTabOverview(
     SafariTheme(privateGroup) {
         val colors = MaterialTheme.colorScheme
         Column(Modifier.fillMaxSize().background(colors.background).safeDrawingPadding().testTag("tab_overview")
+            .then(if (state.showTabsPanel && settled) Modifier else Modifier.clearAndSetSemantics { })
             .graphicsLayer { alpha = SafariMotion.showOverview(progress.value) },
             horizontalAlignment = Alignment.CenterHorizontally) {
             Row(Modifier.fillMaxWidth().graphicsLayer { translationY = -18.dp.toPx() * (1f - progress.value) }
@@ -157,7 +165,7 @@ internal fun SafariTabOverview(
                         contentPadding = PaddingValues(16.dp), horizontalArrangement = Arrangement.spacedBy(15.dp),
                         verticalArrangement = Arrangement.spacedBy(18.dp)) {
                         items(tabs, key = { it.tabId }) { tab ->
-                            TabCard(tab, model, prefs, photo, session, scope, progress, cardRatio,
+                            TabCard(tab, model, prefs, photo, favorites, session, scope, progress, cardRatio,
                                 Modifier.animateItem(fadeOutSpec = null,
                                     placementSpec = spring(dampingRatio = .91f, stiffness = 410f)),
                                 onSelect = { select(tab.tabId) }, onNew = { newTab(privateGroup) })
@@ -218,7 +226,7 @@ private class CardSwipe {
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun TabCard(
-    tab: TabInfoDto, model: BrowserViewModel, prefs: StartPreferences, photo: ImageBitmap?,
+    tab: TabInfoDto, model: BrowserViewModel, prefs: StartPreferences, photo: ImageBitmap?, favorites: List<Site>,
     session: OverviewSession, scope: CoroutineScope, progress: State<Float>, cardRatio: Float, modifier: Modifier,
     onSelect: () -> Unit, onNew: () -> Unit,
 ) {
@@ -234,7 +242,7 @@ private fun TabCard(
     val enabled = session.closingId == null
     DisposableEffect(session, tab.tabId) { onDispose { session.tiles.remove(tab.tabId) } }
     fun dismiss(direction: Float) {
-        if (session.closingId != null) return
+        if (session.closingId != null || !model.uiState.value.showTabsPanel || progress.value < 1f) return
         session.closingId = tab.tabId
         swipe.rebound?.cancel()
         // The overview owns a committed close so grid recycling cannot cancel it halfway.
@@ -311,11 +319,7 @@ private fun TabCard(
                     privateMode -> Icon(SafariIcons.Private, null, Modifier.size(44.dp), tint = colors.onSurfaceVariant)
                     else -> {
                         StartBackground(prefs.wallpaper, photo, Modifier.fillMaxSize())
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            if (prefs.favorites && prefs.suggestions) {
-                                Suggested.take(3).forEach { SiteIcon(it.url, 26.dp) }
-                            } else Icon(SafariIcons.Search, null, tint = colors.onSurfaceVariant)
-                        }
+                        StartPagePreview(prefs, favorites, Modifier.testTag("start_preview_" + tab.tabId))
                     }
                 }
             }
@@ -324,6 +328,60 @@ private fun TabCard(
             DropdownMenuItem(text = { Text(if (privateMode) "新建独立无痕会话" else "新建标签页") },
                 onClick = { menu = false; onNew() })
             DropdownMenuItem(text = { Text("关闭标签页", color = colors.error) }, onClick = { menu = false; dismiss(0f) })
+        }
+    }
+}
+
+/** An inert miniature made from the same preferences and artwork. No extra WebView or snapshot. */
+@Composable
+private fun StartPagePreview(prefs: StartPreferences, favorites: List<Site>, modifier: Modifier) {
+    val colors = MaterialTheme.colorScheme
+    val screen = LocalConfiguration.current.screenWidthDp.coerceAtLeast(1)
+    BoxWithConstraints(modifier.fillMaxSize().clipToBounds().clearAndSetSemantics { }) {
+        val original = LocalDensity.current
+        val scale = (maxWidth.value / screen).coerceIn(.12f, 1f)
+        val density = remember(original, scale) { Density(original.density * scale, original.fontScale) }
+        CompositionLocalProvider(LocalDensity provides density) {
+            val margin = (screen * .043f).dp.coerceIn(12.dp, 22.dp)
+            val columns = if (screen < 295) 3 else 4
+            val side = (((screen.dp - margin * 2) / columns) * .805f).coerceIn(48.dp, 80.dp)
+            Column(Modifier.align(Alignment.TopCenter).widthIn(max = 568.dp).fillMaxWidth()
+                .wrapContentHeight(align = Alignment.Top, unbounded = true).padding(horizontal = margin)) {
+                Row(Modifier.padding(top = 6.dp, bottom = 22.dp).fillMaxWidth().glass(3.dp)) {
+                    listOf(SafariIcons.Grid, SafariIcons.Book, SafariIcons.Reading, SafariIcons.History).forEach { icon ->
+                        Box(Modifier.weight(1f).height(48.dp).padding(4.dp)
+                            .then(if (icon == SafariIcons.Grid) Modifier.background(colors.background, CircleShape) else Modifier),
+                            contentAlignment = Alignment.Center) {
+                            Icon(icon, null, Modifier.size(if (icon == SafariIcons.Reading) 26.dp else 20.dp), colors.onSurface)
+                        }
+                    }
+                }
+                if (prefs.intro) StartIntroduction()
+                if (prefs.favorites) {
+                    Row(Modifier.fillMaxWidth().padding(top = if (prefs.intro) 19.dp else 0.dp).height(48.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Text("个人收藏", Modifier.weight(1f), fontWeight = FontWeight.Bold, fontSize = 20.sp)
+                        Icon(SafariIcons.Plus, null, Modifier.size(48.dp).padding(15.dp))
+                    }
+                    favorites.take(columns * 2).chunked(columns).forEach { row ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            row.forEach { site ->
+                                Column(Modifier.width(side).padding(bottom = 12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                                    SiteIcon(site.url, side)
+                                    Text(site.title, Modifier.padding(top = 6.dp), fontSize = 13.sp, lineHeight = 18.sp,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                            repeat(columns - row.size) { Spacer(Modifier.width(side)) }
+                        }
+                    }
+                }
+                if (!prefs.intro && prefs.privacy) {
+                    Text("隐私报告", Modifier.padding(top = 18.dp, bottom = 11.dp), fontWeight = FontWeight.Bold, fontSize = 20.sp)
+                    Icon(SafariIcons.Shield, null, Modifier.fillMaxWidth().background(colors.surface, RoundedCornerShape(20.dp))
+                        .padding(18.dp).height(26.dp), tint = colors.onSurfaceVariant)
+                }
+            }
         }
     }
 }

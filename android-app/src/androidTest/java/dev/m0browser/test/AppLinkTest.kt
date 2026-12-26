@@ -11,6 +11,10 @@ import android.view.InputDevice
 import android.view.MotionEvent
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -173,6 +177,34 @@ class AppLinkTest {
         main { host.closeTab(next) }
         awaitPage(SOURCE)
         assertTrue(received.isEmpty())
+        assertTrue(launches.isEmpty())
+    }
+
+    @Test fun keepingLinksOnTheWebForOneSiteCanBeReversed() {
+        fun toggle(expected: String) {
+            rule.onNodeWithTag("page_menu").performClick()
+            rule.onNodeWithTag("site_app_links").assertIsDisplayed().performClick()
+            rule.onNodeWithTag("site_app_links").assertTextContains(expected)
+            rule.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.Dismiss), useUnmergedTree = true)
+                .performSemanticsAction(SemanticsActions.Dismiss)
+            rule.waitForIdle()
+        }
+        toggle("已禁止此网站打开 App")
+        try {
+            tapLink("intent://article/42#Intent;scheme=compassdemo;package=dev.m0browser.test;" +
+                "S.browser_fallback_url=${Uri.encode(FALLBACK)};end")
+            awaitPage(FALLBACK)
+            rule.onNodeWithTag("app_link_prompt").assertDoesNotExist()
+            assertTrue(launches.isEmpty())
+            assertTrue(received.isEmpty())
+        } finally {
+            toggle("打开 App 前询问")
+        }
+        main { host.submitAddressInput(tab, SOURCE) }
+        tapLink(CUSTOM)
+        prompt()
+        rule.onNodeWithTag("app_link_web").performClick()
+        awaitPage(SOURCE)
         assertTrue(launches.isEmpty())
     }
 

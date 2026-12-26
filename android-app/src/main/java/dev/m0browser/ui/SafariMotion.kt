@@ -37,6 +37,7 @@ import androidx.compose.ui.unit.dp
 internal object SafariMotion {
     val settle = CubicBezierEasing(.2f, .8f, .23f, 1f)
     val travel = CubicBezierEasing(.25f, .08f, .16f, 1f)
+    val collapse = CubicBezierEasing(.31f, .06f, .26f, 1f)
     const val chromeMs = 220
     const val overviewMs = 320
 

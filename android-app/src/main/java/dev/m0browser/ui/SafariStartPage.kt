@@ -6,6 +6,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -48,6 +49,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.PathParser
@@ -73,12 +75,16 @@ internal val Suggested = listOf(
 )
 
 @Composable
-internal fun SafariStartPage(state: BrowserUiState, model: BrowserViewModel, prefs: StartPreferences,
-    onMenu: () -> Unit, edit: () -> Unit) {
-    val favorites = remember(state.bookmarks, prefs.suggestions) {
+internal fun startFavorites(state: BrowserUiState, prefs: StartPreferences): List<Site> =
+    remember(state.bookmarks, prefs.suggestions) {
         val pinned = state.bookmarks.map { Site(it.title.ifBlank { siteName(it.url) }, it.url) }
         (pinned + if (prefs.suggestions) Suggested else emptyList()).distinctBy { it.url }.take(if (pinned.size > 8) 12 else 8)
     }
+
+@Composable
+internal fun SafariStartPage(state: BrowserUiState, model: BrowserViewModel, prefs: StartPreferences,
+    onMenu: () -> Unit, edit: () -> Unit) {
+    val favorites = startFavorites(state, prefs)
     val frequent = remember(state.visits) {
         state.visits.groupBy { siteName(it.url) }.values.filter { it.size >= 2 }
             .sortedByDescending { it.size }.take(2).map { it.first() }
@@ -87,17 +93,13 @@ internal fun SafariStartPage(state: BrowserUiState, model: BrowserViewModel, pre
     var editingFavorite by remember { mutableStateOf(false) }
     val colors = MaterialTheme.colorScheme
     val scroll = rememberLazyListState()
-    fun openSection(name: String) {
-        model.setLibraryTab(name)
-        model.toggleLibraryPanel(true)
-    }
     BoxWithConstraints(Modifier.fillMaxSize().testTag("start_page"), contentAlignment = Alignment.TopCenter) {
         val columns = if (maxWidth < 295.dp) 3 else 4
         val margin = (maxWidth * .043f).coerceIn(12.dp, 22.dp)
         val tileSize = (((maxWidth - margin * 2) / columns) * .805f).coerceIn(48.dp, 80.dp)
         val width = Modifier.widthIn(max = 568.dp).fillMaxWidth().padding(horizontal = margin)
         LazyColumn(width.fillMaxSize().testTag("start_content"), state = scroll,
-            contentPadding = PaddingValues(top = 73.dp, bottom = 78.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            contentPadding = PaddingValues(top = 76.dp, bottom = 88.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             item(key = "intro") {
                 AnimatedVisibility(prefs.intro, modifier = Modifier.blockWhen(!prefs.intro), exit = fadeOut(tween(115)) +
                     shrinkVertically(tween(240, easing = SafariMotion.settle), shrinkTowards = Alignment.Top)) {
@@ -191,13 +193,22 @@ internal fun SafariStartPage(state: BrowserUiState, model: BrowserViewModel, pre
             }
             item { Spacer(Modifier.navigationBarsPadding()) }
         }
+        // Fade the scrolling text before it passes under the floating glass. Keep the wallpaper
+        // visible through the gaps, and move the bottom fade with the editor above the IME.
+        val base = colors.background
+        val clear = base.copy(alpha = 0f)
+        Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().imePadding()
+            .background(Brush.verticalGradient(0f to clear, .40f to base.copy(.66f), 1f to base.copy(.90f)))
+            .navigationBarsPadding().height(101.dp))
+        if (scroll.canScrollBackward) Box(Modifier.fillMaxWidth().height(73.dp)
+            .background(Brush.verticalGradient(0f to base.copy(.97f), .55f to base.copy(.75f), 1f to clear)))
         // Keep the picker stationary while content moves underneath it.
         Row(width.padding(top = 6.dp).glass(3.dp).testTag("start_sections"),
             verticalAlignment = Alignment.CenterVertically) {
             StartAction(SafariIcons.Grid, "起始页菜单", "page_menu", true, onMenu)
-            StartAction(SafariIcons.Book, "书签", "library", false) { openSection("bookmarks") }
-            StartAction(SafariIcons.Reading, "阅读列表", "reading", false) { openSection("reading") }
-            StartAction(SafariIcons.History, "历史记录", "history", false) { openSection("history") }
+            StartAction(SafariIcons.Book, "书签", "library", false) { model.openLibrary("bookmarks") }
+            StartAction(SafariIcons.Reading, "阅读列表", "reading", false) { model.openLibrary("reading") }
+            StartAction(SafariIcons.History, "历史记录", "history", false) { model.openLibrary("history") }
         }
     }
     if (editingFavorite) AddFavoriteDialog(model, onDismiss = { editingFavorite = false })

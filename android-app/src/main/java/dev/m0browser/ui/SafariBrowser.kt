@@ -38,6 +38,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
@@ -88,7 +89,7 @@ internal fun SafariBrowser(
     }
     fun dismissSheet() {
         sheet = null
-        if (state.showLibraryPanel) model.toggleLibraryPanel(false)
+        if (state.showLibraryPanel) model.dismissLibrary()
         if (state.showDownloads) model.dismissDownloads()
     }
     val page = model.selectedView()
@@ -117,7 +118,7 @@ internal fun SafariBrowser(
     val edit = chrome.animateFloat(transitionSpec = {
         tween(if (targetState) 255 else 225, easing = SafariMotion.settle)
     }, label = "address edit") { if (it) 1f else 0f }
-    val shrink = animateFloatAsState(collapse.floatValue, tween(205, easing = SafariMotion.settle), label = "address collapse")
+    val shrink = animateFloatAsState(collapse.floatValue, tween(210, easing = SafariMotion.collapse), label = "address collapse")
     val compact = collapse.floatValue > 0f && draft == null
     val moving by remember(shrink, collapse) { derivedStateOf {
         shrink.value != collapse.floatValue || (shrink.value > 0f && shrink.value < 1f)
@@ -144,7 +145,8 @@ internal fun SafariBrowser(
             }
             val hidden = parked || (state.showTabsPanel && !sameGroup)
             val surface = if (session == null) Modifier else Modifier
-                .zIndex(if (hidden) -1f else 0f).blockWhen(!lift.dragging)
+                .zIndex(if (hidden) -1f else 0f)
+                .then(if (lift.dragging) Modifier.clearAndSetSemantics { } else Modifier.blockWhen(true))
             Box(Modifier.fillMaxSize().then(surface)) {
                 if (start && !privateMode) {
                     val background = if (session == null) Modifier else Modifier
@@ -238,6 +240,8 @@ internal fun SafariBrowser(
                 state.showLibraryPanel -> Sheet.Library
                 else -> sheet
             }
+            // A panel takes over the existing sheet. Closing it must not uncover its old menu.
+            if (sheet != null && sheet != shown) SideEffect { sheet = null }
             val offer = state.downloadOffer
             val appLink = state.appLink
             if (appLink != null && !active) key(appLink) {
@@ -280,16 +284,16 @@ private fun BrowserSheet(
     ModalBottomSheet(onDismissRequest = { if (!closing) dismiss() }, sheetState = sheetState,
         containerColor = colors.surfaceContainer, contentColor = colors.onSurface,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)) {
-        if (shown == Sheet.Library) SafariLibrary(state, model, { finish() }, ::finish)
-        else {
-            val settings = updateTransition(shown, label = "page settings")
-            val moving = settings.isRunning || settings.currentState != settings.targetState
-            settings.AnimatedContent(modifier = Modifier.blockWhen(moving), transitionSpec = {
-                (slideInHorizontally(tween(SafariMotion.chromeMs, easing = SafariMotion.settle)) { it / 8 } +
-                    fadeIn(tween(155, delayMillis = 40))) togetherWith fadeOut(tween(95))
-            }) { page ->
-                if (page == Sheet.Downloads) DownloadPanel(state, model) { finish() }
-                else Column(Modifier.verticalScroll(rememberScrollState())) {
+        val settings = updateTransition(shown, label = "page settings")
+        val moving = settings.isRunning || settings.currentState != settings.targetState
+        settings.AnimatedContent(modifier = Modifier.blockWhen(moving || closing), transitionSpec = {
+            (slideInHorizontally(tween(SafariMotion.chromeMs, easing = SafariMotion.settle)) { it / 8 } +
+                fadeIn(tween(155, delayMillis = 40))) togetherWith fadeOut(tween(95))
+        }) { page ->
+            when (page) {
+                Sheet.Library -> SafariLibrary(state, model, { finish() }, ::finish)
+                Sheet.Downloads -> DownloadPanel(state, model) { finish() }
+                Sheet.Page, Sheet.Start -> Column(Modifier.verticalScroll(rememberScrollState())) {
                     if (page == Sheet.Page) PageMenu(state, model, ::finish, editStart)
                     else StartSettings(prefs) { finish() }
                 }
