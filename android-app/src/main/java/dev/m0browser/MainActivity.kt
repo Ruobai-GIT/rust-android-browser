@@ -244,6 +244,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        viewModel.dismissAppLink()
         if (::host.isInitialized) host.saveNormalTabsNow()
         super.onPause()
     }

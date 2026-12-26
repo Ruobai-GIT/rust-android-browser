@@ -165,7 +165,8 @@ object NavigationSecurityPolicy {
     }
 
     /**
-     * Allowed external ACTION_VIEW schemes: ONLY http/https. mailto/tel/intent/file/content/javascript are never auto-launched.
+     * Incoming ACTION_VIEW and browser history accept only web addresses. Outbound app offers
+     * have a separate user-gesture and confirmation boundary in AppLinks.
      */
     fun isAllowedExternalViewUri(raw: String): Boolean {
         val s = raw.trim()

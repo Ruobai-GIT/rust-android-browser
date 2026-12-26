@@ -99,10 +99,13 @@ if src.exists():
 PY
 }
 
-trap collect_reports EXIT
-
 echo "=== Waiting for emulator (adb=$ADB_BIN) ==="
 run_with_timeout 120 "$ADB_BIN" wait-for-device
+# This suite resets test data and forcibly terminates processes. Pin adb to an emulator.
+serial=$(adb_cmd get-serialno | tr -d '\r')
+[[ "$serial" =~ ^emulator-[0-9]+$ ]] || { echo "Refusing to run on $serial" >&2; exit 1; }
+export ANDROID_SERIAL="$serial"
+trap collect_reports EXIT
 for i in $(seq 1 180); do
   BOOT=$(adb_cmd shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)
   if [ "$BOOT" = "1" ]; then break; fi
@@ -131,10 +134,6 @@ for attempt in 1 2 3 4 5; do
   echo "Waiting for package manager (attempt $attempt)..."
   sleep 5
 done
-# This suite resets test data and forcibly terminates processes. Pin adb to an emulator.
-serial=$(adb_cmd get-serialno | tr -d '\r')
-[[ "$serial" =~ ^emulator-[0-9]+$ ]] || { echo "Refusing to run on $serial" >&2; exit 1; }
-export ANDROID_SERIAL="$serial"
 if [ -n "${UPGRADE_FROM_RUN_ID:-}" ]; then
   # The optional update check starts on an empty GitHub emulator. No clean-install fallback.
   [[ "$(adb_cmd shell getprop ro.build.version.sdk | tr -d '\r')" == 35 ]]
@@ -339,11 +338,18 @@ run_class "StorageAndRulesTest"
 
 # End-to-end address bar UI input test (simulated IME typing + Go button).
 run_class "AddressBarInputUiTest"
+# Android 12+ requires a user-approved domain before resolving a web link to a non-browser.
+# The test package alone owns this reserved example domain on an ephemeral emulator.
+if [[ "${GITHUB_ACTIONS:-}" == true && "$(tr -d '\r' < test-results/sdk.txt)" -ge 31 ]]; then
+  adb_cmd shell pm set-app-links-user-selection --user 0 --package dev.m0browser.test true links.example.test
+fi
 if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ "$SUITE" = "full" ]; then
   run_class "SafariUiTest" -e captureMotion true
+  run_class "AppLinkTest" -e captureMotion true
   run_class "DownloadTest" -e captureDownloads true
 else
   run_class "SafariUiTest"
+  run_class "AppLinkTest"
   run_class "DownloadTest"
 fi
 run_class "ExternalViewIntentTest"

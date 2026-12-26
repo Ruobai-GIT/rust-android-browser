@@ -192,6 +192,14 @@ internal fun PageMenu(state: BrowserUiState, model: BrowserViewModel, afterDismi
                 }
             }
             HorizontalDivider()
+            if (!privateMode && state.activePage != null) {
+                var stay by remember(url) { androidx.compose.runtime.mutableStateOf(model.keepLinksOnWeb(url)) }
+                SheetAction(if (stay) "已禁止此网站打开 App" else "打开 App 前询问",
+                    if (stay) SafariIcons.Lock else SafariIcons.OpenApp, Modifier.testTag("site_app_links")) {
+                    stay = !stay
+                    model.setKeepLinksOnWeb(url, stay)
+                }
+            }
             if (!privateMode && state.pageError == null) {
                 SheetAction(if (bookmark == null) "添加到收藏夹" else "已在收藏夹中",
                     if (bookmark == null) SafariIcons.Bookmark else SafariIcons.Check,

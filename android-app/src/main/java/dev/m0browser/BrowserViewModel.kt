@@ -1,9 +1,14 @@
 package dev.m0browser
 
 import android.app.Application
+import android.net.Uri
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.m0browser.browser.BrowserHost
+import dev.m0browser.browser.AppLinkOffer
+import dev.m0browser.browser.AppLinks
+import dev.m0browser.browser.AppTarget
 import dev.m0browser.browser.NavigationSecurityPolicy
 import dev.m0browser.browser.ProfileController
 import dev.m0browser.browser.reconcileAfterClearData
@@ -30,6 +35,7 @@ data class BrowserUiState(
     val showTabsPanel: Boolean = false,
     val showLibraryPanel: Boolean = false,
     val showDownloads: Boolean = false,
+    val appLink: AppLinkOffer? = null,
     val downloadOffer: DownloadOffer? = null,
     val libraryTab: String = "bookmarks", // bookmarks | history
     val bookmarks: List<BookmarkDto> = emptyList(),
@@ -63,6 +69,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     val uiState: StateFlow<BrowserUiState> = _uiState
 
     private var host: BrowserHost? = null
+    private val linkSettings = app.getSharedPreferences("app_links", Application.MODE_PRIVATE)
     private data class PendingInput(val text: String, val previousBinding: ViewBindingDto? = null)
     private var pendingInput: PendingInput? = null
     private var libraryJob: Job? = null
@@ -82,9 +89,23 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
 
         override fun onDownloadRequested(binding: ViewBindingDto, request: DownloadRequest) {
             val state = uiState.value
-            if (state.showTabsPanel || state.showLibraryPanel || state.showDownloads || state.downloadOffer != null) return
+            if (state.showTabsPanel || state.showLibraryPanel || state.showDownloads || state.downloadOffer != null || state.appLink != null) return
             if (selectedView()?.binding != binding) return
             _uiState.value = state.copy(downloadOffer = DownloadOffer(binding, request), statusMessage = null)
+        }
+
+        override fun onAppLinkRequested(offer: AppLinkOffer): Boolean {
+            val state = uiState.value
+            if (state.showTabsPanel || state.showLibraryPanel || state.showDownloads || state.downloadOffer != null ||
+                state.appLink != null || state.activePage?.confirmedUrl != offer.source ||
+                selectedView()?.binding != offer.binding || appRef.pendingActivity?.lifecycle?.currentState != Lifecycle.State.RESUMED) return false
+            if (!offer.privateMode && keepLinksOnWeb(offer.source)) {
+                host?.continueOnWeb(offer)
+                if (offer.link.webUrl == null) _uiState.value = state.copy(statusMessage = "此网站已设置为留在浏览器中")
+                return true
+            }
+            _uiState.value = state.copy(appLink = offer, statusMessage = null)
+            return true
         }
 
         override fun onStateChanged(snapshot: BrowserSnapshotDto, statusMessage: String?) {
@@ -92,6 +113,9 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
             previews.retain(snapshot.tabs)
             _uiState.value = _uiState.value.copy(
                 snapshot = snapshot,
+                appLink = uiState.value.appLink?.takeIf {
+                    page != null && it.binding == page.binding && it.source == page.lastTopUrl && page.lastManualError == null
+                },
                 downloadOffer = uiState.value.downloadOffer?.takeIf { it.binding == page?.binding },
                 showDownloads = uiState.value.showDownloads && (uiState.value.selectedTab == null ||
                     uiState.value.snapshot?.selectedTabId == snapshot.selectedTabId),
@@ -144,6 +168,52 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
 
     private var fileChooserListener: BrowserHost.FileChooserListener? = null
 
+    private fun siteKey(url: String): String? {
+        val uri = Uri.parse(url)
+        val host = uri.host?.lowercase() ?: return null
+        return "${uri.scheme}://$host:${uri.port}"
+    }
+
+    fun keepLinksOnWeb(url: String): Boolean = siteKey(url)?.let { linkSettings.getBoolean(it, false) } == true
+
+    fun setKeepLinksOnWeb(url: String, enabled: Boolean) {
+        val tab = uiState.value.activePage ?: return
+        if (tab.mode != 0u || tab.confirmedUrl != url) return
+        val key = siteKey(url) ?: return
+        val edit = linkSettings.edit()
+        if (enabled) edit.putBoolean(key, true) else edit.remove(key)
+        edit.apply()
+    }
+
+    fun dismissAppLink() {
+        if (uiState.value.appLink != null) _uiState.value = uiState.value.copy(appLink = null)
+    }
+
+    fun resolveAppLink(offer: AppLinkOffer, app: AppTarget?) {
+        val h = host ?: return
+        if (uiState.value.appLink !== offer) return
+        dismissAppLink()
+        val activity = appRef.pendingActivity ?: return
+        if (activity.lifecycle.currentState != Lifecycle.State.RESUMED || !h.isCurrentLink(offer)) return
+        if (app == null) {
+            h.continueOnWeb(offer)
+            return
+        }
+        if (app !in offer.targets) return
+        if (app in AppLinks.targets(activity, offer.link)) {
+            try {
+                activity.startActivity(offer.link.intent(app.packageName))
+                return
+            } catch (_: android.content.ActivityNotFoundException) {
+                // The app might have been removed since the user saw the prompt.
+            } catch (_: SecurityException) {
+                // Respect Android's restrictions and stay on the web.
+            }
+        }
+        _uiState.value = uiState.value.copy(statusMessage = "无法打开此应用，已留在浏览器中")
+        h.continueOnWeb(offer)
+    }
+
     fun openExternalUrl(url: String) {
         val h = checkNotNull(host)
         capturePreview()
@@ -154,7 +224,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
 
     fun openDownloads() {
         _uiState.value = uiState.value.copy(showDownloads = true, showTabsPanel = false,
-            showLibraryPanel = false, downloadOffer = null)
+            showLibraryPanel = false, downloadOffer = null, appLink = null)
     }
 
     fun dismissDownloads() {
@@ -311,11 +381,13 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun toggleTabsPanel(show: Boolean) {
+        if (show) dismissAppLink()
         if (show) capturePreview()
         _uiState.value = _uiState.value.copy(showTabsPanel = show, showLibraryPanel = if (show) false else _uiState.value.showLibraryPanel)
     }
 
     fun toggleLibraryPanel(show: Boolean) {
+        if (show) dismissAppLink()
         _uiState.value = _uiState.value.copy(
             showLibraryPanel = show,
             showTabsPanel = false,
@@ -354,6 +426,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 val result = withContext(Dispatchers.IO) { b.clearData(scope.toUInt(), includeBookmarks) }
+                if (result.siteDataCleared || scope == 2 || scope == 0) linkSettings.edit().clear().apply()
                 host?.reconcileAfterClearData(result.savedTabsCleared, scope == 2, result.siteDataCleared)
                 if (result.savedTabsCleared || result.siteDataCleared) previews.clear()
                 // A saved-tab clear can leave only a hidden private WebView. Stay in normal mode.

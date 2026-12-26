@@ -87,6 +87,7 @@ class BrowserHost(
         fun onStateChanged(snapshot: BrowserSnapshotDto, statusMessage: String?)
         fun onVisitRecorded() = Unit
         fun onDownloadRequested(binding: ViewBindingDto, request: DownloadRequest) = Unit
+        fun onAppLinkRequested(offer: AppLinkOffer): Boolean = false
     }
 
     fun interface FileChooserListener : Listener {
@@ -657,6 +658,44 @@ class BrowserHost(
         }
     }
 
+    fun isCurrentLink(offer: AppLinkOffer): Boolean {
+        val inst = getSelectedViewInstance() ?: return false
+        return inst.binding == offer.binding && inst.lastTopUrl == offer.source &&
+            inst.webView.url == offer.source && inst.lastManualError == null && !inst.sslErrorPending &&
+            inst.webView.isShown && inst.webView.isAttachedToWindow && (inst.mode == 1) == offer.privateMode &&
+            bridge.snapshot().tabs.any { it.tabId == inst.tabId && it.isSelected && !it.loading && it.confirmedUrl == offer.source }
+    }
+
+    private fun offerAppLink(inst: ViewInstance, request: WebResourceRequest, url: String): Boolean {
+        if (!AppLinks.eligible(request) || !inst.webView.hasWindowFocus() || inst.lastTopUrl.isEmpty()) return false
+        val link = AppLinks.parse(url) ?: return false
+        val web = NavigationSecurityPolicy.isWebUrl(url)
+        // Following ordinary links within a website must not interrupt reading or jump out to a browser.
+        if (web && link.uri.host.equals(Uri.parse(inst.lastTopUrl).host, ignoreCase = true)) return false
+        val offer = AppLinkOffer(inst.binding, inst.lastTopUrl, link, AppLinks.targets(appContext, link), inst.mode == 1)
+        if (!isCurrentLink(offer)) return false
+        if (offer.targets.isEmpty()) {
+            if (web) return false
+            if (link.webUrl != null) continueOnWeb(offer)
+            else emitPageState(inst, "没有可打开此链接的应用，已保留当前网页")
+            return true
+        }
+        return synchronized(listeners) { listeners.toList() }.any { it.onAppLinkRequested(offer) }
+    }
+
+    fun continueOnWeb(offer: AppLinkOffer) {
+        val target = offer.link.webUrl ?: return
+        val view = getSelectedViewInstance()?.webView ?: return
+        // Avoid re-entering shouldOverrideUrlLoading. Resolve the web URL through the regular Rust path.
+        view.post {
+            val activity = activityRef?.get() ?: return@post
+            if (isCurrentLink(offer) && !activity.isFinishing && !activity.isDestroyed &&
+                (activity as? androidx.lifecycle.LifecycleOwner)?.lifecycle?.currentState == androidx.lifecycle.Lifecycle.State.RESUMED) {
+                submitAddressInput(offer.binding.tabId, target)
+            }
+        }
+    }
+
     private inner class M0WebViewClient(private val expectedTabId: String) : WebViewClient() {
         private fun liveInstance(view: WebView): ViewInstance? {
             val inst = viewInstanceByWebView[view] ?: return null
@@ -671,9 +710,9 @@ class BrowserHost(
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
             val inst = liveInstance(view) ?: return true
             val url = request.url.toString()
-            // Non-http(s) schemes are ALWAYS blocked (never return false to let WebView / Intent parse them).
+            // Non-web schemes are always consumed here. A visible user gesture may present an offer.
             if (!NavigationSecurityPolicy.isWebUrl(url)) {
-                emitPageState(inst, "已拦截非网页协议跳转（仅允许 http/https）")
+                if (!offerAppLink(inst, request, url)) emitPageState(inst, "已拦截非网页协议跳转")
                 return true
             }
             if (!request.isForMainFrame) {
@@ -687,6 +726,7 @@ class BrowserHost(
                 return true
             }
             val target = decision.url ?: url
+            if (offerAppLink(inst, request, target)) return true
             if (request.isRedirect) {
                 inst.redirectUrls.add(target)
                 inst.callbackTracker.onRedirectUrl(target)

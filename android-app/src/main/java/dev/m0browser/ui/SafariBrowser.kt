@@ -255,7 +255,10 @@ internal fun SafariBrowser(
                 else -> sheet
             }
             val offer = state.downloadOffer
-            if (offer != null && !active) key(offer) {
+            val appLink = state.appLink
+            if (appLink != null && !active) key(appLink) {
+                AppLinkPrompt(appLink, model)
+            } else if (offer != null && !active) key(offer) {
                 DownloadPrompt(offer, model)
             } else if (shown != null && !active) key(tab?.tabId) {
                 BrowserSheet(shown, state, model, prefs, ::dismissSheet) { sheet = Sheet.Start }
