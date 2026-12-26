@@ -7,9 +7,14 @@ import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -30,6 +35,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.setValue
@@ -98,7 +104,9 @@ internal fun StartSettings(prefs: StartPreferences, onDone: () -> Unit) {
             TextButton(onClick = onDone) { Text("完成", fontSize = 17.sp) }
         }
         SettingToggle("收藏夹", prefs.favorites) { prefs.favorites = it; prefs.save() }
-        if (prefs.favorites) {
+        AnimatedVisibility(visible = prefs.favorites,
+            enter = fadeIn(tween(135)) + expandVertically(tween(200, easing = SafariMotion.settle)),
+            exit = fadeOut(tween(100)) + shrinkVertically(tween(170, easing = SafariMotion.settle))) {
             SettingToggle("显示推荐网站", prefs.suggestions) { prefs.suggestions = it; prefs.save() }
         }
         SettingToggle("经常访问", prefs.frequent) { prefs.frequent = it; prefs.save() }
@@ -107,7 +115,7 @@ internal fun StartSettings(prefs: StartPreferences, onDone: () -> Unit) {
         Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
             listOf("lake" to "山湖", "plain" to "纯色", "photo" to "选取照片").forEach { (key, name) ->
                 val chosen = if (key == "photo") prefs.wallpaper.startsWith("content:") else key == prefs.wallpaper
-                Column(Modifier.weight(1f).clickable(role = Role.Button) {
+                Column(Modifier.weight(1f).safariTap {
                     if (key == "photo") picker.launch(arrayOf("image/*")) else setBackground(key)
                 }, horizontalAlignment = Alignment.CenterHorizontally) {
                     val colors = MaterialTheme.colorScheme
@@ -133,26 +141,34 @@ private fun SettingToggle(label: String, value: Boolean, update: (Boolean) -> Un
     }
 }
 
+/** One decode per visible wallpaper. All start-page cards share the same immutable image. */
 @Composable
-internal fun StartBackground(wallpaper: String, modifier: Modifier = Modifier) {
+internal fun rememberWallpaper(wallpaper: String, visible: Boolean): ImageBitmap? {
+    if (!visible || !wallpaper.startsWith("content:")) return null
+    val resolver = LocalContext.current.applicationContext.contentResolver
+    return key(wallpaper) {
+        produceState<ImageBitmap?>(null) {
+            value = withContext(Dispatchers.IO) {
+                try {
+                    val source = ImageDecoder.createSource(resolver, Uri.parse(wallpaper))
+                    ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                        val scale = minOf(1f, 2048f / maxOf(info.size.width, info.size.height))
+                        decoder.setTargetSize((info.size.width * scale).toInt().coerceAtLeast(1),
+                            (info.size.height * scale).toInt().coerceAtLeast(1))
+                    }.asImageBitmap()
+                } catch (_: Exception) { null }
+            }
+        }.value
+    }
+}
+
+@Composable
+internal fun StartBackground(wallpaper: String, photo: ImageBitmap?, modifier: Modifier = Modifier) {
     val dark = isSystemInDarkTheme()
-    val context = LocalContext.current
     Box(modifier.background(MaterialTheme.colorScheme.background)) {
         when {
             wallpaper == "plain" -> Unit
             wallpaper.startsWith("content:") -> {
-                val photo by produceState<ImageBitmap?>(null, wallpaper) {
-                    value = withContext(Dispatchers.IO) {
-                        try {
-                            val source = ImageDecoder.createSource(context.contentResolver, Uri.parse(wallpaper))
-                            ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
-                                val scale = minOf(1f, 2048f / maxOf(info.size.width, info.size.height))
-                                decoder.setTargetSize((info.size.width * scale).toInt().coerceAtLeast(1),
-                                    (info.size.height * scale).toInt().coerceAtLeast(1))
-                            }.asImageBitmap()
-                        } catch (_: Exception) { null }
-                    }
-                }
                 photo?.let {
                     Image(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                     val tint = if (dark) Color.Black else Color.White

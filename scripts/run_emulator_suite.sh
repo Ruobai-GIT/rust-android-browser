@@ -247,7 +247,11 @@ run_class "StorageAndRulesTest"
 
 # End-to-end address bar UI input test (simulated IME typing + Go button).
 run_class "AddressBarInputUiTest"
-run_class "SafariUiTest"
+if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ "$SUITE" = "full" ]; then
+  run_class "SafariUiTest" -e captureMotion true
+else
+  run_class "SafariUiTest"
+fi
 run_class "ExternalViewIntentTest"
 
 if [ "$SUITE" = "api29" ]; then

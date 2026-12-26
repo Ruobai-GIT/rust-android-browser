@@ -63,7 +63,8 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     private var libraryJob: Job? = null
     internal val previews = TabPreviews()
 
-    fun selectedWebView(): WebView? = host?.getSelectedViewInstance()?.webView
+    // The UI already has a snapshot. Avoid another Rust round trip on each recomposition.
+    fun selectedWebView(): WebView? = uiState.value.snapshot?.selectedTabId?.let { host?.getViewInstance(it)?.webView }
 
     private fun capturePreview() {
         val tab = uiState.value.selectedTab ?: return

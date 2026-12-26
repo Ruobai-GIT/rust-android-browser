@@ -1,8 +1,18 @@
 package dev.m0browser.test
 
+import android.animation.ValueAnimator
+import android.graphics.Bitmap
+import android.os.Handler
+import android.os.Looper
+import android.view.PixelCopy
 import android.view.View
 import android.view.WindowManager
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextEquals
@@ -12,11 +22,14 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipe
 import androidx.compose.ui.test.swipeLeft
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import androidx.webkit.WebViewFeature
 import dev.m0browser.MainActivity
 import dev.m0browser.browser.TestPages
@@ -29,6 +42,9 @@ import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 @RunWith(AndroidJUnit4::class)
 class SafariUiTest {
@@ -102,6 +118,132 @@ class SafariUiTest {
         }
         rule.waitForIdle()
         rule.onNodeWithTag("connection_https_secure", useUnmergedTree = true).assertIsDisplayed()
+    }
+
+    // Only enabled on a fresh GitHub emulator. Capture this app window, never the display or a private tab.
+    private fun frame(name: String) {
+        if (InstrumentationRegistry.getArguments().getString("captureMotion") != "true") return
+        rule.waitForIdle()
+        val window = rule.activity.window
+        val ready = CountDownLatch(1)
+        var status = -1
+        val bitmap = M0TestSupport.runOnMainSyncReturn {
+            check(window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE == 0)
+            check(host.currentSnapshot().tabs.none { it.mode == 1u })
+            val decor = window.decorView
+            val image = Bitmap.createBitmap(decor.width, decor.height, Bitmap.Config.ARGB_8888)
+            decor.postOnAnimation {
+                decor.postOnAnimation {
+                    PixelCopy.request(window, image, { status = it; ready.countDown() }, Handler(Looper.getMainLooper()))
+                }
+            }
+            image
+        }
+        try {
+            assertTrue(ready.await(8, TimeUnit.SECONDS))
+            assertEquals(PixelCopy.SUCCESS, status)
+            val reports = File(M0TestSupport.context().getExternalFilesDir(null), "m0-reports").apply { mkdirs() }
+            File(reports, "motion-$name.png").outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    @Test
+    fun overviewMovesTheLivePageAndReturnsToTheSameWebView() {
+        val url = TestPages.BASE + "p9710.html"
+        visit(url)
+        val view = M0TestSupport.runOnMainSyncReturn { requireNotNull(host.getViewInstance(tabId)?.webView) }
+        // Distinct bands give the frame samples visible edges without loading any remote assets.
+        M0TestSupport.evalJsBlocking(host, tabId, """
+            document.body.style='margin:0;background:#f8f5eb;color:#123947;font-family:sans-serif';
+            document.body.innerHTML='<div style="background:#16495a;color:#fff;padding:7vw;font-size:4vw">'+
+              'FIELD NOTES &nbsp; / &nbsp; 07<h1 style="font-size:11vw;margin:20vw 0 0">Coastline</h1></div>'+
+              '<div style="height:38vw;background:linear-gradient(150deg,#bedfd1 36%,#65afa4 36% 63%,#297482 63%)"></div>'+
+              '<div style="padding:7vw;font-size:5vw">A morning by the sea</div>';
+        """.trimIndent())
+        frame("01-page")
+        rule.mainClock.autoAdvance = false
+        try {
+            rule.onNodeWithTag("tabs_button").performSemanticsAction(SemanticsActions.OnClick)
+            rule.mainClock.advanceTimeBy(112)
+            rule.waitForIdle()
+            rule.onNodeWithTag("tab_overview").assertExists()
+            if (ValueAnimator.areAnimatorsEnabled()) assertTrue(M0TestSupport.runOnMainSyncReturn { view.isShown })
+            frame("02-shrink")
+            rule.mainClock.advanceTimeBy(80)
+            frame("03-handoff")
+        } finally { rule.mainClock.autoAdvance = true }
+        rule.waitForIdle()
+        assertFalse(M0TestSupport.runOnMainSyncReturn { view.isShown })
+        rule.onNodeWithTag("preview_$tabId", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithTag("address_bar").assertDoesNotExist()
+        frame("04-grid")
+        rule.mainClock.autoAdvance = false
+        try {
+            rule.onNodeWithTag("tab_card_$tabId").performSemanticsAction(SemanticsActions.OnClick)
+            rule.mainClock.advanceTimeBy(112)
+            frame("05-expand")
+        } finally { rule.mainClock.autoAdvance = true }
+        awaitPage(url)
+        rule.onNodeWithTag("tab_overview").assertDoesNotExist()
+        assertTrue(M0TestSupport.runOnMainSyncReturn { host.getViewInstance(tabId)?.webView === view })
+        frame("06-return")
+    }
+
+    @Test
+    fun shortDragReboundsAndCloseButtonRemovesOnlyItsOwnCard() {
+        click("tabs_button")
+        click("overview_add")
+        val other = requireNotNull(host.currentSnapshot().selectedTabId)
+        click("tabs_button")
+        val before = host.currentSnapshot().tabs.map { it.tabId }
+        val card = rule.onNodeWithTag("tab_card_$other")
+        card.performTouchInput {
+            swipe(center, center - Offset(width * .24f, 0f), durationMillis = 420L)
+        }
+        rule.waitForIdle()
+        card.assertIsDisplayed()
+        assertEquals(before, host.currentSnapshot().tabs.map { it.tabId })
+        click("close_tab_$other")
+        assertEquals(before - other, host.currentSnapshot().tabs.map { it.tabId })
+        click("tabs_done")
+        assertEquals(tabId, host.currentSnapshot().selectedTabId)
+    }
+
+    @Test
+    fun cancellingEditRestoresTheFullUrlAndKeepsOneFocusedEditor() {
+        val url = TestPages.BASE + "p9711.html?draft=first"
+        visit(url)
+        click("address_bar")
+        rule.onNodeWithTag("address_bar").assertIsFocused().assertTextEquals(url).performTextClearance()
+        rule.onNodeWithTag("address_bar").performTextInput("未提交的内容")
+        click("cancel_edit")
+        rule.onNodeWithTag("address_go").assertDoesNotExist()
+        rule.onNodeWithTag("tabs_button").assertIsDisplayed()
+        click("address_bar")
+        rule.onAllNodesWithTag("address_bar", useUnmergedTree = true).assertCountEquals(1)
+        rule.onNodeWithTag("address_bar").assertIsFocused().assertTextEquals(url)
+        click("cancel_edit")
+        awaitPage(url)
+    }
+
+    @Test
+    fun settingsAndLibraryDismissBackToAnInteractivePage() {
+        click("page_menu")
+        click("menu_edit_start")
+        rule.onNodeWithText("完成").performClick()
+        rule.waitForIdle()
+        click("library")
+        rule.onNodeWithText("历史记录").performClick().assertIsSelected()
+        rule.onNodeWithText("书签").performClick().assertIsSelected()
+        rule.onNodeWithText("完成").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithTag("library_sheet").assertDoesNotExist()
+        click("tabs_button")
+        rule.onNodeWithTag("tab_overview").assertIsDisplayed()
+        click("tabs_done")
+        rule.onNodeWithTag("address_bar").assertIsDisplayed()
     }
 
     @Test
@@ -191,6 +333,12 @@ class SafariUiTest {
         }
         assertFalse(secure())
         click("tabs_button")
+        rule.onNodeWithText("无痕").performClick()
+        rule.waitForIdle()
+        assertTrue(secure())
+        rule.onNodeWithText("普通 (", substring = true).performClick()
+        rule.waitForIdle()
+        assertFalse(secure())
         rule.onNodeWithText("无痕").performClick()
         rule.waitForIdle()
         assertTrue(secure())

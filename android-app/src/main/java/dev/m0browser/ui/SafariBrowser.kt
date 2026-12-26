@@ -4,8 +4,13 @@ import android.view.View
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.spring
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.updateTransition
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
@@ -21,6 +26,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -37,10 +43,11 @@ import dev.m0browser.BrowserUiState
 import dev.m0browser.BrowserViewModel
 import dev.m0browser.browser.NavigationSecurityPolicy
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 private enum class Sheet { Page, Start, Library }
+private enum class Chrome { Browsing, Compact, Editing }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun SafariBrowser(
     state: BrowserUiState,
@@ -95,39 +102,57 @@ internal fun SafariBrowser(
         onDispose { view?.setOnScrollChangeListener(null) }
     }
     val compact = collapsed && !start && !wide && draft == null
-    BackHandler(enabled = draft != null || state.canGoBack || compact) {
+    BackHandler(enabled = !state.showTabsPanel && (draft != null || state.canGoBack || compact)) {
         when {
             draft != null -> endEdit()
             state.canGoBack -> model.back()
             else -> collapsed = false
         }
     }
-    val pageScale = remember { Animatable(1f) }
-    LaunchedEffect(state.showTabsPanel, tab?.tabId) {
-        // Animate only the incoming content so a private page never crossfades into a normal one.
-        if (state.showTabsPanel) pageScale.snapTo(.88f)
-        else if (tab != null) {
-            if (pageScale.value == 1f) pageScale.snapTo(.972f)
-            pageScale.animateTo(1f, spring(dampingRatio = .88f, stiffness = 340f))
-        }
-    }
+    val overview = updateTransition(state.showTabsPanel, label = "overview")
+    val progress = overview.animateFloat(transitionSpec = {
+        tween(if (targetState) SafariMotion.overviewMs else 285, easing = SafariMotion.travel)
+    }, label = "page bounds") { if (it) 1f else 0f }
+    // Keep the same AndroidView mounted. Only change its visibility at the end of the flight.
+    val parked by remember { derivedStateOf { progress.value == 1f } }
+    val active = state.showTabsPanel || overview.currentState || overview.isRunning
+    val session = if (active) remember { OverviewSession(privateMode) } else null
+    val chrome = updateTransition(when {
+        draft != null -> Chrome.Editing
+        compact -> Chrome.Compact
+        else -> Chrome.Browsing
+    }, label = "browser controls")
+    val edit = chrome.animateFloat(transitionSpec = { tween(SafariMotion.chromeMs, easing = SafariMotion.settle) },
+        label = "address edit") { if (it == Chrome.Editing) 1f else 0f }
+    val shrink = chrome.animateFloat(transitionSpec = { tween(SafariMotion.chromeMs, easing = SafariMotion.settle) },
+        label = "address collapse") { if (it == Chrome.Compact) 1f else 0f }
+    val previewing = session?.privateGroup == true && state.showTabsPanel
+    val wallpaper = rememberWallpaper(prefs.wallpaper, (start && !privateMode) ||
+        (session != null && !session.privateGroup && state.tabs.any { it.mode == 0u && it.confirmedUrl.isEmpty() }))
+    SafariSystemBars(if (state.showTabsPanel) previewing else privateMode)
     SafariTheme(privateMode) {
         val colors = MaterialTheme.colorScheme
         Box(Modifier.fillMaxSize().background(colors.background)) {
-            if (start && !privateMode && !state.showTabsPanel) StartBackground(prefs.wallpaper, Modifier.fillMaxSize())
-            Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(
-                WindowInsetsSides.Horizontal + WindowInsetsSides.Top))) {
-                if (wide && !state.showTabsPanel) WideTabStrip(state, model)
-                Box(Modifier.weight(1f).fillMaxWidth().graphicsLayer {
-                    scaleX = pageScale.value
-                    scaleY = pageScale.value
-                }, contentAlignment = Alignment.Center) {
-                    // Keep the same parent across edits and switches. A hidden WebView must not
-                    // receive touches through the start page or the tab grid.
-                    AndroidView(factory = { webContainer }, modifier = Modifier.fillMaxSize(), update = {
-                        it.visibility = if (start || restore || state.showTabsPanel) View.INVISIBLE else View.VISIBLE
-                    })
-                    if (!state.showTabsPanel) {
+            // Never leave an outgoing private grid underneath a normal page (or vice versa).
+            val sameGroup = session?.privateGroup == privateMode
+            if (session != null && (state.showTabsPanel || sameGroup)) {
+                SafariTabOverview(state, model, prefs, wallpaper, session, progress, onPrivatePreview)
+            }
+            val hidden = parked || (state.showTabsPanel && !sameGroup)
+            val surface = if (session == null) Modifier else Modifier
+                .zIndex(if (hidden) -1f else 0f).blockWhen(true)
+                .pageToTile(session, tab?.tabId, progress, WindowInsets.safeDrawing.getTop(LocalDensity.current))
+            Box(Modifier.fillMaxSize().then(surface)) {
+                if (start && !privateMode) StartBackground(prefs.wallpaper, wallpaper, Modifier.fillMaxSize())
+                Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(
+                    WindowInsetsSides.Horizontal + WindowInsetsSides.Top))) {
+                    if (wide) WideTabStrip(state, model)
+                    Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        AndroidView(factory = { webContainer }, modifier = Modifier.fillMaxSize(), update = {
+                            it.importantForAccessibility = if (active || draft != null) View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                                else View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+                            it.visibility = if (start || restore || hidden) View.INVISIBLE else View.VISIBLE
+                        })
                         when {
                             restore -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 Text("页面已暂停", color = colors.onBackground)
@@ -138,16 +163,20 @@ internal fun SafariBrowser(
                             }
                             start -> SafariStartPage(state, model, prefs) { sheet = Sheet.Start }
                         }
-                        if (draft != null) Box(Modifier.fillMaxSize().background(colors.background.copy(.42f))
-                            .clickable(interactionSource = null, indication = null) { endEdit() })
                         PageFeedback(state, Modifier.align(Alignment.BottomCenter))
-                        if (tab?.loading == true) LinearProgressIndicator(
+                        if (tab?.loading == true && !hidden) LinearProgressIndicator(
                             modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(2.dp))
+                        if (draft != null || chrome.currentState == Chrome.Editing) {
+                            Box(Modifier.fillMaxSize().graphicsLayer { alpha = edit.value }
+                                .background(colors.background.copy(.60f))
+                                .clickable(interactionSource = null, indication = null, onClickLabel = "取消编辑") { endEdit() })
+                        }
                     }
-                }
-                if (!state.showTabsPanel) {
                     val glass = colors.surfaceContainer.copy(if (start && !privateMode) .64f else .96f)
-                    Column(Modifier.fillMaxWidth().background(Brush.verticalGradient(listOf(glass, colors.surfaceContainer.copy(.94f))))
+                    Column(Modifier.fillMaxWidth().graphicsLayer {
+                        alpha = (1f - progress.value * 2.5f).coerceIn(0f, 1f)
+                        translationY = 42.dp.toPx() * progress.value
+                    }.background(Brush.verticalGradient(listOf(glass, colors.surfaceContainer.copy(.94f))))
                         .navigationBarsPadding().imePadding().padding(top = 3.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                         SafariAddressBar(state, draft, onDraft = { if (it == null) endEdit() else draft = it },
                             onSubmit = { text ->
@@ -156,27 +185,65 @@ internal fun SafariBrowser(
                             },
                             onEdit = { draft = TextFieldValue(url, TextRange(0, url.length)) },
                             onPageMenu = { sheet = Sheet.Page }, onReload = model::reload,
-                            onNew = { model.openNewTab(privateMode) }, compact = compact, onExpand = { collapsed = false })
+                            onNew = { model.openNewTab(privateMode) }, compact = compact, onExpand = { collapsed = false },
+                            editProgress = edit, compactProgress = shrink)
                         AnimatedVisibility(visible = !compact && draft == null,
-                            enter = expandVertically(tween(175)), exit = shrinkVertically(tween(145))) {
-                            SafariToolbar(state, model)
+                            enter = expandVertically(tween(SafariMotion.chromeMs, easing = SafariMotion.settle),
+                                expandFrom = Alignment.Top) + fadeIn(tween(150, delayMillis = 45)),
+                            exit = shrinkVertically(tween(195, easing = SafariMotion.settle),
+                                shrinkTowards = Alignment.Top) + fadeOut(tween(100))) {
+                            Box(Modifier.blockWhen(compact || draft != null)) { SafariToolbar(state, model) }
                         }
                     }
                 }
             }
-            if (state.showTabsPanel) SafariTabOverview(state, model, prefs, onPrivatePreview)
+            // Alpha and clipping alone do not prevent taps reaching a moving WebView or toolbar.
+            if (active && (!parked || !state.showTabsPanel)) Box(Modifier.matchParentSize().blockWhen(true))
             val shown = if (state.showLibraryPanel) Sheet.Library else sheet
-            if (shown != null && !state.showTabsPanel) {
-                ModalBottomSheet(onDismissRequest = ::dismissSheet,
-                    sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-                    containerColor = colors.surfaceContainer, contentColor = colors.onSurface,
-                    shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)) {
-                    if (shown == Sheet.Library) SafariLibrary(state, model, ::dismissSheet)
-                    else Column(Modifier.verticalScroll(rememberScrollState())) {
-                        if (shown == Sheet.Page) PageMenu(state, model, ::dismissSheet) { sheet = Sheet.Start }
-                        else StartSettings(prefs, ::dismissSheet)
-                    }
+            if (shown != null && !active) key(tab?.tabId) {
+                BrowserSheet(shown, state, model, prefs, ::dismissSheet) { sheet = Sheet.Start }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun BrowserSheet(
+    shown: Sheet, state: BrowserUiState, model: BrowserViewModel, prefs: StartPreferences,
+    onDismiss: () -> Unit, editStart: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
+    var closing by remember { mutableStateOf(false) }
+    val dismiss by rememberUpdatedState(onDismiss)
+    fun finish(action: () -> Unit = {}) {
+        if (closing) return
+        closing = true
+        scope.launch {
+            try {
+                sheetState.hide()
+                if (!sheetState.isVisible && model.uiState.value.snapshot?.selectedTabId == state.snapshot?.selectedTabId) {
+                    dismiss()
+                    action()
                 }
+            } finally {
+                closing = false
+            }
+        }
+    }
+    ModalBottomSheet(onDismissRequest = { if (!closing) dismiss() }, sheetState = sheetState,
+        containerColor = colors.surfaceContainer, contentColor = colors.onSurface,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)) {
+        if (shown == Sheet.Library) SafariLibrary(state, model, { finish() }, ::finish)
+        else AnimatedContent(shown, transitionSpec = {
+            (slideInHorizontally(tween(SafariMotion.chromeMs, easing = SafariMotion.settle)) { it / 8 } +
+                fadeIn(tween(155, delayMillis = 40))) togetherWith fadeOut(tween(95))
+        }, label = "page settings") { page ->
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                if (page == Sheet.Page) PageMenu(state, model, ::finish, editStart)
+                else StartSettings(prefs) { finish() }
             }
         }
     }

@@ -3,6 +3,9 @@ package dev.m0browser.ui
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.widget.Toast
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -77,9 +80,10 @@ internal fun SafariToolbar(state: BrowserUiState, model: BrowserViewModel) {
             GlyphButton(SafariIcons.Book, "书签与历史记录", Modifier.testTag("library"), size = 26.dp) {
                 model.toggleLibraryPanel(true)
             }
-            IconButton(onClick = { model.toggleTabsPanel(true) }, modifier = Modifier.testTag("tabs_button")
+            val interaction = remember { MutableInteractionSource() }
+            IconButton(onClick = { model.toggleTabsPanel(true) }, interactionSource = interaction, modifier = Modifier.testTag("tabs_button")
                 .semantics { contentDescription = if (privateMode) "$count 个无痕标签页" else "$count 个标签页" }) {
-                Box(contentAlignment = Alignment.Center) {
+                Box(Modifier.pressFeedback(interaction, .84f), contentAlignment = Alignment.Center) {
                     Icon(SafariIcons.Tabs, null, Modifier.size(26.dp))
                     Text(if (count > 99) "99+" else count.toString(), modifier = Modifier.padding(start = 5.dp, top = 5.dp),
                         fontWeight = FontWeight.SemiBold, fontSize = if (count > 9) 9.sp else 11.sp, lineHeight = 12.sp)
@@ -97,9 +101,10 @@ internal fun WideTabStrip(state: BrowserUiState, model: BrowserViewModel) {
         Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
             state.tabs.filter { it.mode == mode }.forEach { tab ->
                 val shape = RoundedCornerShape(14.dp)
-                Box(Modifier.widthIn(100.dp, 192.dp).clip(shape)
-                    .background(if (tab.isSelected) colors.surface else colors.surfaceVariant)
-                    .clickable { model.selectTab(tab.tabId) }.heightIn(min = 44.dp).padding(horizontal = 14.dp),
+                val fill by animateColorAsState(if (tab.isSelected) colors.surface else colors.surfaceVariant,
+                    tween(180), label = "active tab")
+                Box(Modifier.widthIn(100.dp, 192.dp).clip(shape).background(fill)
+                    .safariTap { model.selectTab(tab.tabId) }.heightIn(min = 44.dp).padding(horizontal = 14.dp),
                     contentAlignment = Alignment.Center) {
                     Text(tab.title.ifBlank { siteName(tab.confirmedUrl).ifBlank { "起始页" } },
                         maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp,
@@ -135,7 +140,7 @@ internal fun SheetAction(
 }
 
 @Composable
-internal fun PageMenu(state: BrowserUiState, model: BrowserViewModel, onDismiss: () -> Unit, onEditStart: () -> Unit) {
+internal fun PageMenu(state: BrowserUiState, model: BrowserViewModel, afterDismiss: (() -> Unit) -> Unit, onEditStart: () -> Unit) {
     val tab = state.selectedTab
     val url = tab?.confirmedUrl.orEmpty()
     val privateMode = tab?.mode == 1u
@@ -175,24 +180,21 @@ internal fun PageMenu(state: BrowserUiState, model: BrowserViewModel, onDismiss:
                     if (bookmark == null) SafariIcons.Bookmark else SafariIcons.Check,
                     Modifier.testTag("save_bookmark"), enabled = state.activePage != null && bookmark == null) {
                     model.saveBookmark()
-                    onDismiss()
+                    afterDismiss { }
                 }
             }
         } else if (!privateMode) {
-            SheetAction("编辑起始页", SafariIcons.Sliders, onClick = onEditStart)
+            SheetAction("编辑起始页", SafariIcons.Sliders, Modifier.testTag("menu_edit_start"), onClick = onEditStart)
         }
         SheetAction("新建标签页", SafariIcons.Plus, Modifier.testTag("new_normal_button")) {
-            onDismiss()
-            model.openNewTab(false)
+            afterDismiss { model.openNewTab(false) }
         }
         SheetAction("新建无痕标签页", SafariIcons.Private, Modifier.testTag("new_private_button")) {
-            onDismiss()
-            model.openNewTab(true)
+            afterDismiss { model.openNewTab(true) }
         }
         if (privateMode) {
             SheetAction("新建独立无痕会话", SafariIcons.Lock, Modifier.testTag("new_private_group")) {
-                onDismiss()
-                model.openNewTab(true, newSessionGroup = true)
+                afterDismiss { model.openNewTab(true, newSessionGroup = true) }
             }
         }
     }

@@ -1,9 +1,12 @@
 package dev.m0browser.ui
 
 import android.app.Activity
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.heightIn
@@ -24,7 +27,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -51,7 +57,7 @@ private val Night = darkColorScheme(
 )
 
 @Composable
-internal fun SafariTheme(privateMode: Boolean, content: @Composable () -> Unit) {
+internal fun SafariSystemBars(privateMode: Boolean) {
     val dark = privateMode || isSystemInDarkTheme()
     val activity = LocalContext.current as Activity
     SideEffect {
@@ -59,7 +65,11 @@ internal fun SafariTheme(privateMode: Boolean, content: @Composable () -> Unit) 
         insets.isAppearanceLightStatusBars = !dark
         insets.isAppearanceLightNavigationBars = !dark
     }
-    val colors = if (dark) Night else Day
+}
+
+@Composable
+internal fun SafariTheme(privateMode: Boolean, content: @Composable () -> Unit) {
+    val colors = if (privateMode || isSystemInDarkTheme()) Night else Day
     MaterialTheme(colorScheme = colors) {
         CompositionLocalProvider(LocalContentColor provides colors.onSurface, content = content)
     }
@@ -74,21 +84,25 @@ internal fun SegmentPicker(
 ) {
     val colors = MaterialTheme.colorScheme
     val highlight = RoundedCornerShape(22.dp)
-    Row(
-        modifier.selectableGroup().clip(highlight).background(colors.onSurface.copy(alpha = .09f)).padding(3.dp),
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
-    ) {
-        labels.forEachIndexed { index, label ->
-            val active = index == selected
-            val background = if (active) Modifier.shadow(2.dp, highlight).background(colors.surface, highlight) else Modifier
-            Box(
-                Modifier.weight(1f).then(background).clip(highlight)
+    val direction = if (LocalLayoutDirection.current == LayoutDirection.Ltr) 1f else -1f
+    val indicator = animateFloatAsState(selected.toFloat(), spring(dampingRatio = .9f, stiffness = 510f),
+        label = "selected segment")
+    Box(modifier.selectableGroup().clip(highlight).background(colors.onSurface.copy(alpha = .09f)).padding(3.dp)) {
+        Box(Modifier.matchParentSize()) {
+            Box(Modifier.fillMaxHeight().fillMaxWidth(1f / labels.size).graphicsLayer {
+                translationX = indicator.value * size.width * direction
+            }.shadow(2.dp, highlight).background(colors.surface, highlight))
+        }
+        Row(Modifier.fillMaxWidth()) {
+            labels.forEachIndexed { index, label ->
+                val active = index == selected
+                Box(Modifier.weight(1f).clip(highlight)
                     .selectable(selected = active, role = Role.Tab) { onSelect(index) }
                     .heightIn(min = 42.dp).padding(horizontal = 6.dp, vertical = 5.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(label, fontSize = 14.sp, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                    color = colors.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    contentAlignment = Alignment.Center) {
+                    Text(label, fontSize = 14.sp, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                        color = colors.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
             }
         }
     }

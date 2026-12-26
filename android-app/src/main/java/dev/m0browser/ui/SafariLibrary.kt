@@ -1,5 +1,13 @@
 package dev.m0browser.ui
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -18,15 +26,15 @@ import dev.m0browser.BrowserViewModel
 import dev.m0browser.browser.core.BookmarkDto
 
 @Composable
-internal fun SafariLibrary(state: BrowserUiState, model: BrowserViewModel, onDismiss: () -> Unit) {
+internal fun SafariLibrary(state: BrowserUiState, model: BrowserViewModel,
+    onDismiss: () -> Unit, afterDismiss: (() -> Unit) -> Unit) {
     val colors = MaterialTheme.colorScheme
     val bookmarks = state.libraryTab == "bookmarks"
     val privateMode = state.selectedTab?.mode == 1u
     var remove by remember { mutableStateOf<BookmarkDto?>(null) }
     var clearing by remember { mutableStateOf(false) }
     fun open(url: String) {
-        onDismiss()
-        model.submitInput(url)
+        afterDismiss { model.submitInput(url) }
     }
     Column(Modifier.fillMaxWidth().fillMaxHeight(.85f).testTag("library_sheet")) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -35,22 +43,31 @@ internal fun SafariLibrary(state: BrowserUiState, model: BrowserViewModel, onDis
             }
             TextButton(onClick = onDismiss) { Text("完成", fontSize = 17.sp, fontWeight = FontWeight.SemiBold) }
         }
-        val empty = if (bookmarks) state.bookmarks.isEmpty() else state.visits.isEmpty()
-        if (empty) {
-            Column(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.Center,
-                horizontalAlignment = Alignment.CenterHorizontally) {
-                Icon(if (bookmarks) SafariIcons.Book else SafariIcons.History, null, Modifier.size(44.dp), colors.onSurfaceVariant)
-                Text(if (bookmarks) "还没有书签" else "没有浏览记录", Modifier.padding(top = 12.dp), color = colors.onSurfaceVariant)
-            }
-        } else key(bookmarks) {
-            LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(10.dp)) {
-                if (bookmarks) items(state.bookmarks, key = { it.id }) { item ->
-                    SiteRow(item.title, item.url, { open(item.url) }) {
-                        if (!privateMode) GlyphButton(SafariIcons.Trash, "删除书签", Modifier.testTag("remove_" + item.id),
-                            size = 19.dp) { remove = item }
+        AnimatedContent(bookmarks, modifier = Modifier.weight(1f).fillMaxWidth(), transitionSpec = {
+            val side = if (targetState) -1 else 1
+            (fadeIn(tween(135, delayMillis = 55)) + slideInHorizontally(
+                tween(SafariMotion.chromeMs, easing = SafariMotion.settle)) { side * it / 10 }) togetherWith
+                (fadeOut(tween(105)) + slideOutHorizontally(tween(130)) { -side * it / 16 })
+        }, label = "library section") { saved ->
+            val empty = if (saved) state.bookmarks.isEmpty() else state.visits.isEmpty()
+            if (empty) {
+                Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally) {
+                    Icon(if (saved) SafariIcons.Book else SafariIcons.History, null, Modifier.size(44.dp), colors.onSurfaceVariant)
+                    Text(if (saved) "还没有书签" else "没有浏览记录", Modifier.padding(top = 12.dp), color = colors.onSurfaceVariant)
+                }
+            } else {
+                LazyColumn(Modifier.fillMaxSize().blockWhen(saved != bookmarks), contentPadding = PaddingValues(10.dp)) {
+                    if (saved) items(state.bookmarks, key = { it.id }) { item ->
+                        SiteRow(item.title, item.url, { open(item.url) },
+                            Modifier.animateItem(placementSpec = spring(dampingRatio = .92f, stiffness = 420f))) {
+                            if (!privateMode) GlyphButton(SafariIcons.Trash, "删除书签", Modifier.testTag("remove_" + item.id),
+                                size = 19.dp) { remove = item }
+                        }
+                    } else items(state.visits, key = { it.navId }) { item ->
+                        SiteRow(item.title, item.url, { open(item.url) },
+                            Modifier.animateItem(placementSpec = spring(dampingRatio = .92f, stiffness = 420f)))
                     }
-                } else items(state.visits, key = { it.navId }) { item ->
-                    SiteRow(item.title, item.url, { open(item.url) })
                 }
             }
         }
@@ -77,8 +94,7 @@ internal fun SafariLibrary(state: BrowserUiState, model: BrowserViewModel, onDis
     }
     if (clearing && !privateMode) ClearDialog(onDismiss = { clearing = false }) { scope, include ->
         clearing = false
-        onDismiss()
-        model.clearData(scope, include)
+        afterDismiss { model.clearData(scope, include) }
     }
 }
 

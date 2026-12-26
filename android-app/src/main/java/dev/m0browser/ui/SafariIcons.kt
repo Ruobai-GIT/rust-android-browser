@@ -1,10 +1,12 @@
 package dev.m0browser.ui
 
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -58,7 +60,8 @@ internal fun GlyphButton(
     size: Dp = 23.dp,
     onClick: () -> Unit,
 ) {
-    IconButton(onClick = onClick, enabled = enabled, modifier = modifier.size(48.dp)) {
-        Icon(icon, label, Modifier.size(size), tint = LocalContentColor.current)
+    val interaction = remember { MutableInteractionSource() }
+    IconButton(onClick = onClick, enabled = enabled, modifier = modifier.size(48.dp), interactionSource = interaction) {
+        Icon(icon, label, Modifier.size(size).pressFeedback(interaction, .84f), tint = LocalContentColor.current)
     }
 }

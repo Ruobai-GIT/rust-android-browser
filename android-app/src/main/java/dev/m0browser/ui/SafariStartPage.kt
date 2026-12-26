@@ -3,7 +3,6 @@ package dev.m0browser.ui
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -44,6 +43,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -80,7 +80,8 @@ internal fun SafariStartPage(state: BrowserUiState, model: BrowserViewModel, pre
             maxWidth < 335.dp -> 3
             else -> 4
         }
-        val top = if (maxHeight < 450.dp) 8.dp else 46.dp
+        // Keep the first row anchored when the IME eats into the available content height.
+        val top = if (LocalConfiguration.current.screenHeightDp < 560) 8.dp else 46.dp
         LazyColumn(Modifier.widthIn(max = 684.dp).fillMaxSize().padding(horizontal = 19.dp),
             horizontalAlignment = Alignment.CenterHorizontally) {
             item { Spacer(Modifier.height(top)) }
@@ -93,7 +94,7 @@ internal fun SafariStartPage(state: BrowserUiState, model: BrowserViewModel, pre
                             row.forEach { site ->
                                 Column(
                                     Modifier.weight(1f).clip(RoundedCornerShape(16.dp))
-                                        .then(if (site == null) Modifier.testTag("add_favorite") else Modifier).clickable {
+                                        .then(if (site == null) Modifier.testTag("add_favorite") else Modifier).safariTap {
                                         if (site == null) editingFavorite = true else model.submitInput(site.url)
                                     }.padding(vertical = 7.dp, horizontal = 2.dp),
                                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -123,7 +124,7 @@ internal fun SafariStartPage(state: BrowserUiState, model: BrowserViewModel, pre
                             val tab = state.tabs.firstOrNull { it.mode == 0u && it.confirmedUrl == visit.url }
                             val preview = tab?.let { model.previews.get(it) }
                             Column(Modifier.weight(1f).clip(RoundedCornerShape(16.dp)).background(colors.surface.copy(.95f))
-                                .clickable { model.submitInput(visit.url) }) {
+                                .safariTap { model.submitInput(visit.url) }) {
                                 Box(Modifier.fillMaxWidth().height(86.dp).background(colors.surfaceVariant.copy(.65f)),
                                     contentAlignment = Alignment.Center) {
                                     if (preview == null) SiteIcon(visit.url, 44.dp)
@@ -152,7 +153,7 @@ internal fun SafariStartPage(state: BrowserUiState, model: BrowserViewModel, pre
             item {
                 Surface(modifier = Modifier.padding(vertical = 26.dp), shape = CircleShape,
                     color = colors.surface.copy(.80f), contentColor = colors.onSurface) {
-                    Row(Modifier.testTag("edit_start").clickable(onClick = edit).padding(horizontal = 20.dp, vertical = 12.dp),
+                    Row(Modifier.testTag("edit_start").safariTap(onClick = edit).padding(horizontal = 20.dp, vertical = 12.dp),
                         horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
                         Icon(SafariIcons.Sliders, null, Modifier.size(16.dp))
                         Text("编辑起始页", fontSize = 14.sp, fontWeight = FontWeight.Medium)
@@ -171,10 +172,10 @@ private fun SectionTitle(title: String) {
 }
 
 @Composable
-internal fun SiteRow(title: String, url: String, onOpen: () -> Unit, trailing: @Composable () -> Unit = {}) {
+internal fun SiteRow(title: String, url: String, onOpen: () -> Unit, modifier: Modifier = Modifier, trailing: @Composable () -> Unit = {}) {
     val colors = MaterialTheme.colorScheme
     val host = siteName(url)
-    Row(Modifier.fillMaxWidth().clickable(onClick = onOpen).padding(horizontal = 14.dp, vertical = 11.dp),
+    Row(modifier.fillMaxWidth().safariTap(onClick = onOpen).padding(horizontal = 14.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         SiteIcon(url, 34.dp)
         Column(Modifier.weight(1f)) {
