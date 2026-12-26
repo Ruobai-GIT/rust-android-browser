@@ -149,7 +149,10 @@ class PrivateLifecycleTest {
             val normalTab = M0TestSupport.runOnMainSyncReturn { host.openTab(0, true) }
             M0TestSupport.loadUrlBlocking(host, normalTab, M0TestSupport.ISOLATION_URL)
             val normalMarkers = M0TestSupport.readMarkersJson(host, normalTab)
-            assertTrue("Normal login/cookie must survive process kill: $normalMarkers", normalMarkers.contains("T04_NORMAL_COOKIE_KEEP"))
+            // The same marker also lives in localStorage, IndexedDB and Cache Storage.
+            val cookieKept = org.json.JSONObject(normalMarkers).getString("cookie").split(';')
+                .any { it.trim() == "m0_marker=T04_NORMAL_COOKIE_KEEP" }
+            assertTrue("Default profile lost the normal cookie", cookieKept)
 
             // New private session B starts fresh and never uses old name.
             val dirsImmediatelyBeforeNewPriv = File(M0TestSupport.context().applicationInfo.dataDir, "app_webview")
@@ -196,7 +199,8 @@ class PrivateLifecycleTest {
                     "scenario" to "t04_kill_phase2_verified",
                     "old_profile_name" to oldProfileName,
                     "new_profile_name" to newProfileName,
-                    "normal_cookie_preserved" to true,
+                    "normal_cookie_preserved" to cookieKept,
+                    "normal_cookie_field_checked" to true,
                 )
             )
         } finally {

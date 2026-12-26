@@ -20,6 +20,12 @@ PKG="dev.m0browser.test/androidx.test.runner.AndroidJUnitRunner"
 BASE="dev.m0browser.test"
 
 ADB_BIN="${ADB:-adb}"
+if [ -n "${UPGRADE_FROM_RUN_ID:-}" ]; then
+  [[ "${GITHUB_ACTIONS:-}" == true && "$SUITE" == full && "$UPGRADE_FROM_RUN_ID" =~ ^[0-9]+$ ]] || {
+    echo "Update checks run only in the API 35 GitHub emulator job" >&2
+    exit 1
+  }
+fi
 
 # Cross-platform timeout wrapper (Ubuntu provides `timeout`; macOS runners need a Perl fallback).
 run_with_timeout() {
@@ -45,6 +51,12 @@ require_device_after_failure() {
     run_with_timeout 5 "$ADB_BIN" devices -l >> test-results/device-disconnected.txt 2>&1 || true
     if [ -r /sys/fs/cgroup/memory.events ]; then
       cat /sys/fs/cgroup/memory.events >> test-results/device-disconnected.txt
+    fi
+    if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+      free -m >> test-results/device-disconnected.txt || true
+      df -h . >> test-results/device-disconnected.txt || true
+      sudo -n dmesg 2>/dev/null | grep -Ei '(oom-kill|out of memory|killed process|qemu.*segfault)' \
+        | tail -n 15 >> test-results/device-disconnected.txt || true
     fi
     exit 1
   fi
@@ -119,8 +131,22 @@ for attempt in 1 2 3 4 5; do
   echo "Waiting for package manager (attempt $attempt)..."
   sleep 5
 done
-adb_cmd shell pm clear dev.m0browser || true
-adb_cmd shell pm clear dev.m0browser.test || true
+# This suite resets test data and forcibly terminates processes. Pin adb to an emulator.
+serial=$(adb_cmd get-serialno | tr -d '\r')
+[[ "$serial" =~ ^emulator-[0-9]+$ ]] || { echo "Refusing to run on $serial" >&2; exit 1; }
+export ANDROID_SERIAL="$serial"
+if [ -n "${UPGRADE_FROM_RUN_ID:-}" ]; then
+  # The optional update check starts on an empty GitHub emulator. No clean-install fallback.
+  [[ "$(adb_cmd shell getprop ro.build.version.sdk | tr -d '\r')" == 35 ]]
+  installed=$(adb_cmd shell pm list packages dev.m0browser | tr -d '\r')
+  if [[ -n "$installed" ]]; then
+    echo "Refusing an update test on a device with pre-existing browser data" >&2
+    exit 1
+  fi
+else
+  adb_cmd shell pm clear dev.m0browser || true
+  adb_cmd shell pm clear dev.m0browser.test || true
+fi
 
 install_with_retry() {
   local apk="$1"
@@ -148,12 +174,49 @@ if [ -z "$APP_APK" ] || [ -z "$TEST_APK" ]; then
 fi
 echo "Using APP_APK=$APP_APK"
 echo "Using TEST_APK=$TEST_APK"
+if [ -n "${UPGRADE_FROM_RUN_ID:-}" ]; then
+  previous="$ROOT_DIR/upgrade-from/android-app-release.apk"
+  runner="$BASE/$BASE.PrivateProcessKillRunner"
+  old_hash=$(sha256sum "$previous" | awk '{print $1}')
+  new_hash=$(sha256sum "$APP_APK" | awk '{print $1}')
+  [[ "$old_hash" != "$new_hash" ]] || { echo "Update check needs different APKs" >&2; exit 1; }
+  install_with_retry "$previous"
+  install_with_retry "$ROOT_DIR/upgrade-from/android-app-release-androidTest.apk"
+  package_uid() {
+    adb_cmd shell pm list packages -U dev.m0browser | tr -d '\r' | awk '$1=="package:dev.m0browser" {print $2}'
+  }
+  old_uid=$(package_uid)
+  [[ "$old_uid" =~ ^uid:[0-9]+$ ]]
+  printf 'source_run=%s\nbefore_sha256=%s\nafter_sha256=%s\nbefore_uid=%s\n' \
+    "$UPGRADE_FROM_RUN_ID" "$old_hash" "$new_hash" "$old_uid" | tee test-results/upgrade.txt
+  # T04 writes real WebView markers and then intentionally terminates the seed process.
+  seed_rc=0
+  run_with_timeout 120 "$ADB_BIN" shell am instrument -w -e phase 1 "$runner" \
+    > test-results/upgrade-before.log 2>&1 || seed_rc=$?
+  cat test-results/upgrade-before.log
+  if [[ "$seed_rc" == 124 ]] || grep -q 'FAIL:' test-results/upgrade-before.log; then exit 1; fi
+  grep -q '"scenario": "t04_kill_phase1"' test-results/upgrade-before.log
+fi
 install_with_retry "$APP_APK"
 install_with_retry "$TEST_APK"
 adb_cmd shell cmd package compile -m speed -f dev.m0browser || true
 adb_cmd shell cmd package compile -m speed -f dev.m0browser.test || true
 # Settle post-boot CPU churn before launching instrumentation processes.
 sleep 10
+if [ -n "${UPGRADE_FROM_RUN_ID:-}" ]; then
+  new_uid=$(package_uid)
+  [[ "$old_uid" == "$new_uid" ]]
+  echo "after_uid=$new_uid" | tee -a test-results/upgrade.txt
+  run_with_timeout 240 "$ADB_BIN" shell am instrument -w -e phase 2 "$runner" \
+    2>&1 | tee test-results/upgrade-after.log
+  grep -q 'OK (t04_phase2_verifyColdStartAfterKillProcess)' test-results/upgrade-after.log
+  grep -q '"normal_cookie_preserved": true' test-results/upgrade-after.log
+  grep -q '"normal_cookie_field_checked": true' test-results/upgrade-after.log
+  echo "In-place update PASS" | tee -a test-results/upgrade.txt
+  # Isolate the regular suite from the upgrade fixture, including its T04 cookie.
+  adb_cmd shell pm clear dev.m0browser | grep -q 'Success'
+  adb_cmd shell pm clear dev.m0browser.test | grep -q 'Success'
+fi
 adb_cmd shell am force-stop dev.m0browser || true
 adb_cmd shell am force-stop dev.m0browser.test || true
 adb_cmd logcat -c || true
@@ -165,6 +228,13 @@ FAILURE_SUMMARY=""
 record_failure() {
   FAILURES_COUNT=$((FAILURES_COUNT + 1))
   FAILURE_SUMMARY="${FAILURE_SUMMARY}  - $1\n"
+}
+
+save_failure_context() {
+  local dest="test-results/failure-${1//#/_}"
+  run_with_timeout 25 "$ADB_BIN" logcat -b all -d -t 10000 > "$dest-logcat.txt" 2>&1 || true
+  run_with_timeout 15 "$ADB_BIN" shell dumpsys activity exit-info dev.m0browser > "$dest-exit.txt" 2>&1 || true
+  run_with_timeout 15 "$ADB_BIN" shell dumpsys meminfo > "$dest-memory.txt" 2>&1 || true
 }
 
 run_class() {
@@ -180,6 +250,7 @@ run_class() {
   if [ "$rc" -ne 0 ] || ! grep -q "OK (" "$log"; then
     echo "FAILED class $cls (exit=$rc)"
     require_device_after_failure "$cls"
+    save_failure_context "$cls"
     run_with_timeout 20 "$ADB_BIN" logcat -d -t 600 AndroidRuntime:E ActivityManager:E libc:F DEBUG:F '*:S' | tee -a "$log" || true
     record_failure "class $cls (exit=$rc)"
     adb_cmd shell am force-stop dev.m0browser || true
@@ -199,6 +270,7 @@ run_method() {
   if [ "$rc" -ne 0 ] || ! grep -q "OK (" "$log"; then
     echo "FAILED method $fq (exit=$rc)"
     require_device_after_failure "$fq"
+    save_failure_context "$fq"
     run_with_timeout 20 "$ADB_BIN" logcat -d -t 600 AndroidRuntime:E ActivityManager:E libc:F DEBUG:F '*:S' | tee -a "$log" || true
     record_failure "method $fq (exit=$rc)"
     adb_cmd shell am force-stop dev.m0browser || true

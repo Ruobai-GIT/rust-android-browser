@@ -7,6 +7,10 @@ on:
         description: "Run ID of a build-release run that produced m0-apks"
         required: true
         type: string
+      upgrade_from_run_id:
+        description: "Optional previous signed build to install on API 35 before testing the update"
+        required: false
+        type: string
 
 permissions:
   actions: read
@@ -63,6 +67,15 @@ jobs:
           run-id: ${{ inputs.source_run_id }}
           github-token: ${{ github.token }}
 
+      - name: Download the previous signed APKs for the update test
+        if: matrix.suite == 'full' && inputs.upgrade_from_run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: m0-apks
+          path: upgrade-from
+          run-id: ${{ inputs.upgrade_from_run_id }}
+          github-token: ${{ github.token }}
+
       - name: Run instrumented tests on emulator
         uses: reactivecircus/android-emulator-runner@v2.38.0
         with:
@@ -75,10 +88,12 @@ jobs:
           ram-size: 4096M
           disk-size: 4096M
           emulator-boot-timeout: 420
-          emulator-options: -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader_indirect -accel on
+          # The API 35 capture job uses OpenGL ES. Keep it off the optional Vulkan path.
+          emulator-options: -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader -accel on ${{ matrix.suite == 'full' && '-feature -Vulkan' || '' }}
           disable-animations: true
           script: bash ${{ github.workspace }}/scripts/run_emulator_suite.sh
         env:
+          UPGRADE_FROM_RUN_ID: ${{ matrix.suite == 'full' && inputs.upgrade_from_run_id || '' }}
           EXPECT_ABI: ${{ matrix.abi }}
           EXPECT_PAGE_SIZE: ${{ matrix.expect_page_size }}
           SUITE: ${{ matrix.suite }}

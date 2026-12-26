@@ -201,7 +201,8 @@ jobs:
           ram-size: 4096M
           disk-size: 4096M
           emulator-boot-timeout: 420
-          emulator-options: -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader_indirect -accel on
+          # The API 35 capture job uses OpenGL ES. Keep it off the optional Vulkan path.
+          emulator-options: -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader -accel on ${{ matrix.suite == 'full' && '-feature -Vulkan' || '' }}
           disable-animations: false
           script: bash ${{ github.workspace }}/scripts/run_emulator_suite.sh
         env:

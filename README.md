@@ -113,7 +113,9 @@ python3 scripts/check_alignment.py --apk android-app/build/outputs/apk/release/a
 - `android-app/build/outputs/apk/release/android-app-release.apk`（R8 混淆、非 debuggable；CI 与设置了 `M0_KEYSTORE_FILE` 的本机构建使用 GitHub Secrets 中的固定预览密钥签名，未设置时本地回退为 AGP debug keystore；正式上架发布仍需替换为正式发行签名配置与 AAB）
 - `android-app/build/outputs/apk/androidTest/release/android-app-release-androidTest.apk`
 
-### 在已连接的模拟器/真机上运行验收
+### 在可清空数据的测试模拟器上运行验收
+
+完整套件会清除测试应用的数据并验证进程终止和恢复。日常使用的手机请勿运行该脚本。使用 GitHub Actions 的模拟器矩阵即可完成本分支的自动验收。
 
 ```bash
 adb install -r -t android-app/build/outputs/apk/release/android-app-release.apk
@@ -138,7 +140,11 @@ SUITE=full EXPECT_ABI=x86_64 EXPECT_PAGE_SIZE=4096 bash scripts/run_emulator_sui
 2. `build-release`：安装 NDK 28.2 与 `cargo-ndk` 4.1.2，构建 `arm64-v8a` + `x86_64` 双 ABI 混淆 Release 和测试 APK，执行 ELF 16KB + `zipalign -P 16` 检查，上传 APK 与对齐报告（Artifact `m0-apks`）。
 3. `emulator-tests`：依赖构建产物，在三个并行模拟器矩阵上安装并实测（含 `AddressBarInputUiTest` 真实输入框点击、模拟软键盘输入 URL/中文/HTTP 并提交、本地 HTTP 明文服务加载），上传测试日志、logcat 与设备信息 JSON（`m0-test-results-<matrix>`）：
 
-此外，第 4 个 Job `publish-preview-apk` 在上述全部通过后执行：校验 APK 签名证书与预览密钥一致，再把单文件 APK 以 `rust-browser-m0.apk` 发布到固定 Release `m0-preview`。
+第 4 个 Job `publish-preview-apk` 仅在 main 满足发布条件时执行。它会核对预览签名，再将 `rust-browser-m0.apk` 发布到固定 Release `m0-preview`。
+
+三台模拟器都运行 Safari 交互测试和下载器测试。API 35 额外保存普通模式下的动画与下载面板截图。下载日志中搜索 `downloadMeasurement` 可查看分段字节范围、峰值并发和断点续传请求量。
+
+可在 `emulator-rerun.yml` 输入 `source_run_id`，关闭系统动画并复用对应构建的签名包。若要同时验证覆盖升级，在 `upgrade_from_run_id` 填入较早的同签名构建 ID。两次构建均需包含尚未过期的 `m0-apks` 产物和兼容的 T04 测试。此时 API 35 会在空模拟器上先安装旧版、写入普通和无痕测试数据，再原地更新到新版，校验应用 UID、普通 Cookie 与无痕隔离。证据保存在 `upgrade.txt`、`upgrade-before.log` 和 `upgrade-after.log`。
 
 | 矩阵 | 系统镜像 | 预期 ABI / 页大小 | 重点验证 |
 |---|---|---|---|
