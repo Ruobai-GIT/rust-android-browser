@@ -23,7 +23,7 @@ import dev.m0browser.BrowserViewModel
 @Composable
 @Suppress("DEPRECATION") // WebView.canZoomOut is a capability check without changing scale.
 internal fun Modifier.overviewPinch(
-    motion: OverviewMotion, model: BrowserViewModel, session: OverviewSession, viewport: State<Rect>,
+    motion: OverviewMotion, model: BrowserViewModel, session: OverviewSession?, viewport: State<Rect>,
     enabled: Boolean, placeholder: Boolean,
 ): Modifier {
     val grid by rememberUpdatedState(session)
@@ -119,7 +119,8 @@ internal fun Modifier.overviewPinch(
                         }
                         cancelled = true
                     }
-                    if (fingers == 0 || (!owned && (cancelled || fingers < 2))) break
+                    if (fingers < 2) cancelled = true
+                    if (fingers == 0 || (!owned && cancelled)) break
                     event = awaitPointerEvent(pass)
                 }
             } finally {

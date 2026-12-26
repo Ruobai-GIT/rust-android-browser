@@ -337,6 +337,14 @@ class SafariUiTest {
         releasePair(cancelled = true)
         rule.onNodeWithTag("tab_overview").assertDoesNotExist()
         touchPair(middle, 36 * step, start = true)
+        touchPair(middle, 15 * step)
+        rule.onRoot().performTouchInput {
+            down(2, middle + Offset(0f, 8 * step))
+            up(2)
+        }
+        releasePair()
+        rule.onNodeWithTag("tab_overview").assertDoesNotExist()
+        touchPair(middle, 36 * step, start = true)
         try {
             for (i in 1..10) {
                 touchPair(middle, (36 - 2 * i) * step, duration = 24)
@@ -379,6 +387,13 @@ class SafariUiTest {
     fun spreadSelectsOnlyTheTouchedCardAfterRelease() {
         val url = TestPages.BASE + "p9722.html"
         visit(url)
+        val view = M0TestSupport.runOnMainSyncReturn { requireNotNull(host.getViewInstance(tabId)?.webView) }
+        M0TestSupport.evalJsBlocking(host, tabId, """
+            document.body.style='margin:0;background:#f0ede2';
+            document.body.innerHTML='<div style="background:#16495a;color:#fff;padding:6vw;font:8vw sans-serif;height:38vw">'+
+              'Harbour &nbsp; / &nbsp; 09</div><div style="height:33vw;background:#d0945a"></div>';
+        """.trimIndent())
+        awaitDraw(view)
         click("tabs_button")
         click("overview_add")
         val other = requireNotNull(host.currentSnapshot().selectedTabId)
@@ -392,10 +407,14 @@ class SafariUiTest {
             .fetchSemanticsNode().boundsInRoot
         val point = target.center + Offset(0f, target.height * .10f)
         val radius = target.width * .15f
+        frame("40-other-00")
         touchPair(point, radius, start = true)
+        touchPair(point, radius * 1.24f)
+        rule.onNodeWithTag("expanding_" + tabId, useUnmergedTree = true).assertIsDisplayed()
+        frame("40-other-01")
         touchPair(point, radius * 2.6f)
         assertEquals(other, host.currentSnapshot().selectedTabId)
-        frame("40-other-preview")
+        frame("40-other-02")
         releasePair(cancelled = true)
         rule.onNodeWithTag("tab_card_" + tabId).assertIsDisplayed()
         assertEquals(other, host.currentSnapshot().selectedTabId)
@@ -404,6 +423,7 @@ class SafariUiTest {
         assertEquals(other, host.currentSnapshot().selectedTabId)
         releasePair()
         awaitPage(url)
+        frame("40-other-03")
         assertEquals(ids, host.currentSnapshot().tabs.map { it.tabId })
     }
 
@@ -412,13 +432,14 @@ class SafariUiTest {
     fun zoomedPageKeepsItsOwnTwoFingerGesture() {
         visit(TestPages.BASE + "p9723.html")
         val view = M0TestSupport.runOnMainSyncReturn { requireNotNull(host.getViewInstance(tabId)?.webView) }
-        M0TestSupport.runOnMainSync { assertTrue(view.zoomIn()) }
-        rule.waitUntil(5_000L) { M0TestSupport.runOnMainSyncReturn { view.canZoomOut() } }
+        val initialScale = M0TestSupport.runOnMainSyncReturn { view.scale }
+        M0TestSupport.runOnMainSync { view.zoomBy(1.6f) }
+        rule.waitUntil(5_000L) { M0TestSupport.runOnMainSyncReturn { view.canZoomOut() && view.scale > initialScale * 1.4f } }
         val window = rule.onRoot().fetchSemanticsNode().boundsInRoot
         touchPair(window.center, window.width * .35f, start = true)
-        touchPair(window.center, window.width * .27f)
-        touchPair(window.center, window.width * .12f)
+        for (step in 1..10) touchPair(window.center, window.width * (.35f - .026f * step), duration = 24L)
         releasePair()
+        rule.waitUntil(5_000L) { M0TestSupport.runOnMainSyncReturn { view.scale < initialScale * 1.2f } }
         rule.onNodeWithTag("tab_overview").assertDoesNotExist()
         assertTrue(M0TestSupport.runOnMainSyncReturn { view.isShown })
     }

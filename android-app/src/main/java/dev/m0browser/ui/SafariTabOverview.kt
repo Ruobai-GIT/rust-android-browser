@@ -213,7 +213,7 @@ internal fun SafariTabOverview(
                     layout(child.width, child.height) { child.place(bounds.left.roundToInt(), bounds.top.roundToInt()) }
                 }.pageToTile(session, expanding, progress).background(colors.surfaceVariant),
                     contentAlignment = Alignment.Center) {
-                    CardPreview(candidate, model, prefs, photo, favorites)
+                    CardPreview(candidate, model, prefs, photo, favorites, expanding = true)
                 }
             }
         }
@@ -350,14 +350,18 @@ private fun TabCard(
 @Composable
 private fun CardPreview(
     tab: TabInfoDto, model: BrowserViewModel, prefs: StartPreferences, photo: ImageBitmap?, favorites: List<Site>,
+    expanding: Boolean = false,
 ) {
     val preview = model.previews.get(tab)
     val colors = MaterialTheme.colorScheme
     val privateMode = tab.mode == 1u
     val url = tab.confirmedUrl
     when {
-        preview != null -> Image(preview.asImageBitmap(), null, Modifier.fillMaxSize().testTag("preview_" + tab.tabId),
-            contentScale = ContentScale.Crop,
+        // A cached portrait preview is shorter than a document. Preserve the width of
+        // its text when it leaves the card, then let the live document fill the bottom.
+        preview != null -> Image(preview.asImageBitmap(), null, Modifier.fillMaxSize()
+            .testTag((if (expanding) "expanding_" else "preview_") + tab.tabId),
+            contentScale = if (expanding) ContentScale.FillWidth else ContentScale.Crop,
             alignment = if (preview.width > preview.height) Alignment.TopStart else Alignment.TopCenter)
         url.isNotBlank() -> SiteIcon(url, 48.dp)
         privateMode -> Icon(SafariIcons.Private, null, Modifier.size(44.dp), tint = colors.onSurfaceVariant)
