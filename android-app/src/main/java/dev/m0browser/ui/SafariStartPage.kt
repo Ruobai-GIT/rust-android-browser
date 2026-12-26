@@ -1,21 +1,16 @@
 package dev.m0browser.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.updateTransition
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -43,6 +38,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -50,11 +47,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.PathParser
@@ -94,40 +93,34 @@ internal fun SafariStartPage(state: BrowserUiState, model: BrowserViewModel, pre
     var editingFavorite by remember { mutableStateOf(false) }
     val colors = MaterialTheme.colorScheme
     val scrolls = StartSection.entries.map { rememberLazyListState() }
-    val transition = updateTransition(section, label = "start section")
-    val moving = transition.isRunning || transition.currentState != transition.targetState
+    val slide = remember { SectionSlide(section) }
+    LaunchedEffect(section) { slide.moveTo(section) }
+    val moving = slide.from != slide.to || slide.to != section
     val direction = if (LocalLayoutDirection.current == LayoutDirection.Ltr) 1 else -1
     BoxWithConstraints(Modifier.fillMaxSize().testTag("start_page"), contentAlignment = Alignment.TopCenter) {
         val columns = if (maxWidth < 295.dp) 3 else 4
         val margin = (maxWidth * .043f).coerceIn(12.dp, 22.dp)
         val tileSize = (((maxWidth - margin * 2) / columns) * .805f).coerceIn(48.dp, 80.dp)
         val width = Modifier.widthIn(max = 568.dp).fillMaxWidth().padding(horizontal = margin)
-        // Move only the two pages involved. A jump from Home to History never visits
-        // the intermediate sections. Both pages use exactly the same displacement curve.
-        transition.AnimatedContent(modifier = Modifier.fillMaxSize().blockWhen(moving), transitionSpec = {
-            val sign = if (targetState > initialState) direction else -direction
-            val duration = tween<androidx.compose.ui.unit.IntOffset>(SafariMotion.sectionMs, easing = SafariMotion.section)
-            (slideInHorizontally(duration) { sign * it } togetherWith
-                slideOutHorizontally(duration) { -sign * it }).using(null)
-        }) { target ->
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-                val scroll = scrolls[target.ordinal]
-                if (target == StartSection.Home) {
-                    HomeContent(state, model, prefs, width, scroll, columns, tileSize, edit, { editingFavorite = true })
-                } else {
-                    LibraryContent(state, model, target, scroll, width, onAdd = { editingFavorite = true }) { it() }
+        Box(Modifier.fillMaxSize().clipToBounds().blockWhen(moving)) {
+            for (target in listOf(slide.from, slide.to).distinct()) key(target) {
+                Box(Modifier.fillMaxSize().graphicsLayer {
+                    translationX = slide.offset(target) * size.width * direction
+                }, contentAlignment = Alignment.TopCenter) {
+                    val scroll = scrolls[target.ordinal]
+                    if (target == StartSection.Home) {
+                        HomeContent(state, model, prefs, width, scroll, columns, tileSize, edit, { editingFavorite = true })
+                    } else {
+                        LibraryContent(state, model, target, scroll, width, onAdd = { editingFavorite = true }) { it() }
+                    }
                 }
             }
         }
+        val shade = animateFloatAsState(if (scrolls[section.ordinal].canScrollBackward) 1f else 0f,
+            tween(155, easing = SafariMotion.settle), label = "section header shade")
         val base = colors.background
-        val clear = base.copy(alpha = 0f)
-        Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().imePadding()
-            .background(Brush.verticalGradient(0f to clear, .42f to base.copy(.74f), .75f to base.copy(.96f), 1f to base))
-            .navigationBarsPadding().height(101.dp))
-        if (scrolls[section.ordinal].canScrollBackward || scrolls[transition.currentState.ordinal].canScrollBackward) {
-            Box(Modifier.fillMaxWidth().height(73.dp)
-                .background(Brush.verticalGradient(0f to base.copy(.97f), .55f to base.copy(.75f), 1f to clear)))
-        }
+        Box(Modifier.fillMaxWidth().height(73.dp).graphicsLayer { alpha = shade.value }
+            .background(Brush.verticalGradient(0f to base.copy(.97f), .55f to base.copy(.75f), 1f to base.copy(0f))))
         StartSectionPicker(section, width.padding(top = 6.dp), onSelect)
     }
     if (editingFavorite) AddFavoriteDialog(model, onDismiss = { editingFavorite = false })

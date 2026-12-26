@@ -25,6 +25,7 @@ import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.click as tap
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -209,6 +210,7 @@ class SafariUiTest {
     fun startSectionsNavigateInPlaceAndRestoreScrollAndFocus() {
         val sections = listOf("start_home", "library", "reading", "history")
         fun bounds(tag: String) = rule.onNodeWithTag(tag, useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        rule.awaitAddressControl("tabs_button")
         val bar = bounds("address_capsule")
         val top = bounds("start_sections")
         fun selected(tag: String) {
@@ -247,6 +249,7 @@ class SafariUiTest {
         click("address_bar")
         rule.onNodeWithTag("address_bar").assertIsFocused()
         click("cancel_edit")
+        rule.awaitAddressControl("tabs_button")
         selected("reading")
         click("history")
         selected("history")
@@ -274,6 +277,8 @@ class SafariUiTest {
         M0TestSupport.waitUntil("start section reattached") {
             rule.activity.isRealBridgeReadyForTest() && host.currentSnapshot().selectedTabId == tabId
         }
+        // Activity recreation can briefly inherit the transient IME inset on API 35.
+        rule.awaitAddressControl("tabs_button")
         selected("reading")
         M0TestSupport.runOnMainSync { rule.activity.onBackPressedDispatcher.onBackPressed() }
         selected("start_home")
@@ -283,6 +288,15 @@ class SafariUiTest {
         click("history")
         pageAction("new_normal_button")
         rule.onNodeWithTag("start_home").assertIsSelected()
+        click("tabs_button")
+        rule.onNodeWithTag("start_preview_" + tabId, useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithTag("tab_card_" + tabId).assertTextContains("历史记录")
+        frame("41-section-grid")
+        click("tab_card_" + tabId)
+        selected("history")
+        click("back")
+        selected("start_home")
+        assertEquals(scrolled, rule.onAllNodesWithTag("favorite_tile").fetchSemanticsNodes().first().boundsInRoot.top, 1f)
     }
 
     private fun touchPair(midpoint: Offset, halfSpan: Float, start: Boolean = false, duration: Long = 60L) {
@@ -336,6 +350,12 @@ class SafariUiTest {
         rule.onNodeWithTag("tab_overview").assertExists()
         releasePair(cancelled = true)
         rule.onNodeWithTag("tab_overview").assertDoesNotExist()
+        touchPair(middle, 36 * step, start = true)
+        touchPair(middle, 18 * step)
+        M0TestSupport.runOnMainSync { rule.activity.onBackPressedDispatcher.onBackPressed() }
+        releasePair()
+        rule.onNodeWithTag("tab_overview").assertDoesNotExist()
+        awaitPage(url)
         touchPair(middle, 36 * step, start = true)
         touchPair(middle, 15 * step)
         rule.onRoot().performTouchInput {
@@ -896,7 +916,96 @@ class SafariUiTest {
     }
 
     @Test
-    fun scrollingClipsThePageWithoutResizingChromiumOnEveryFrame() {
+    fun floatingBarShowsDocumentToTheEdgeAndLetsFixedAndLastButtonsReceiveTaps() {
+        visit(TestPages.BASE + "p9724.html")
+        rule.awaitAddressControl("tabs_button")
+        val view = M0TestSupport.runOnMainSyncReturn { requireNotNull(host.getViewInstance(tabId)?.webView) }
+        val window = rule.activity.window
+        val screen = rule.onRoot().fetchSemanticsNode().boundsInRoot
+        val density = rule.activity.resources.displayMetrics.density
+        val full = M0TestSupport.runOnMainSyncReturn {
+            assertFalse(window.isNavigationBarContrastEnforced)
+            window.decorView.height
+        }
+        fun pageBottom() = M0TestSupport.runOnMainSyncReturn {
+            val xy = IntArray(2)
+            view.getLocationInWindow(xy)
+            xy[1] + view.height
+        }
+        fun bar() = rule.onNodeWithTag("floating_bar", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        fun checkEdge(label: String) {
+            rule.waitForIdle()
+            assertEquals(full, pageBottom())
+            val middle = bar().center.y.toInt()
+            frame(label) { image ->
+                for (y in listOf(middle, image.height - 5)) {
+                    val left = image.getPixel(image.width / 50, y)
+                    val right = image.getPixel(image.width * 49 / 50, y)
+                    assertTrue("missing teal at $y: $left", Color.green(left) - Color.red(left) > 85 && Color.blue(left) > 105)
+                    assertTrue("missing coral at $y: $right", Color.red(right) - Color.blue(right) > 95 && Color.red(right) > 160)
+                }
+            }
+        }
+        fun swipePage(up: Boolean) {
+            val distance = Offset(0f, (if (up) -96f else 96f) * density)
+            rule.onRoot().performTouchInput { swipe(screen.center, screen.center + distance, durationMillis = 340L) }
+            rule.waitForIdle()
+        }
+        M0TestSupport.evalJsBlocking(host, tabId, """
+            document.body.style='margin:0;background:linear-gradient(90deg,#238f99 0 50%,#ea9760 50% 100%);font-family:sans-serif';
+            document.body.innerHTML='<div style="padding:12vw 7vw 0;color:white;font-size:5vw">ESTUARY &nbsp; / &nbsp; 04</div>'+
+                '<div style="height:400vh"></div>';
+        """.trimIndent())
+        awaitDraw(view)
+        val height = M0TestSupport.runOnMainSyncReturn { view.height }
+        checkEdge("42-edge-full")
+        M0TestSupport.evalJsBlocking(host, tabId, "window.scrollTo(0, innerHeight)")
+        rule.waitUntil(10_000L) { rule.onAllNodesWithTag("tabs_button").fetchSemanticsNodes().isEmpty() }
+        rule.waitForIdle()
+        checkEdge("43-edge-compact")
+        M0TestSupport.evalJsBlocking(host, tabId, """
+            document.body.insertAdjacentHTML('beforeend',
+                '<button id="last" style="display:block;background:#cef0e8;color:#174556;width:50vw;height:13vw;border:0;font-size:4vw">Last row</button>'+
+                '<button id="fixed" style="position:fixed;bottom:0;right:0;background:#fce6b9;color:#553617;width:50vw;height:13vw;border:0;font-size:4vw">Fixed action</button>');
+            document.querySelector('#last').onclick=()=>window.lastTapped=true;
+            document.querySelector('#fixed').onclick=()=>window.fixedTapped=true;
+            window.scrollTo(0,document.body.scrollHeight);
+        """.trimIndent())
+        awaitDraw(view)
+        M0TestSupport.waitUntil("reached document end") {
+            M0TestSupport.runOnMainSyncReturn { view.scrollY > 0 && !view.canScrollVertically(1) }
+        }
+        swipePage(true)
+        val raised = bar().top
+        assertEquals(raised, pageBottom().toFloat(), 2f)
+        assertEquals(height, M0TestSupport.runOnMainSyncReturn { view.height })
+        frame("44-edge-lifted")
+        val line = raised - screen.width * .062f
+        rule.onRoot().performTouchInput { tap(Offset(screen.width * .25f, line)) }
+        M0TestSupport.waitForJsTrue(host, tabId, "window.lastTapped", "tapped last line", 5_000L)
+        rule.onRoot().performTouchInput { tap(Offset(screen.width * .75f, line)) }
+        M0TestSupport.waitForJsTrue(host, tabId, "window.fixedTapped", "tapped fixed button", 5_000L)
+        swipePage(false)
+        assertEquals(full, pageBottom())
+        M0TestSupport.evalJsBlocking(host, tabId, "document.body.innerHTML='';window.scrollTo(0,0)")
+        awaitDraw(view)
+        rule.awaitAddressControl("tabs_button")
+        swipePage(true)
+        assertEquals(bar().top, pageBottom().toFloat(), 2f)
+        M0TestSupport.runOnMainSync { rule.activity.onBackPressedDispatcher.onBackPressed() }
+        rule.waitForIdle()
+        checkEdge("45-edge-return")
+        pageAction("toggle_page_bottom")
+        assertEquals(bar().top, pageBottom().toFloat(), 2f)
+        pageAction("toggle_page_bottom")
+        assertEquals(full, pageBottom())
+        awaitPage(TestPages.BASE + "p9724.html")
+        if (captureMotion) File(reports, "page-edge.txt").writeText(
+            "window=$full\nviewport=$height\nraisedBottom=$raised\nlastTapped=true\nfixedTapped=true\n")
+    }
+
+    @Test
+    fun floatingControlsNeverResizeChromiumDuringScrollOrReversal() {
         val url = TestPages.BASE + "p9713.html"
         M0TestSupport.runOnMainSync { host.submitAddressInput(tabId, url, "duckduckgo") }
         awaitPage(url)
@@ -914,7 +1023,7 @@ class SafariUiTest {
             rule.waitUntil(10_000L) { rule.onAllNodesWithTag("tabs_button").fetchSemanticsNodes().isEmpty() }
             rule.waitForIdle()
             val compact = M0TestSupport.runOnMainSyncReturn { view.height }
-            assertTrue("collapsed controls must reveal more page", compact > normal)
+            assertEquals("the WebView stays full height when controls collapse", normal, compact)
             M0TestSupport.evalJsBlocking(host, tabId, "window.scrollTo(0, 0)")
             rule.waitUntil(10_000L) { rule.onAllNodesWithTag("tabs_button").fetchSemanticsNodes().isNotEmpty() }
             rule.waitForIdle()
@@ -922,13 +1031,11 @@ class SafariUiTest {
                 assertEquals(normal, view.height)
                 heights.toList()
             }
-            // Allow one endpoint rounding correction per direction, including larger text.
-            assertTrue("unexpected WebView resizes: $changes", changes.size in 2..4)
+            assertTrue("unexpected WebView resizes: $changes", changes.isEmpty())
             if (captureMotion) {
                 File(reports, "viewport-heights.txt").writeText((listOf(normal) + changes).joinToString(","))
             }
-            // A taller viewport lowers the maximum scroll offset at the bottom. It must not
-            // immediately reverse its own animation or strand the page with no toolbar.
+            // A programmatic jump to the bottom alone must never move or resize the view.
             M0TestSupport.evalJsBlocking(host, tabId, "window.scrollTo(0, document.body.scrollHeight)")
             M0TestSupport.waitUntil("bottom reached with controls compact") {
                 rule.waitForIdle()
@@ -952,7 +1059,7 @@ class SafariUiTest {
             M0TestSupport.runOnMainSync {
                 assertEquals(normal, view.height)
                 assertEquals(0, view.scrollY)
-                assertTrue("interrupted resizes: $heights", heights.size in 1..4)
+                assertTrue("interrupted resizes: $heights", heights.isEmpty())
             }
             awaitPage(url)
             if (captureMotion && ValueAnimator.areAnimatorsEnabled()) {
@@ -1074,6 +1181,21 @@ class SafariUiTest {
                 assertEquals(resting, bounds("address_capsule"))
                 frame("35-dark-" + tag)
             }
+            pageAction("menu_edit_start")
+            rule.onNodeWithText("山湖").performScrollTo().performClick()
+            rule.onNodeWithText("完成").performClick()
+            rule.waitForIdle()
+            try {
+                frame("46-dark-wallpaper") { image ->
+                    val water = image.getPixel(image.width / 50, image.height - 6)
+                    assertTrue("wallpaper masked at bottom: $water", Color.blue(water) - Color.red(water) >= 20)
+                }
+            } finally {
+                pageAction("menu_edit_start")
+                rule.onNodeWithText("纯色").performScrollTo().performClick()
+                rule.onNodeWithText("完成").performClick()
+                rule.waitForIdle()
+            }
             rule.onNodeWithTag("address_bar").performTouchInput { tap() }
             rule.onNodeWithTag("address_bar").assertIsFocused()
             rule.waitUntil(15_000L) { keyboardHeight() > 80 * density }
@@ -1104,7 +1226,10 @@ class SafariUiTest {
                   '<div style="padding:7vw;font-size:5vw">海风停在灯塔下</div>';
             """.trimIndent())
             awaitDraw(M0TestSupport.runOnMainSyncReturn { requireNotNull(host.getViewInstance(tabId)?.webView) })
-            frame("31-dark-web")
+            frame("31-dark-web") { image ->
+                val bottom = image.getPixel(image.width / 40, image.height - 6)
+                assertTrue("night document must extend beneath navigation: $bottom", Color.blue(bottom) - Color.red(bottom) > 15)
+            }
             click("tabs_button")
             frame("32-dark-tabs")
             click("tabs_done")

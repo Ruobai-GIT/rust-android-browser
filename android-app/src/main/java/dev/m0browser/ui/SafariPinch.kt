@@ -3,6 +3,7 @@ package dev.m0browser.ui
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.IntState
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberUpdatedState
@@ -24,7 +25,7 @@ import dev.m0browser.BrowserViewModel
 @Suppress("DEPRECATION") // WebView.canZoomOut is a capability check without changing scale.
 internal fun Modifier.overviewPinch(
     motion: OverviewMotion, model: BrowserViewModel, session: OverviewSession?, viewport: State<Rect>,
-    enabled: Boolean, placeholder: Boolean,
+    controls: IntState, enabled: Boolean, placeholder: Boolean,
 ): Modifier {
     val grid by rememberUpdatedState(session)
     val allowed by rememberUpdatedState(enabled)
@@ -41,7 +42,10 @@ internal fun Modifier.overviewPinch(
             if (motion.progress.floatValue != (if (opening) 0f else 1f)) return@awaitEachGesture
             val overview = grid
             val original = origin.selectedTab
-            if (opening && (original == null || !viewport.value.contains(down.position))) return@awaitEachGesture
+            // Keep the full screen for the animation, but exclude both floating controls
+            // and system gestures from two-finger starts.
+            val pageArea = viewport.value.let { it.copy(bottom = it.bottom - controls.intValue) }
+            if (opening && (original == null || !pageArea.contains(down.position))) return@awaitEachGesture
             var event = awaitPointerEvent(pass)
             while (event.changes.size == 1) {
                 val finger = event.changes.first()
@@ -60,7 +64,7 @@ internal fun Modifier.overviewPinch(
                 rect.contains(center) && rect.inflate(slop).contains(a) && rect.inflate(slop).contains(b) &&
                     overview.gridBounds.contains(center)
             }?.key
-            if (opening && (!viewport.value.contains(b) || !viewport.value.contains(a) ||
+            if (opening && (!pageArea.contains(b) || !pageArea.contains(a) ||
                     (!startPage && model.selectedView()?.webView?.canZoomOut() == true))) return@awaitEachGesture
             fun valid(): Boolean {
                 val state = model.uiState.value
@@ -84,7 +88,7 @@ internal fun Modifier.overviewPinch(
                 while (true) {
                     val changes = event.changes
                     val fingers = changes.count { it.pressed }
-                    if (changes.size > 2 || !valid()) cancelled = true
+                    if (changes.size > 2 || !valid() || (tracking && !motion.dragging)) cancelled = true
                     if (!cancelled && fingers == 2) {
                         val distance = (changes[0].position - changes[1].position).getDistance()
                         val delta = if (opening) span - distance else distance - span

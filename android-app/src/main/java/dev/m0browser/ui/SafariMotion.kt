@@ -17,7 +17,6 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.padding
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
@@ -90,26 +89,6 @@ internal fun Modifier.blockWhen(inactive: Boolean): Modifier = if (!inactive) th
             while (true) awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
         }
     }
-
-/** The controls are measured before the page. During a collapse or expansion,
- * measure Chromium at the taller viewport once and animate just the visible region. At rest,
- * always accept the actual constraints, including large fonts, keyboard and split-screen insets. */
-internal fun Modifier.stableWebViewport(controlsHeight: IntState, resizing: Boolean): Modifier =
-    clipToBounds().layout { measurable, constraints ->
-        val compact = CompactTouchHeight.roundToPx() + 2 * CompactPadding.roundToPx()
-        val extra = if (resizing) (controlsHeight.intValue - compact).coerceAtLeast(0) else 0
-        val height = constraints.maxHeight + extra
-        val page = measurable.measure(constraints.copy(minHeight = height, maxHeight = height))
-        layout(page.width, constraints.maxHeight) { page.place(0, 0) }
-    }
-
-/** The sibling bar is measured first. A start page fills the window behind it, while a
- * document reserves its exact height so the last line and fixed page controls stay reachable. */
-internal fun Modifier.reserveControls(height: IntState, start: Boolean): Modifier = layout { measurable, constraints ->
-    val available = (constraints.maxHeight - if (start) 0 else height.intValue).coerceAtLeast(0)
-    val child = measurable.measure(constraints.copy(minHeight = available, maxHeight = available))
-    layout(child.width, constraints.maxHeight) { child.place(0, 0) }
-}
 
 /** Accumulate real scroll distance. Tiny reversals don't flip the entire bar mid-fling. */
 @Composable
@@ -220,7 +199,7 @@ internal fun Modifier.liftToOverview(lift: OverviewMotion, enabled: Boolean,
     }, onDragEnd = {
         val speed = tracker.calculateVelocity().y
         val amount = lift.progress.floatValue
-        val commit = amount > .34f || (amount > .09f && speed < -720.dp.toPx())
+        val commit = lift.dragging && (amount > .34f || (amount > .09f && speed < -720.dp.toPx()))
         lift.finish(-speed / distance)
         if (commit) onOpen()
     }) { change, dy ->

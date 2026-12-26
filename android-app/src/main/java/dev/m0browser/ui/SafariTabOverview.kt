@@ -73,6 +73,7 @@ internal fun SafariTabOverview(
     state: BrowserUiState,
     model: BrowserViewModel,
     prefs: StartPreferences,
+    sections: StartSections,
     photo: ImageBitmap?,
     session: OverviewSession,
     progress: State<Float>,
@@ -170,7 +171,7 @@ internal fun SafariTabOverview(
                         contentPadding = PaddingValues(16.dp), horizontalArrangement = Arrangement.spacedBy(15.dp),
                         verticalArrangement = Arrangement.spacedBy(18.dp)) {
                         items(tabs, key = { it.tabId }) { tab ->
-                            TabCard(tab, model, prefs, photo, favorites, session, scope, progress, cardRatio,
+                            TabCard(tab, model, prefs, sections, photo, favorites, session, scope, progress, cardRatio,
                                 Modifier.animateItem(fadeOutSpec = null,
                                     placementSpec = spring(dampingRatio = .91f, stiffness = 410f)),
                                 onSelect = { select(tab.tabId) }, onNew = { newTab(privateGroup) })
@@ -213,7 +214,7 @@ internal fun SafariTabOverview(
                     layout(child.width, child.height) { child.place(bounds.left.roundToInt(), bounds.top.roundToInt()) }
                 }.pageToTile(session, expanding, progress).background(colors.surfaceVariant),
                     contentAlignment = Alignment.Center) {
-                    CardPreview(candidate, model, prefs, photo, favorites, expanding = true)
+                    CardPreview(candidate, model, prefs, photo, favorites, sections[candidate], expanding = true)
                 }
             }
         }
@@ -247,7 +248,8 @@ private class CardSwipe {
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun TabCard(
-    tab: TabInfoDto, model: BrowserViewModel, prefs: StartPreferences, photo: ImageBitmap?, favorites: List<Site>,
+    tab: TabInfoDto, model: BrowserViewModel, prefs: StartPreferences, sections: StartSections,
+    photo: ImageBitmap?, favorites: List<Site>,
     session: OverviewSession, scope: CoroutineScope, progress: State<Float>, cardRatio: Float, modifier: Modifier,
     onSelect: () -> Unit, onNew: () -> Unit,
 ) {
@@ -255,11 +257,7 @@ private fun TabCard(
     val shape = RoundedCornerShape(18.dp)
     val privateMode = tab.mode == 1u
     val url = tab.confirmedUrl
-    val name = when {
-        url.isBlank() && tab.loading -> "正在加载…"
-        url.isBlank() -> if (privateMode) "无痕浏览" else "起始页"
-        else -> tab.title.ifBlank { siteName(url) }
-    }
+    val name = sections.title(tab)
     var menu by remember { mutableStateOf(false) }
     val swipe = remember { CardSwipe() }
     val press = remember { MutableInteractionSource() }
@@ -336,7 +334,7 @@ private fun TabCard(
                 session.tiles[tab.tabId] = Rect(coordinates.positionInRoot(), coordinates.size.toSize())
             }.clip(RoundedCornerShape(13.dp)).background(colors.surfaceVariant),
                 contentAlignment = Alignment.Center) {
-                CardPreview(tab, model, prefs, photo, favorites)
+                CardPreview(tab, model, prefs, photo, favorites, sections[tab])
             }
         }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
@@ -350,7 +348,7 @@ private fun TabCard(
 @Composable
 private fun CardPreview(
     tab: TabInfoDto, model: BrowserViewModel, prefs: StartPreferences, photo: ImageBitmap?, favorites: List<Site>,
-    expanding: Boolean = false,
+    section: StartSection, expanding: Boolean = false,
 ) {
     val preview = model.previews.get(tab)
     val colors = MaterialTheme.colorScheme
@@ -367,14 +365,14 @@ private fun CardPreview(
         privateMode -> Icon(SafariIcons.Private, null, Modifier.size(44.dp), tint = colors.onSurfaceVariant)
         else -> {
             StartBackground(prefs.wallpaper, photo, Modifier.fillMaxSize())
-            StartPagePreview(prefs, favorites, Modifier.testTag("start_preview_" + tab.tabId))
+            StartPagePreview(prefs, favorites, section, Modifier.testTag("start_preview_" + tab.tabId))
         }
     }
 }
 
 /** An inert miniature made from the same preferences and artwork. No extra WebView or snapshot. */
 @Composable
-private fun StartPagePreview(prefs: StartPreferences, favorites: List<Site>, modifier: Modifier) {
+private fun StartPagePreview(prefs: StartPreferences, favorites: List<Site>, section: StartSection, modifier: Modifier) {
     val colors = MaterialTheme.colorScheme
     val screen = LocalConfiguration.current.screenWidthDp.coerceAtLeast(1)
     BoxWithConstraints(modifier.fillMaxSize().clipToBounds().clearAndSetSemantics { }) {
@@ -388,13 +386,20 @@ private fun StartPagePreview(prefs: StartPreferences, favorites: List<Site>, mod
             Column(Modifier.align(Alignment.TopCenter).widthIn(max = 568.dp).fillMaxWidth()
                 .wrapContentHeight(align = Alignment.Top, unbounded = true).padding(horizontal = margin)) {
                 Row(Modifier.padding(top = 6.dp, bottom = 22.dp).fillMaxWidth().glass(3.dp)) {
-                    listOf(SafariIcons.Grid, SafariIcons.Book, SafariIcons.Reading, SafariIcons.History).forEach { icon ->
+                    StartSection.entries.forEach { item ->
                         Box(Modifier.weight(1f).height(48.dp).padding(4.dp)
-                            .then(if (icon == SafariIcons.Grid) Modifier.background(colors.background, CircleShape) else Modifier),
+                            .then(if (item == section) Modifier.background(colors.background, CircleShape) else Modifier),
                             contentAlignment = Alignment.Center) {
-                            Icon(icon, null, Modifier.size(if (icon == SafariIcons.Reading) 26.dp else 20.dp), colors.onSurface)
+                            Icon(item.icon, null, Modifier.size(if (item == StartSection.Reading) 26.dp else 20.dp), colors.onSurface)
                         }
                     }
+                }
+                if (section != StartSection.Home) {
+                    // Keep the chosen section recognizable without duplicating browsing records.
+                    Text(section.title, Modifier.heightIn(min = 48.dp), fontWeight = FontWeight.Bold, fontSize = 27.sp)
+                    Icon(section.icon, null, Modifier.align(Alignment.CenterHorizontally).padding(top = 92.dp)
+                        .size(50.dp), colors.onSurfaceVariant)
+                    return@Column
                 }
                 if (prefs.intro) StartIntroduction()
                 if (prefs.favorites) {

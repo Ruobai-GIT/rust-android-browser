@@ -23,6 +23,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -36,6 +37,7 @@ import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
@@ -44,6 +46,7 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.toSize
@@ -73,12 +76,15 @@ internal fun SafariBrowser(
     val url = tab?.confirmedUrl.orEmpty()
     val restore = state.paused
     val start = !restore && url.isBlank() && tab?.loading != true && state.pageError == null
-    val section = if (start && !privateMode) key(tab?.tabId) {
-        rememberSaveable { mutableStateOf(StartSection.Home) }
-    } else null
-    val inLibrary = section != null && section.value != StartSection.Home
+    val sections = rememberSaveable(saver = StartSections.Saver) { StartSections() }
+    val startLists = rememberSaveableStateHolder()
+    val section = sections[tab]
+    val inLibrary = start && section != StartSection.Home
+    if (state.snapshot != null) LaunchedEffect(state.tabs) {
+        sections.prune(state.tabs) { startLists.removeState(it) }
+    }
     fun goBack() {
-        if (inLibrary) section?.value = StartSection.Home else model.back()
+        if (inLibrary) sections.select(tab, StartSection.Home) else model.back()
     }
     val configuration = LocalConfiguration.current
     val wide = configuration.screenWidthDp >= 700 && configuration.screenWidthDp > configuration.screenHeightDp
@@ -107,8 +113,9 @@ internal fun SafariBrowser(
     }
     val viewport = remember { mutableStateOf(Rect.Zero) }
     val session = if (active) remember { OverviewSession(privateMode, viewport, motion) } else null
-    val controlsHeight = remember { mutableIntStateOf(0) }
     val reservedHeight = remember { mutableIntStateOf(0) }
+    val controlsHeight = remember { mutableIntStateOf(0) }
+    var footerRaised by remember(page, tab?.navSeq) { mutableStateOf(false) }
     val collapse = rememberBarCollapse(page?.webView, url, !start && !restore && !wide, active || draft != null)
     val chrome = updateTransition(draft != null, label = "browser controls")
     val edit = chrome.animateFloat(transitionSpec = {
@@ -120,9 +127,11 @@ internal fun SafariBrowser(
         shrink.value != collapse.floatValue || (shrink.value > 0f && shrink.value < 1f)
     } }
     val controlsReady = !compact && !moving && !chrome.isRunning && !chrome.currentState && draft == null
-    BackHandler(enabled = !active && (draft != null || inLibrary || state.canGoBack || compact)) {
+    BackHandler(enabled = !state.showTabsPanel && (active || draft != null || footerRaised || inLibrary || state.canGoBack || compact)) {
         when {
+            active -> motion.finish()
             draft != null -> endEdit()
+            footerRaised -> footerRaised = false
             inLibrary || state.canGoBack -> goBack()
             else -> collapse.floatValue = 0f
         }
@@ -136,11 +145,11 @@ internal fun SafariBrowser(
         val canGesture = draft == null && !chrome.isRunning && !chrome.currentState &&
             state.panel == null && state.appLink == null && state.downloadOffer == null
         Box(Modifier.fillMaxSize().background(colors.background)
-            .overviewPinch(motion, model, session, viewport, canGesture, start || restore)) {
+            .overviewPinch(motion, model, session, viewport, reservedHeight, canGesture, start || restore)) {
             // Never leave an outgoing private grid underneath a normal page (or vice versa).
             val sameGroup = session?.privateGroup == privateMode
             if (session != null && (state.showTabsPanel || sameGroup)) {
-                SafariTabOverview(state, model, prefs, wallpaper, session, progress, onPrivatePreview)
+                SafariTabOverview(state, model, prefs, sections, wallpaper, session, progress, onPrivatePreview)
             }
             val otherCard = motion.spreadId != null && motion.spreadId != tab?.tabId
             val hidden = parked || (state.showTabsPanel && (!sameGroup || otherCard))
@@ -157,20 +166,28 @@ internal fun SafariBrowser(
                 Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(
                     WindowInsetsSides.Horizontal + WindowInsetsSides.Top))) {
                     if (wide) Box(Modifier.graphicsLayer { alpha = 1f - SafariMotion.hideControls(progress.value) }) {
-                        WideTabStrip(state, model)
+                        WideTabStrip(state, model, sections)
                     }
                     Box(Modifier.weight(1f).fillMaxWidth()) {
-                        // The bar is measured before matchParentSize. Only a start page can scroll under it.
-                        Box(Modifier.matchParentSize().reserveControls(reservedHeight, start).onGloballyPositioned {
+                        // Chrome floats above the entire viewport, including the system gesture inset.
+                        Box(Modifier.matchParentSize().onGloballyPositioned {
                             viewport.value = Rect(it.positionInRoot(), it.size.toSize())
+                        }.footerGesture(page?.webView, !start && !restore && canGesture && !active, footerRaised) {
+                            footerRaised = it
                         }) {
                             val flight = if (session == null) Modifier else Modifier
                                 .pageToTile(session, tab?.tabId, progress, placeholder = start || restore)
                             Box(Modifier.fillMaxSize().then(flight).arrivingTab(tab?.tabId, active)
                                 .then(if (start && !privateMode) Modifier else Modifier.background(colors.background)),
                                 contentAlignment = Alignment.Center) {
-                                AndroidView(factory = { webContainer }, modifier = Modifier.fillMaxSize()
-                                    .stableWebViewport(controlsHeight, moving), update = {
+                                val webIme = !start && !restore && draft == null && !chrome.currentState &&
+                                    WindowInsets.ime.getBottom(LocalDensity.current) > WindowInsets.navigationBars.getBottom(LocalDensity.current)
+                                val document = key(page, tab?.navSeq) {
+                                    Modifier.fillMaxSize().then(if (webIme) Modifier.imePadding() else Modifier)
+                                        .floatingPage((footerRaised && draft == null && !chrome.currentState) || webIme,
+                                            if (webIme || draft != null || chrome.currentState) controlsHeight else reservedHeight)
+                                }
+                                AndroidView(factory = { webContainer }, modifier = document, update = {
                                     it.importantForAccessibility = if (active || draft != null) View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
                                         else View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
                                     it.visibility = if (start || restore || hidden) View.INVISIBLE else View.VISIBLE
@@ -180,20 +197,25 @@ internal fun SafariBrowser(
                                         Text("页面已暂停", color = colors.onBackground)
                                         TextButton(onClick = model::reopen) { Text("重新打开") }
                                     }
-                                    start && privateMode -> Box(Modifier.verticalScroll(rememberScrollState())) {
+                                    start && privateMode -> Box(Modifier.verticalScroll(rememberScrollState())
+                                        .navigationBarsPadding().padding(bottom = 80.dp)) {
                                         SafariPrivatePage { model.openNewTab(true, newSessionGroup = true) }
                                     }
-                                    section != null -> key(tab?.tabId) {
-                                        SafariStartPage(state, model, prefs, section.value, onSelect = { section.value = it }) {
+                                    start -> startLists.SaveableStateProvider(tab?.tabId ?: "initial") {
+                                        if (tab != null) LaunchedEffect(tab.tabId) {
+                                            sections.track(tab)
+                                            startLists.removeState("initial")
+                                        }
+                                        SafariStartPage(state, model, prefs, section, onSelect = { sections.select(tab, it) }) {
                                             model.showPanel(BrowserPanel.Start)
                                         }
                                     }
                                 }
-                                PageFeedback(state, Modifier.align(Alignment.BottomCenter)
-                                    .then(if (start) Modifier.navigationBarsPadding().padding(bottom = 74.dp) else Modifier))
+                                val aboveBar = Modifier.align(Alignment.BottomCenter).offset { IntOffset(0, -reservedHeight.intValue) }
+                                PageFeedback(state, if (footerRaised || webIme) Modifier.align(Alignment.TopCenter) else aboveBar)
                                 if (page != null && !hidden) key(page, tab?.navSeq) {
                                     NavigationProgress(page.loadProgress, tab?.loading == true, state.pageError != null,
-                                        Modifier.align(Alignment.BottomCenter))
+                                        aboveBar)
                                 }
                                 if (draft != null || chrome.currentState) {
                                     Box(Modifier.fillMaxSize().graphicsLayer { alpha = edit.value }
@@ -249,7 +271,7 @@ internal fun SafariBrowser(
             } else if (offer != null && !active) key(offer) {
                 DownloadPrompt(offer, model)
             } else if (shown != null && !active && (shown != BrowserPanel.Downloads || tab != null)) key(tab?.tabId) {
-                BrowserSheet(shown, state, model, prefs)
+                BrowserSheet(shown, state, model, prefs, footerRaised) { footerRaised = !footerRaised }
             }
         }
     }
@@ -259,6 +281,7 @@ internal fun SafariBrowser(
 @Composable
 private fun BrowserSheet(
     shown: BrowserPanel, state: BrowserUiState, model: BrowserViewModel, prefs: StartPreferences,
+    footerRaised: Boolean, toggleFooter: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -314,7 +337,9 @@ private fun BrowserSheet(
                 BrowserPanel.Library -> SafariLibrary(state, model, { finish(page) }) { finish(page, it) }
                 BrowserPanel.Downloads -> DownloadPanel(state, model) { finish(page) }
                 BrowserPanel.Page, BrowserPanel.Start -> Column(Modifier.verticalScroll(rememberScrollState())) {
-                    if (page == BrowserPanel.Page) PageMenu(state, model, { finish(page, it) }) { model.showPanel(BrowserPanel.Start) }
+                    if (page == BrowserPanel.Page) PageMenu(state, model, { finish(page, it) }, footerRaised, toggleFooter) {
+                        model.showPanel(BrowserPanel.Start)
+                    }
                     else StartSettings(prefs) { finish(page) }
                 }
             }

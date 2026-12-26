@@ -85,7 +85,7 @@ internal fun PageActions(state: BrowserUiState, model: BrowserViewModel, afterDi
 }
 
 @Composable
-internal fun WideTabStrip(state: BrowserUiState, model: BrowserViewModel) {
+internal fun WideTabStrip(state: BrowserUiState, model: BrowserViewModel, sections: StartSections) {
     val colors = MaterialTheme.colorScheme
     val mode = state.selectedTab?.mode
     Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -97,7 +97,7 @@ internal fun WideTabStrip(state: BrowserUiState, model: BrowserViewModel) {
                 Box(Modifier.widthIn(100.dp, 192.dp).clip(shape).background(fill)
                     .safariTap { model.selectTab(tab.tabId) }.heightIn(min = 44.dp).padding(horizontal = 14.dp),
                     contentAlignment = Alignment.Center) {
-                    Text(tab.title.ifBlank { siteName(tab.confirmedUrl).ifBlank { "起始页" } },
+                    Text(sections.title(tab),
                         maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp,
                         color = if (tab.isSelected) colors.primary else colors.onSurfaceVariant)
                 }
@@ -131,7 +131,8 @@ internal fun SheetAction(
 }
 
 @Composable
-internal fun PageMenu(state: BrowserUiState, model: BrowserViewModel, afterDismiss: (() -> Unit) -> Unit, onEditStart: () -> Unit) {
+internal fun PageMenu(state: BrowserUiState, model: BrowserViewModel, afterDismiss: (() -> Unit) -> Unit,
+    footerRaised: Boolean, toggleFooter: () -> Unit, onEditStart: () -> Unit) {
     val tab = state.selectedTab
     val url = tab?.confirmedUrl.orEmpty()
     val privateMode = tab?.mode == 1u
@@ -167,6 +168,10 @@ internal fun PageMenu(state: BrowserUiState, model: BrowserViewModel, afterDismi
                 }
             }
             HorizontalDivider()
+            if (view != null && state.activePage != null) {
+                SheetAction(if (footerRaised) "恢复网页位置" else "显示网页底部", SafariIcons.Page,
+                    Modifier.testTag("toggle_page_bottom")) { afterDismiss(toggleFooter) }
+            }
             if (!privateMode && state.activePage != null) {
                 var stay by remember(url) { androidx.compose.runtime.mutableStateOf(model.keepLinksOnWeb(url)) }
                 SheetAction(if (stay) "已禁止此网站打开 App" else "打开 App 前询问",
