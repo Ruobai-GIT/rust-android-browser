@@ -42,6 +42,8 @@ internal object SafariMotion {
     val edit = CubicBezierEasing(.22f, .38f, .25f, 1f)
     val travel = CubicBezierEasing(.25f, .08f, .16f, 1f)
     val collapse = CubicBezierEasing(.31f, .06f, .26f, 1f)
+    val section = CubicBezierEasing(.24f, .50f, .20f, 1f)
+    const val sectionMs = 260
     const val chromeMs = 220
     const val overviewMs = 320
 
@@ -151,37 +153,80 @@ internal fun rememberBarCollapse(view: WebView?, page: String, enabled: Boolean,
     return fraction
 }
 
+/** All inputs drive the same page geometry. Gestures take over directly, then release
+ * from the last displayed position and velocity. A cancelled spread never selects a tab. */
 @Stable
-internal class OverviewLift {
-    var value by mutableFloatStateOf(0f)
+internal class OverviewMotion(initiallyOpen: Boolean) {
+    val progress = mutableFloatStateOf(if (initiallyOpen) 1f else 0f)
     var dragging by mutableStateOf(false)
-    suspend fun rebound() {
-        animate(value, 0f, animationSpec = spring(dampingRatio = .94f, stiffness = 515f)) { step, _ ->
-            value = step.coerceAtLeast(0f)
+        private set
+    var spreadId by mutableStateOf<String?>(null)
+        private set
+    var release by mutableIntStateOf(0)
+        private set
+    private var speed = 0f
+    private var fromGesture = false
+
+    fun begin(card: String? = null) {
+        dragging = true
+        spreadId = card
+    }
+
+    fun drag(fraction: Float) {
+        if (dragging) progress.floatValue = fraction.coerceIn(0f, 1f)
+    }
+
+    fun finish(velocity: Float = 0f) {
+        if (!dragging) return
+        dragging = false
+        speed = velocity
+        fromGesture = true
+        // An entire gesture can arrive between two frames.
+        release++
+    }
+
+    suspend fun settle(open: Boolean) {
+        if (dragging) return
+        val end = if (open) 1f else 0f
+        val start = progress.floatValue
+        val manual = fromGesture
+        fromGesture = false
+        if (start != end) {
+            val spec = if (manual) spring<Float>(dampingRatio = 1f, stiffness = 525f, visibilityThreshold = .001f)
+                else tween<Float>(if (open) SafariMotion.overviewMs else 295, easing = SafariMotion.travel)
+            val velocity = if (manual && speed * (end - start) > 0f) speed.coerceIn(-5f, 5f) else 0f
+            animate(start, end, initialVelocity = velocity, animationSpec = spec) { value, _ ->
+                if (!dragging) progress.floatValue = value.coerceIn(0f, 1f)
+            }
+        }
+        if (!dragging) {
+            progress.floatValue = end
+            spreadId = null
         }
     }
 }
 
 /** Track the swipe in the stationary input layer. Moving the visual layer never feeds back into dy. */
-internal fun Modifier.liftToOverview(lift: OverviewLift, enabled: Boolean,
+internal fun Modifier.liftToOverview(lift: OverviewMotion, enabled: Boolean,
     onOpen: () -> Unit): Modifier = pointerInput(lift, enabled) {
     if (!enabled) return@pointerInput
     val tracker = VelocityTracker()
     val distance = 242.dp.toPx()
     detectVerticalDragGestures(onDragStart = {
         tracker.resetTracking()
-        lift.dragging = true
+        lift.begin()
     }, onDragCancel = {
-        lift.dragging = false
+        lift.finish()
     }, onDragEnd = {
         val speed = tracker.calculateVelocity().y
-        val commit = lift.value > .34f || (lift.value > .09f && speed < -720.dp.toPx())
-        lift.dragging = false
+        val amount = lift.progress.floatValue
+        val commit = amount > .34f || (amount > .09f && speed < -720.dp.toPx())
+        lift.finish(-speed / distance)
         if (commit) onOpen()
     }) { change, dy ->
         tracker.addPosition(change.uptimeMillis, change.position)
         change.consume()
-        lift.value = (lift.value - dy / distance).coerceIn(0f, .86f)
+        lift.drag((lift.progress.floatValue - dy / distance).coerceIn(0f, .92f))
     }
 }
 
@@ -208,9 +253,10 @@ internal fun Modifier.arrivingTab(id: String?, inOverview: Boolean): Modifier {
 
 /** Only UI state and geometry live here. No retained page, bitmap, or cross-group screenshot. */
 @Stable
-internal class OverviewSession(privateMode: Boolean, viewport: State<Rect>) {
+internal class OverviewSession(privateMode: Boolean, viewport: State<Rect>, val motion: OverviewMotion) {
     val pageBounds by viewport
     var privateGroup by mutableStateOf(privateMode)
+    var canSpread = false
     var adding by mutableStateOf(false)
     var closingId by mutableStateOf<String?>(null)
     var gridBounds by mutableStateOf(Rect.Zero)

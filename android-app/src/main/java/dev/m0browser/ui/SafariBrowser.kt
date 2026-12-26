@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -72,6 +73,13 @@ internal fun SafariBrowser(
     val url = tab?.confirmedUrl.orEmpty()
     val restore = state.paused
     val start = !restore && url.isBlank() && tab?.loading != true && state.pageError == null
+    val section = if (start && !privateMode) key(tab?.tabId) {
+        rememberSaveable { mutableStateOf(StartSection.Home) }
+    } else null
+    val inLibrary = section != null && section.value != StartSection.Home
+    fun goBack() {
+        if (inLibrary) section?.value = StartSection.Home else model.back()
+    }
     val configuration = LocalConfiguration.current
     val wide = configuration.screenWidthDp >= 700 && configuration.screenWidthDp > configuration.screenHeightDp
     // A user can begin typing before SQLite has selected the first normal tab. Transfer
@@ -89,24 +97,16 @@ internal fun SafariBrowser(
         draft = null
     }
     val page = model.selectedView()
-    val lift = remember(tab?.tabId) { OverviewLift() }
-    val overview = updateTransition(state.showTabsPanel, label = "overview")
-    val flightProgress = overview.animateFloat(transitionSpec = {
-        tween(if (targetState) SafariMotion.overviewMs else 295, easing = SafariMotion.travel)
-    }, label = "page bounds") { if (it) 1f else 0f }
-    val progress = remember(flightProgress, lift) { derivedStateOf {
-        val base = flightProgress.value.coerceIn(0f, 1f)
-        base + lift.value * (1f - base)
-    } }
+    val motion = remember { OverviewMotion(state.showTabsPanel) }
+    val progress = motion.progress
     val parked by remember(progress) { derivedStateOf { progress.value >= 1f } }
-    val lifted by remember(lift) { derivedStateOf { lift.value > 0f } }
-    val active = state.showTabsPanel || overview.currentState || overview.isRunning || lifted
-    LaunchedEffect(lift, parked, state.showTabsPanel, lift.dragging, lifted) {
-        if (parked) lift.value = 0f
-        else if (!state.showTabsPanel && !lift.dragging && lift.value > 0f) lift.rebound()
+    val atRest by remember(progress) { derivedStateOf { progress.value == 0f } }
+    val active = state.showTabsPanel || motion.dragging || !atRest
+    LaunchedEffect(state.showTabsPanel, motion.dragging, motion.release) {
+        motion.settle(state.showTabsPanel)
     }
     val viewport = remember { mutableStateOf(Rect.Zero) }
-    val session = if (active) remember { OverviewSession(privateMode, viewport) } else null
+    val session = if (active) remember { OverviewSession(privateMode, viewport, motion) } else null
     val controlsHeight = remember { mutableIntStateOf(0) }
     val reservedHeight = remember { mutableIntStateOf(0) }
     val collapse = rememberBarCollapse(page?.webView, url, !start && !restore && !wide, active || draft != null)
@@ -120,10 +120,10 @@ internal fun SafariBrowser(
         shrink.value != collapse.floatValue || (shrink.value > 0f && shrink.value < 1f)
     } }
     val controlsReady = !compact && !moving && !chrome.isRunning && !chrome.currentState && draft == null
-    BackHandler(enabled = !active && (draft != null || state.canGoBack || compact)) {
+    BackHandler(enabled = !active && (draft != null || inLibrary || state.canGoBack || compact)) {
         when {
             draft != null -> endEdit()
-            state.canGoBack -> model.back()
+            inLibrary || state.canGoBack -> goBack()
             else -> collapse.floatValue = 0f
         }
     }
@@ -133,16 +133,21 @@ internal fun SafariBrowser(
     SafariSystemBars(if (state.showTabsPanel) previewing else privateMode)
     SafariTheme(privateMode) {
         val colors = MaterialTheme.colorScheme
-        Box(Modifier.fillMaxSize().background(colors.background)) {
+        val canGesture = draft == null && !chrome.isRunning && !chrome.currentState &&
+            state.panel == null && state.appLink == null && state.downloadOffer == null
+        Box(Modifier.fillMaxSize().background(colors.background)
+            .overviewPinch(motion, model, session, viewport, canGesture, start || restore)) {
             // Never leave an outgoing private grid underneath a normal page (or vice versa).
             val sameGroup = session?.privateGroup == privateMode
             if (session != null && (state.showTabsPanel || sameGroup)) {
                 SafariTabOverview(state, model, prefs, wallpaper, session, progress, onPrivatePreview)
             }
-            val hidden = parked || (state.showTabsPanel && !sameGroup)
+            val otherCard = motion.spreadId != null && motion.spreadId != tab?.tabId
+            val hidden = parked || (state.showTabsPanel && (!sameGroup || otherCard))
             val surface = if (session == null) Modifier else Modifier
                 .zIndex(if (hidden) -1f else 0f)
-                .then(if (lift.dragging) Modifier.clearAndSetSemantics { } else Modifier.blockWhen(true))
+                .graphicsLayer { alpha = if (hidden) 0f else 1f }
+                .then(if (motion.dragging) Modifier.clearAndSetSemantics { } else Modifier.blockWhen(true))
             Box(Modifier.fillMaxSize().then(surface)) {
                 if (start && !privateMode) {
                     val background = if (session == null) Modifier else Modifier
@@ -178,8 +183,10 @@ internal fun SafariBrowser(
                                     start && privateMode -> Box(Modifier.verticalScroll(rememberScrollState())) {
                                         SafariPrivatePage { model.openNewTab(true, newSessionGroup = true) }
                                     }
-                                    start -> SafariStartPage(state, model, prefs, onMenu = { model.showPanel(BrowserPanel.Page) }) {
-                                        model.showPanel(BrowserPanel.Start)
+                                    section != null -> key(tab?.tabId) {
+                                        SafariStartPage(state, model, prefs, section.value, onSelect = { section.value = it }) {
+                                            model.showPanel(BrowserPanel.Start)
+                                        }
                                     }
                                 }
                                 PageFeedback(state, Modifier.align(Alignment.BottomCenter)
@@ -197,7 +204,7 @@ internal fun SafariBrowser(
                         }
                         Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().onSizeChanged { reservedHeight.intValue = it.height }
                             .navigationBarsPadding().imePadding().onSizeChanged { controlsHeight.intValue = it.height }
-                            .liftToOverview(lift, draft == null && !state.showTabsPanel && !overview.isRunning && !chrome.isRunning) {
+                            .liftToOverview(motion, canGesture && !state.showTabsPanel && (atRest || motion.dragging)) {
                                 model.toggleTabsPanel(true)
                             }.glassLayer {
                                 val hide = SafariMotion.hideControls(progress.value)
@@ -225,7 +232,8 @@ internal fun SafariBrowser(
                                 onPageMenu = { model.showPanel(BrowserPanel.Page) }, onReload = model::reload,
                                 downloadAction = { modifier, fallback -> key(tab?.tabId) { DownloadShortcut(state, model, modifier, fallback) } },
                                 onNew = { model.openNewTab(privateMode) }, onTabs = { model.toggleTabsPanel(true) },
-                                onBack = { model.back() }, start = start, compact = compact, onExpand = { collapse.floatValue = 0f },
+                                onBack = ::goBack, canGoBack = inLibrary || state.canGoBack,
+                                start = start, compact = compact, onExpand = { collapse.floatValue = 0f },
                                 editProgress = edit, compactProgress = shrink, controlsReady = controlsReady)
                         }
                     }

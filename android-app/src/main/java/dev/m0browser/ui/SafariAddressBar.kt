@@ -96,6 +96,7 @@ internal fun SafariAddressBar(
     onNew: () -> Unit,
     onTabs: () -> Unit,
     onBack: () -> Unit,
+    canGoBack: Boolean,
     start: Boolean,
     compact: Boolean,
     onExpand: () -> Unit,
@@ -142,7 +143,7 @@ internal fun SafariAddressBar(
                         scaleY = scaleX
                         translationY = 9.dp.toPx() * compression
                     }.glass().blockWhen(!controlsReady), contentAlignment = Alignment.Center) {
-                        GlyphButton(SafariIcons.Back, "后退", Modifier.testTag("back"), state.canGoBack, 23.dp, onBack)
+                        GlyphButton(SafariIcons.Back, "后退", Modifier.testTag("back"), canGoBack, 23.dp, onBack)
                     }
                 }
             }
@@ -151,6 +152,15 @@ internal fun SafariAddressBar(
                 Row(Modifier.fillMaxWidth().glass(4.dp - 1.5.dp * compression, editing)
                     .heightIn(min = height).testTag("address_capsule"), verticalAlignment = Alignment.CenterVertically) {
                     val startHint = start && !privateMode
+                    // The grid belongs to the section picker. Keep the menu in the same place
+                    // on start pages and documents, including the first frame of address editing.
+                    if (startHint && editing < 1f) {
+                        Box(Modifier.width(48.dp * (1f - editing)).height(48.dp).then(action),
+                            contentAlignment = Alignment.Center) {
+                            GlyphButton(SafariIcons.Page, "页面设置", Modifier.requiredSize(48.dp).testTag("page_menu"),
+                                size = 20.dp, onClick = onPageMenu)
+                        }
+                    }
                     if (draft != null) {
                         AddressEditor(draft, onDraft, onSubmit, editing, startHint)
                     } else {
@@ -256,20 +266,10 @@ private fun GoButton(editing: Float, draft: TextFieldValue?, onSubmit: (String) 
 
 @Composable
 private fun StartSearchHint(editing: Float, modifier: Modifier) {
-    val remaining = 1f - editing
     val colors = MaterialTheme.colorScheme
     // The resting label and the empty text field share identical geometry at the handoff.
     // Bias uses the measured text width, including any system font scaling.
-    Row(modifier.padding(start = 12.dp + 3.dp * editing, end = 2.dp * remaining),
-        horizontalArrangement = Arrangement.spacedBy(5.dp * remaining, BiasAlignment.Horizontal(-editing)),
-        verticalAlignment = Alignment.CenterVertically) {
-        if (remaining > 0f) Box(Modifier.width(20.dp * remaining).height(20.dp), contentAlignment = Alignment.Center) {
-            Icon(SafariIcons.Search, null, Modifier.requiredSize(20.dp).graphicsLayer {
-                scaleX = remaining
-                scaleY = remaining
-                alpha = remaining
-            }, colors.onSurface)
-        }
+    Box(modifier.padding(start = 15.dp * editing), contentAlignment = BiasAlignment(-editing, 0f)) {
         Text("搜索或输入网址", modifier = Modifier.testTag("start_search_hint"), color = colors.onSurfaceVariant,
             maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = (15f + editing).sp)
     }

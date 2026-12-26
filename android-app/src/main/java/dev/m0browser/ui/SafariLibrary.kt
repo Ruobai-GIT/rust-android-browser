@@ -1,7 +1,6 @@
 package dev.m0browser.ui
 
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.updateTransition
 import androidx.compose.animation.fadeIn
@@ -9,7 +8,10 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -19,8 +21,10 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.m0browser.BrowserUiState
@@ -34,11 +38,7 @@ internal fun SafariLibrary(state: BrowserUiState, model: BrowserViewModel,
     val sections = listOf("bookmarks", "reading", "history")
     val current = sections.indexOf(state.libraryTab).coerceAtLeast(0)
     val privateMode = state.selectedTab?.mode == 1u
-    var remove by remember { mutableStateOf<BookmarkDto?>(null) }
     var clearing by remember { mutableStateOf(false) }
-    fun open(url: String) {
-        afterDismiss { model.submitInput(url) }
-    }
     Column(Modifier.fillMaxWidth().fillMaxHeight(.85f).testTag("library_sheet")) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             SegmentPicker(listOf("书签", "阅读列表", "历史记录"), current, Modifier.weight(1f)) {
@@ -57,41 +57,8 @@ internal fun SafariLibrary(state: BrowserUiState, model: BrowserViewModel,
                 tween(SafariMotion.chromeMs, easing = SafariMotion.settle)) { side * it / 10 }) togetherWith
                 (fadeOut(tween(105)) + slideOutHorizontally(tween(130)) { -side * it / 16 })
         }) { index ->
-            val empty = when (index) {
-                0 -> state.bookmarks.isEmpty()
-                1 -> state.readingList.isEmpty()
-                else -> state.visits.isEmpty()
-            }
-            if (empty) {
-                Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center,
-                    horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(listOf(SafariIcons.Book, SafariIcons.Reading, SafariIcons.History)[index], null,
-                        Modifier.size(44.dp), colors.onSurfaceVariant)
-                    Text(listOf("还没有书签", "还没有稍后阅读的网页", "没有浏览记录")[index],
-                        Modifier.padding(top = 12.dp), color = colors.onSurfaceVariant)
-                    if (index == 1 && !privateMode) Text("打开网页，点地址栏左侧的菜单，选择“加入阅读列表”。",
-                        Modifier.padding(20.dp), fontSize = 14.sp, color = colors.onSurfaceVariant)
-                }
-            } else {
-                LazyColumn(Modifier.fillMaxSize(), state = listOf(savedScroll, queueScroll, historyScroll)[index],
-                    contentPadding = PaddingValues(10.dp)) {
-                    if (index == 0) items(state.bookmarks, key = { it.id }) { item ->
-                        SiteRow(item.title, item.url, { open(item.url) },
-                            Modifier.animateItem(placementSpec = spring(dampingRatio = .92f, stiffness = 420f))) {
-                            if (!privateMode) GlyphButton(SafariIcons.Trash, "删除书签", Modifier.testTag("remove_" + item.id),
-                                size = 19.dp) { remove = item }
-                        }
-                    } else if (index == 1) items(state.readingList, key = { it.url }) { item ->
-                        SiteRow(item.title, item.url, { open(item.url) }, Modifier.animateItem().testTag("reading_row")) {
-                            if (!privateMode) GlyphButton(SafariIcons.Minus, "从阅读列表移除",
-                                Modifier.testTag("remove_reading"), size = 20.dp) { model.removeFromReading(item.url) }
-                        }
-                    } else items(state.visits, key = { it.navId }) { item ->
-                        SiteRow(item.title, item.url, { open(item.url) },
-                            Modifier.animateItem(placementSpec = spring(dampingRatio = .92f, stiffness = 420f)))
-                    }
-                }
-            }
+            LibraryContent(state, model, StartSection.entries[index + 1], listOf(savedScroll, queueScroll, historyScroll)[index],
+                afterDismiss = afterDismiss)
         }
         HorizontalDivider()
         Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically,
@@ -109,6 +76,87 @@ internal fun SafariLibrary(state: BrowserUiState, model: BrowserViewModel,
             }
         }
     }
+    if (clearing && !privateMode) ClearDialog(onDismiss = { clearing = false }) { scope, include ->
+        clearing = false
+        afterDismiss { model.clearData(scope, include) }
+    }
+}
+
+/** Shared data and row actions. Only an explicit page-menu invocation owns a sheet. */
+@Composable
+internal fun LibraryContent(
+    state: BrowserUiState, model: BrowserViewModel, section: StartSection, scroll: LazyListState,
+    modifier: Modifier = Modifier, onAdd: (() -> Unit)? = null, afterDismiss: (() -> Unit) -> Unit,
+) {
+    val inlinePage = onAdd != null
+    val privateMode = state.selectedTab?.mode == 1u
+    val colors = MaterialTheme.colorScheme
+    var remove by remember { mutableStateOf<BookmarkDto?>(null) }
+    var clearing by remember { mutableStateOf(false) }
+    val empty = when (section) {
+        StartSection.Bookmarks -> state.bookmarks.isEmpty()
+        StartSection.Reading -> state.readingList.isEmpty()
+        StartSection.History -> state.visits.isEmpty()
+        StartSection.Home -> return
+    }
+    val insets = if (inlinePage) PaddingValues(top = 72.dp,
+        bottom = 88.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()) else PaddingValues(10.dp)
+    fun open(url: String) = afterDismiss { model.submitInput(url) }
+    val row = if (inlinePage) Modifier.clip(RoundedCornerShape(17.dp)).background(colors.surface.copy(.95f)) else Modifier
+    LazyColumn(modifier.fillMaxSize().testTag("content_" + section.tag), state = scroll, contentPadding = insets,
+        verticalArrangement = Arrangement.spacedBy(if (inlinePage) 7.dp else 0.dp)) {
+        if (inlinePage) item {
+            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(section.title, Modifier.weight(1f), color = colors.onBackground,
+                    fontWeight = FontWeight.Bold, fontSize = 27.sp)
+                if (!privateMode && section == StartSection.Bookmarks && onAdd != null) {
+                    GlyphButton(SafariIcons.Plus, "添加书签", Modifier.testTag("add_bookmark"), size = 21.dp, onClick = onAdd)
+                } else if (!privateMode && section == StartSection.History) {
+                    TextButton(onClick = { clearing = true }, modifier = Modifier.testTag("clear_data")) {
+                        Text("清除浏览数据", fontSize = 15.sp)
+                    }
+                }
+            }
+        }
+        if (empty) item {
+            Column(Modifier.fillMaxWidth().fillParentMaxHeight(if (inlinePage) .80f else 1f).padding(horizontal = 20.dp),
+                verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+                Icon(section.icon, null, Modifier.size(44.dp), colors.onSurfaceVariant)
+                Text(when (section) {
+                    StartSection.Bookmarks -> "还没有书签"
+                    StartSection.Reading -> "还没有稍后阅读的网页"
+                    else -> "没有浏览记录"
+                }, Modifier.padding(top = 12.dp), color = colors.onSurface, fontSize = 18.sp,
+                    textAlign = TextAlign.Center, fontWeight = FontWeight.SemiBold)
+                val hint = when {
+                    privateMode -> null
+                    section == StartSection.Reading -> "打开网页，点地址栏左侧的菜单，选择“加入阅读列表”。"
+                    !inlinePage -> null
+                    section == StartSection.Bookmarks -> "轻点右上角的加号，添加常用网站。"
+                    else -> "在普通标签页中访问的网页会显示在这里。"
+                }
+                if (hint != null) Text(hint, Modifier.padding(top = 7.dp), fontSize = 15.sp,
+                    color = colors.onSurfaceVariant, lineHeight = 21.sp, textAlign = TextAlign.Center)
+            }
+        } else when (section) {
+            StartSection.Bookmarks -> items(state.bookmarks, key = { it.id }) { item ->
+                SiteRow(item.title, item.url, { open(item.url) }, Modifier.animateItem().then(row)) {
+                    if (!privateMode) GlyphButton(SafariIcons.Trash, "删除书签", Modifier.testTag("remove_" + item.id),
+                        size = 19.dp) { remove = item }
+                }
+            }
+            StartSection.Reading -> items(state.readingList, key = { it.url }) { item ->
+                SiteRow(item.title, item.url, { open(item.url) }, Modifier.animateItem().then(row).testTag("reading_row")) {
+                    if (!privateMode) GlyphButton(SafariIcons.Minus, "从阅读列表移除",
+                        Modifier.testTag("remove_reading"), size = 20.dp) { model.removeFromReading(item.url) }
+                }
+            }
+            StartSection.History -> items(state.visits, key = { it.navId }) { item ->
+                SiteRow(item.title, item.url, { open(item.url) }, Modifier.animateItem().then(row))
+            }
+            StartSection.Home -> Unit
+        }
+    }
     if (!privateMode) remove?.let { item ->
         AlertDialog(onDismissRequest = { remove = null }, title = { Text("删除书签？") },
             text = { Text(item.title.ifBlank { item.url }) },
@@ -118,7 +166,7 @@ internal fun SafariLibrary(state: BrowserUiState, model: BrowserViewModel,
     }
     if (clearing && !privateMode) ClearDialog(onDismiss = { clearing = false }) { scope, include ->
         clearing = false
-        afterDismiss { model.clearData(scope, include) }
+        model.clearData(scope, include)
     }
 }
 

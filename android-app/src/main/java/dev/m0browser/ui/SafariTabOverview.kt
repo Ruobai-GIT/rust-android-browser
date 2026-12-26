@@ -34,6 +34,9 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.unit.Constraints
+import kotlin.math.roundToInt
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
@@ -81,7 +84,7 @@ internal fun SafariTabOverview(
     // Rotation can dispose the grid (and cancel its frame clock) during a confirmed close.
     LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { session.finishClose(model) }
     val settled by remember(progress) { derivedStateOf { progress.value >= 1f } }
-    val canAct = { state.showTabsPanel && session.closingId == null }
+    val canAct = { state.showTabsPanel && session.closingId == null && !session.motion.dragging }
     val tabs = state.tabs.filter { it.mode == if (privateGroup) 1u else 0u }
         .filterNot { session.adding && it.isSelected }
     var confirmClose by remember { mutableStateOf(false) }
@@ -116,6 +119,7 @@ internal fun SafariTabOverview(
         previousGroup = privateGroup
         if (reveal.value < 1f) reveal.animateTo(1f, tween(SafariMotion.chromeMs, easing = SafariMotion.settle))
     }
+    SideEffect { session.canSpread = !revealing && !confirmClose }
     SafariTheme(privateGroup) {
         val colors = MaterialTheme.colorScheme
         Column(Modifier.fillMaxSize().background(colors.background).testTag("tab_overview")
@@ -197,6 +201,22 @@ internal fun SafariTabOverview(
                 }
             }
         }
+        // Keep an unselected card a preview until release. A short spread must not
+        // restore a discarded WebView, change the selected tab or visit another page.
+        val expanding = session.motion.spreadId
+        if (expanding != null && state.showTabsPanel && !settled) {
+            val candidate = tabs.firstOrNull { it.tabId == expanding && !it.isSelected }
+            if (candidate != null) {
+                Box(Modifier.layout { measurable, _ ->
+                    val bounds = session.pageBounds
+                    val child = measurable.measure(Constraints.fixed(bounds.width.roundToInt(), bounds.height.roundToInt()))
+                    layout(child.width, child.height) { child.place(bounds.left.roundToInt(), bounds.top.roundToInt()) }
+                }.pageToTile(session, expanding, progress).background(colors.surfaceVariant),
+                    contentAlignment = Alignment.Center) {
+                    CardPreview(candidate, model, prefs, photo, favorites)
+                }
+            }
+        }
         if (confirmClose) AlertDialog(onDismissRequest = { confirmClose = false },
             title = { Text("关闭全部无痕标签页？") }, text = { Text("所有无痕会话都将结束，站点数据将进入清理流程。") },
             confirmButton = { TextButton(onClick = {
@@ -240,7 +260,6 @@ private fun TabCard(
         url.isBlank() -> if (privateMode) "无痕浏览" else "起始页"
         else -> tab.title.ifBlank { siteName(url) }
     }
-    val preview = model.previews.get(tab)
     var menu by remember { mutableStateOf(false) }
     val swipe = remember { CardSwipe() }
     val press = remember { MutableInteractionSource() }
@@ -297,7 +316,8 @@ private fun TabCard(
             translationX = swipe.x
             // The live page moves over its own card header. Bring the selected frame and
             // title in together only as the page clears them. Icons dissolve a little sooner.
-            val reveal = if (tab.isSelected && progress.value < 1f && session.destination(tab.tabId) != null) {
+            val flying = session.motion.spreadId?.let { it == tab.tabId } ?: tab.isSelected
+            val reveal = if (flying && progress.value < 1f && session.destination(tab.tabId) != null) {
                 val tail = if (url.isBlank() || !tab.hasView) .18f else .045f
                 (1f - (1f - progress.value) / tail).coerceIn(0f, 1f)
             } else 1f
@@ -316,23 +336,34 @@ private fun TabCard(
                 session.tiles[tab.tabId] = Rect(coordinates.positionInRoot(), coordinates.size.toSize())
             }.clip(RoundedCornerShape(13.dp)).background(colors.surfaceVariant),
                 contentAlignment = Alignment.Center) {
-                when {
-                    preview != null -> Image(preview.asImageBitmap(), null, Modifier.fillMaxSize().testTag("preview_" + tab.tabId),
-                        contentScale = ContentScale.Crop,
-                        alignment = if (preview.width > preview.height) Alignment.TopStart else Alignment.TopCenter)
-                    url.isNotBlank() -> SiteIcon(url, 48.dp)
-                    privateMode -> Icon(SafariIcons.Private, null, Modifier.size(44.dp), tint = colors.onSurfaceVariant)
-                    else -> {
-                        StartBackground(prefs.wallpaper, photo, Modifier.fillMaxSize())
-                        StartPagePreview(prefs, favorites, Modifier.testTag("start_preview_" + tab.tabId))
-                    }
-                }
+                CardPreview(tab, model, prefs, photo, favorites)
             }
         }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
             DropdownMenuItem(text = { Text(if (privateMode) "新建独立无痕会话" else "新建标签页") },
                 onClick = { menu = false; onNew() })
             DropdownMenuItem(text = { Text("关闭标签页", color = colors.error) }, onClick = { menu = false; dismiss(0f) })
+        }
+    }
+}
+
+@Composable
+private fun CardPreview(
+    tab: TabInfoDto, model: BrowserViewModel, prefs: StartPreferences, photo: ImageBitmap?, favorites: List<Site>,
+) {
+    val preview = model.previews.get(tab)
+    val colors = MaterialTheme.colorScheme
+    val privateMode = tab.mode == 1u
+    val url = tab.confirmedUrl
+    when {
+        preview != null -> Image(preview.asImageBitmap(), null, Modifier.fillMaxSize().testTag("preview_" + tab.tabId),
+            contentScale = ContentScale.Crop,
+            alignment = if (preview.width > preview.height) Alignment.TopStart else Alignment.TopCenter)
+        url.isNotBlank() -> SiteIcon(url, 48.dp)
+        privateMode -> Icon(SafariIcons.Private, null, Modifier.size(44.dp), tint = colors.onSurfaceVariant)
+        else -> {
+            StartBackground(prefs.wallpaper, photo, Modifier.fillMaxSize())
+            StartPagePreview(prefs, favorites, Modifier.testTag("start_preview_" + tab.tabId))
         }
     }
 }

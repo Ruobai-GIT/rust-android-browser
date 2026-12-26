@@ -16,8 +16,7 @@ import android.view.WindowInsets
 import android.view.WindowManager
 import android.webkit.WebView
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.asAndroidBitmap
-import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
@@ -204,6 +203,224 @@ class SafariUiTest {
                 File(reports, "launcher-icon.png").outputStream().use { check(image.compress(Bitmap.CompressFormat.PNG, 100, it)) }
             } finally { image.recycle() }
         }
+    }
+
+    @Test
+    fun startSectionsNavigateInPlaceAndRestoreScrollAndFocus() {
+        val sections = listOf("start_home", "library", "reading", "history")
+        fun bounds(tag: String) = rule.onNodeWithTag(tag, useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        val bar = bounds("address_capsule")
+        val top = bounds("start_sections")
+        fun selected(tag: String) {
+            rule.waitForIdle()
+            sections.forEach {
+                val action = rule.onNodeWithTag(it).assertIsDisplayed()
+                if (it == tag) action.assertIsSelected() else action.assertIsNotSelected()
+            }
+            rule.onNodeWithTag(if (tag == "start_home") "start_content" else "content_" + tag).assertIsDisplayed()
+            rule.onNodeWithTag("library_sheet").assertDoesNotExist()
+            rule.onNodeWithText("完成").assertDoesNotExist()
+            assertEquals(bar, bounds("address_capsule"))
+            assertEquals(top, bounds("start_sections"))
+            assertEquals(tabId, host.currentSnapshot().selectedTabId)
+        }
+        selected("start_home")
+        val before = rule.onAllNodesWithTag("favorite_tile").fetchSemanticsNodes().first().boundsInRoot.top
+        val density = rule.activity.resources.displayMetrics.density
+        rule.onNodeWithTag("start_content").performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, 92f * density) }
+        rule.waitForIdle()
+        val scrolled = rule.onAllNodesWithTag("favorite_tile").fetchSemanticsNodes().first().boundsInRoot.top
+        assertTrue(scrolled < before)
+        frame("36-section-000")
+        rule.mainClock.autoAdvance = false
+        try {
+            rule.onNodeWithTag("library").performSemanticsAction(SemanticsActions.OnClick)
+            sampleFlight("36-section", 1..18)
+        } finally { rule.mainClock.autoAdvance = true }
+        selected("library")
+        click("add_bookmark")
+        rule.onNodeWithTag("favorite_url").assertIsDisplayed()
+        rule.onNodeWithText("取消").performClick()
+        selected("library")
+        click("reading")
+        selected("reading")
+        click("address_bar")
+        rule.onNodeWithTag("address_bar").assertIsFocused()
+        click("cancel_edit")
+        selected("reading")
+        click("history")
+        selected("history")
+        click("clear_data")
+        rule.onNodeWithText("确认清除").assertIsDisplayed()
+        rule.onNodeWithText("取消").performClick()
+        selected("history")
+        click("back")
+        selected("start_home")
+        assertEquals(scrolled, rule.onAllNodesWithTag("favorite_tile").fetchSemanticsNodes().first().boundsInRoot.top, 1f)
+        // Reverse twice before the first slide has landed, then recreate the activity.
+        rule.mainClock.autoAdvance = false
+        try {
+            for (tag in listOf("history", "library", "reading")) {
+                rule.onNodeWithTag(tag).performSemanticsAction(SemanticsActions.OnClick)
+                rule.mainClock.advanceTimeBy(64)
+                rule.onNodeWithTag(tag).assertIsSelected()
+                assertEquals(top, bounds("start_sections"))
+                rule.onNodeWithTag("library_sheet").assertDoesNotExist()
+                if (ValueAnimator.areAnimatorsEnabled()) frame("37-interrupt-" + tag)
+            }
+        } finally { rule.mainClock.autoAdvance = true }
+        selected("reading")
+        rule.activityRule.scenario.recreate()
+        M0TestSupport.waitUntil("start section reattached") {
+            rule.activity.isRealBridgeReadyForTest() && host.currentSnapshot().selectedTabId == tabId
+        }
+        selected("reading")
+        M0TestSupport.runOnMainSync { rule.activity.onBackPressedDispatcher.onBackPressed() }
+        selected("start_home")
+        click("start_home")
+        selected("start_home")
+        rule.onNodeWithTag("new_normal_button").assertDoesNotExist()
+        click("history")
+        pageAction("new_normal_button")
+        rule.onNodeWithTag("start_home").assertIsSelected()
+    }
+
+    private fun touchPair(midpoint: Offset, halfSpan: Float, start: Boolean = false, duration: Long = 60L) {
+        val delta = Offset(halfSpan, 0f)
+        rule.onRoot().performTouchInput {
+            if (start) {
+                down(0, midpoint - delta)
+                down(1, midpoint + delta)
+            } else {
+                updatePointerTo(0, midpoint - delta)
+                updatePointerTo(1, midpoint + delta)
+                move(duration)
+            }
+        }
+    }
+
+    private fun releasePair(cancelled: Boolean = false) {
+        rule.onRoot().performTouchInput {
+            if (cancelled) cancel() else {
+                up(1)
+                up(0)
+            }
+        }
+        rule.waitForIdle()
+    }
+
+    @Test
+    fun pinchAndSpreadDriveTheLiveWebViewAndCancelWithoutNavigation() {
+        val url = TestPages.BASE + "p9721.html"
+        visit(url)
+        val view = M0TestSupport.runOnMainSyncReturn { requireNotNull(host.getViewInstance(tabId)?.webView) }
+        M0TestSupport.evalJsBlocking(host, tabId, """
+            document.body.style='margin:0;background:#ebf2ef;color:#113337;font-family:sans-serif';
+            document.body.innerHTML='<div style="background:#16495a;color:#fff;padding:7vw;font-size:4vw">'+
+              'FIELD NOTES &nbsp; / &nbsp; 08<h1 style="font-size:11vw;margin:20vw 0 0">Tide pools</h1></div>'+
+              '<div style="height:44vw;background:linear-gradient(23deg,#28686c 32%,#74aca7 32% 51%,#c9d9bb 51%)"></div>';
+        """.trimIndent())
+        awaitDraw(view)
+        val window = rule.onRoot().fetchSemanticsNode().boundsInRoot
+        val middle = window.center
+        val step = window.width / 100f
+        val ids = host.currentSnapshot().tabs.map { it.tabId }
+        val sequence = host.currentSnapshot().tabs.single { it.isSelected }.navSeq
+        frame("38-pinch-00")
+        touchPair(middle, 36 * step, start = true)
+        touchPair(middle, 31 * step, duration = 230)
+        releasePair()
+        rule.onNodeWithTag("tab_overview").assertDoesNotExist()
+        touchPair(middle, 36 * step, start = true)
+        touchPair(middle, 19 * step)
+        rule.onNodeWithTag("tab_overview").assertExists()
+        releasePair(cancelled = true)
+        rule.onNodeWithTag("tab_overview").assertDoesNotExist()
+        touchPair(middle, 36 * step, start = true)
+        try {
+            for (i in 1..10) {
+                touchPair(middle, (36 - 2 * i) * step, duration = 24)
+                if (i == 6) {
+                    rule.onNodeWithTag("tab_overview").assertExists()
+                    rule.onNodeWithTag("close_tab_" + tabId).assertDoesNotExist()
+                    assertTrue(M0TestSupport.runOnMainSyncReturn { view.isShown })
+                }
+                frame("38-pinch-" + i.toString().padStart(2, '0'))
+            }
+        } finally { releasePair() }
+        rule.onNodeWithTag("tab_overview").assertIsDisplayed()
+        val tile = rule.onNodeWithTag("preview_" + tabId, useUnmergedTree = true).assertIsDisplayed()
+            .fetchSemanticsNode().boundsInRoot
+        frame("38-pinch-11")
+        val point = tile.center
+        val unit = tile.width * .01f
+        touchPair(point, 16 * unit, start = true)
+        touchPair(point, 42 * unit)
+        touchPair(point, 18 * unit, duration = 145)
+        releasePair()
+        rule.onNodeWithTag("tab_overview").assertIsDisplayed()
+        touchPair(point, 16 * unit, start = true)
+        try {
+            for (i in 1..10) {
+                touchPair(point, (16 + 2 * i) * unit, duration = 24)
+                if (i == 6) assertTrue(M0TestSupport.runOnMainSyncReturn { view.isShown })
+                frame("39-spread-" + i.toString().padStart(2, '0'))
+            }
+        } finally { releasePair() }
+        awaitPage(url)
+        rule.onNodeWithTag("tab_overview").assertDoesNotExist()
+        frame("39-spread-11")
+        assertEquals(sequence, host.currentSnapshot().tabs.single { it.isSelected }.navSeq)
+        assertEquals(ids, host.currentSnapshot().tabs.map { it.tabId })
+        assertTrue(M0TestSupport.runOnMainSyncReturn { host.getViewInstance(tabId)?.webView === view })
+    }
+
+    @Test
+    fun spreadSelectsOnlyTheTouchedCardAfterRelease() {
+        val url = TestPages.BASE + "p9722.html"
+        visit(url)
+        click("tabs_button")
+        click("overview_add")
+        val other = requireNotNull(host.currentSnapshot().selectedTabId)
+        val ids = host.currentSnapshot().tabs.map { it.tabId }
+        val window = rule.onRoot().fetchSemanticsNode().boundsInRoot
+        touchPair(window.center, window.width * .35f, start = true)
+        touchPair(window.center, window.width * .12f, duration = 160)
+        releasePair()
+        rule.onNodeWithTag("tab_overview").assertIsDisplayed()
+        val target = rule.onNodeWithTag("tab_card_" + tabId).assertIsDisplayed()
+            .fetchSemanticsNode().boundsInRoot
+        val point = target.center + Offset(0f, target.height * .10f)
+        val radius = target.width * .15f
+        touchPair(point, radius, start = true)
+        touchPair(point, radius * 2.6f)
+        assertEquals(other, host.currentSnapshot().selectedTabId)
+        frame("40-other-preview")
+        releasePair(cancelled = true)
+        rule.onNodeWithTag("tab_card_" + tabId).assertIsDisplayed()
+        assertEquals(other, host.currentSnapshot().selectedTabId)
+        touchPair(point, radius, start = true)
+        touchPair(point, radius * 2.6f)
+        assertEquals(other, host.currentSnapshot().selectedTabId)
+        releasePair()
+        awaitPage(url)
+        assertEquals(ids, host.currentSnapshot().tabs.map { it.tabId })
+    }
+
+    @Suppress("DEPRECATION")
+    @Test
+    fun zoomedPageKeepsItsOwnTwoFingerGesture() {
+        visit(TestPages.BASE + "p9723.html")
+        val view = M0TestSupport.runOnMainSyncReturn { requireNotNull(host.getViewInstance(tabId)?.webView) }
+        M0TestSupport.runOnMainSync { assertTrue(view.zoomIn()) }
+        rule.waitUntil(5_000L) { M0TestSupport.runOnMainSyncReturn { view.canZoomOut() } }
+        val window = rule.onRoot().fetchSemanticsNode().boundsInRoot
+        touchPair(window.center, window.width * .35f, start = true)
+        touchPair(window.center, window.width * .27f)
+        touchPair(window.center, window.width * .12f)
+        releasePair()
+        rule.onNodeWithTag("tab_overview").assertDoesNotExist()
+        assertTrue(M0TestSupport.runOnMainSyncReturn { view.isShown })
     }
 
     private fun awaitDraw(view: WebView) = M0TestSupport.awaitDraw(view)
@@ -535,14 +752,16 @@ class SafariUiTest {
         rule.onNodeWithText("完成").performClick()
         rule.waitForIdle()
         click("library")
-        rule.onNodeWithText("历史记录").performClick().assertIsSelected()
-        rule.onNodeWithText("书签").performClick().assertIsSelected()
-        rule.onNodeWithText("完成").performClick()
-        rule.waitForIdle()
+        rule.onNodeWithTag("library").assertIsSelected()
+        click("history")
+        rule.onNodeWithTag("history").assertIsSelected()
+        click("start_home")
         rule.onNodeWithTag("library_sheet").assertDoesNotExist()
         // A panel opened through the page menu must release the dialog and its input focus too.
         pageAction("menu_library")
         rule.onNodeWithTag("library_sheet").assertIsDisplayed()
+        rule.onNodeWithText("历史记录").performClick().assertIsSelected()
+        rule.onNodeWithText("书签").performClick().assertIsSelected()
         rule.onNodeWithText("完成").performClick()
         rule.waitForIdle()
         rule.onNodeWithTag("library_sheet").assertDoesNotExist()
@@ -559,7 +778,7 @@ class SafariUiTest {
 
     @Test
     fun dismissingLibraryWithASwipeDoesNotReopenItOnRotation() {
-        click("library")
+        pageAction("menu_library")
         rule.onNodeWithTag("library_sheet").assertIsDisplayed()
         rule.mainClock.autoAdvance = false
         try {
@@ -827,6 +1046,13 @@ class SafariUiTest {
             val windowHeight = M0TestSupport.runOnMainSyncReturn { rule.activity.window.decorView.height }
             val density = rule.activity.resources.displayMetrics.density
             frame("29-dark-start")
+            for (tag in listOf("library", "reading", "history", "start_home")) {
+                click(tag)
+                rule.onNodeWithTag(tag).assertIsSelected()
+                rule.onNodeWithTag("library_sheet").assertDoesNotExist()
+                assertEquals(resting, bounds("address_capsule"))
+                frame("35-dark-" + tag)
+            }
             rule.onNodeWithTag("address_bar").performTouchInput { tap() }
             rule.onNodeWithTag("address_bar").assertIsFocused()
             rule.waitUntil(15_000L) { keyboardHeight() > 80 * density }
@@ -992,9 +1218,9 @@ class SafariUiTest {
     fun readingQueueSurvivesRecreationWithoutChangingFavorites() {
         val url = TestPages.BASE + "p9717.html"
         click("history")
-        rule.onNodeWithText("历史记录").assertIsSelected()
-        rule.onNodeWithText("完成").performClick()
-        rule.waitForIdle()
+        rule.onNodeWithTag("history").assertIsSelected()
+        rule.onNodeWithTag("library_sheet").assertDoesNotExist()
+        click("start_home")
         val bridge = M0TestSupport.app().getBrowserBridgeBlocking(timeoutMs = 10_000L)
         val before = bridge.listBookmarks("", null, 100u).items.map { it.id }
         visit(url)
@@ -1011,24 +1237,17 @@ class SafariUiTest {
             rule.activity.isRealBridgeReadyForTest() && host.currentSnapshot().selectedTabId == fresh
         }
         click("reading")
-        rule.onNodeWithText("阅读列表").assertIsSelected()
+        rule.onNodeWithTag("reading").assertIsSelected()
         rule.onNodeWithTag("reading_row").assertIsDisplayed()
-        if (captureMotion) {
-            M0TestSupport.runOnMainSync {
-                check(rule.activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE == 0)
-                check(host.currentSnapshot().tabs.none { it.mode == 1u })
-            }
-            val image = rule.onNodeWithTag("library_sheet").captureToImage().asAndroidBitmap()
-            File(reports, "motion-27-reading.png").outputStream().use { check(image.compress(Bitmap.CompressFormat.PNG, 100, it)) }
-        }
+        rule.onNodeWithTag("library_sheet").assertDoesNotExist()
+        frame("27-reading")
         click("remove_reading")
         assertFalse(store.contains(url))
         rule.onNodeWithTag("reading_row").assertDoesNotExist()
-        rule.onNodeWithText("完成").performClick()
-        rule.waitForIdle()
+        click("start_home")
         click("reading")
         rule.onNodeWithTag("reading_row").assertDoesNotExist()
-        rule.onNodeWithText("完成").performClick()
+        click("start_home")
         assertEquals(before, bridge.listBookmarks("", null, 100u).items.map { it.id })
     }
 

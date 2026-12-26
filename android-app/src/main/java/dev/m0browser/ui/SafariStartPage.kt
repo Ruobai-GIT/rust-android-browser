@@ -10,7 +10,12 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.updateTransition
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -54,12 +59,14 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.m0browser.BrowserUiState
@@ -83,146 +90,153 @@ internal fun startFavorites(state: BrowserUiState, prefs: StartPreferences): Lis
 
 @Composable
 internal fun SafariStartPage(state: BrowserUiState, model: BrowserViewModel, prefs: StartPreferences,
-    onMenu: () -> Unit, edit: () -> Unit) {
+    section: StartSection, onSelect: (StartSection) -> Unit, edit: () -> Unit) {
+    var editingFavorite by remember { mutableStateOf(false) }
+    val colors = MaterialTheme.colorScheme
+    val scrolls = StartSection.entries.map { rememberLazyListState() }
+    val transition = updateTransition(section, label = "start section")
+    val moving = transition.isRunning || transition.currentState != transition.targetState
+    val direction = if (LocalLayoutDirection.current == LayoutDirection.Ltr) 1 else -1
+    BoxWithConstraints(Modifier.fillMaxSize().testTag("start_page"), contentAlignment = Alignment.TopCenter) {
+        val columns = if (maxWidth < 295.dp) 3 else 4
+        val margin = (maxWidth * .043f).coerceIn(12.dp, 22.dp)
+        val tileSize = (((maxWidth - margin * 2) / columns) * .805f).coerceIn(48.dp, 80.dp)
+        val width = Modifier.widthIn(max = 568.dp).fillMaxWidth().padding(horizontal = margin)
+        // Move only the two pages involved. A jump from Home to History never visits
+        // the intermediate sections. Both pages use exactly the same displacement curve.
+        transition.AnimatedContent(modifier = Modifier.fillMaxSize().blockWhen(moving), transitionSpec = {
+            val sign = if (targetState > initialState) direction else -direction
+            val duration = tween<androidx.compose.ui.unit.IntOffset>(SafariMotion.sectionMs, easing = SafariMotion.section)
+            (slideInHorizontally(duration) { sign * it } togetherWith
+                slideOutHorizontally(duration) { -sign * it }).using(null)
+        }) { target ->
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                val scroll = scrolls[target.ordinal]
+                if (target == StartSection.Home) {
+                    HomeContent(state, model, prefs, width, scroll, columns, tileSize, edit, { editingFavorite = true })
+                } else {
+                    LibraryContent(state, model, target, scroll, width, onAdd = { editingFavorite = true }) { it() }
+                }
+            }
+        }
+        val base = colors.background
+        val clear = base.copy(alpha = 0f)
+        Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().imePadding()
+            .background(Brush.verticalGradient(0f to clear, .42f to base.copy(.74f), .75f to base.copy(.96f), 1f to base))
+            .navigationBarsPadding().height(101.dp))
+        if (scrolls[section.ordinal].canScrollBackward || scrolls[transition.currentState.ordinal].canScrollBackward) {
+            Box(Modifier.fillMaxWidth().height(73.dp)
+                .background(Brush.verticalGradient(0f to base.copy(.97f), .55f to base.copy(.75f), 1f to clear)))
+        }
+        StartSectionPicker(section, width.padding(top = 6.dp), onSelect)
+    }
+    if (editingFavorite) AddFavoriteDialog(model, onDismiss = { editingFavorite = false })
+}
+
+@Composable
+private fun HomeContent(
+    state: BrowserUiState, model: BrowserViewModel, prefs: StartPreferences, width: Modifier,
+    scroll: LazyListState, columns: Int, tileSize: Dp, edit: () -> Unit, onAdd: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
     val favorites = startFavorites(state, prefs)
     val frequent = remember(state.visits) {
         state.visits.groupBy { siteName(it.url) }.values.filter { it.size >= 2 }
             .sortedByDescending { it.size }.take(2).map { it.first() }
     }
     val recent = remember(state.visits) { state.visits.distinctBy { it.url }.take(5) }
-    var editingFavorite by remember { mutableStateOf(false) }
-    val colors = MaterialTheme.colorScheme
-    val scroll = rememberLazyListState()
-    BoxWithConstraints(Modifier.fillMaxSize().testTag("start_page"), contentAlignment = Alignment.TopCenter) {
-        val columns = if (maxWidth < 295.dp) 3 else 4
-        val margin = (maxWidth * .043f).coerceIn(12.dp, 22.dp)
-        val tileSize = (((maxWidth - margin * 2) / columns) * .805f).coerceIn(48.dp, 80.dp)
-        val width = Modifier.widthIn(max = 568.dp).fillMaxWidth().padding(horizontal = margin)
-        LazyColumn(width.fillMaxSize().testTag("start_content"), state = scroll,
-            contentPadding = PaddingValues(top = 76.dp, bottom = 88.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-            item(key = "intro") {
-                AnimatedVisibility(prefs.intro, modifier = Modifier.blockWhen(!prefs.intro), exit = fadeOut(tween(115)) +
-                    shrinkVertically(tween(240, easing = SafariMotion.settle), shrinkTowards = Alignment.Top)) {
-                    StartIntroduction(edit) { prefs.intro = false; prefs.save() }
-                }
+    LazyColumn(width.fillMaxSize().testTag("start_content"), state = scroll,
+        contentPadding = PaddingValues(top = 76.dp, bottom = 88.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        item(key = "intro") {
+            AnimatedVisibility(prefs.intro, modifier = Modifier.blockWhen(!prefs.intro), exit = fadeOut(tween(115)) +
+                shrinkVertically(tween(240, easing = SafariMotion.settle), shrinkTowards = Alignment.Top)) {
+                StartIntroduction(edit) { prefs.intro = false; prefs.save() }
             }
-            if (prefs.favorites) {
-                item(key = "favorites") {
-                    Row(Modifier.fillMaxWidth().padding(top = if (prefs.intro) 19.dp else 0.dp),
-                        verticalAlignment = Alignment.CenterVertically) {
-                        Text("个人收藏", fontWeight = FontWeight.Bold, fontSize = 20.sp,
-                            modifier = Modifier.weight(1f), color = colors.onBackground)
-                        GlyphButton(SafariIcons.Plus, "添加个人收藏", Modifier.testTag("add_favorite"), size = 18.dp) {
-                            editingFavorite = true
-                        }
-                    }
-                    if (favorites.isEmpty()) {
-                        Text("轻点加号添加常用网站", color = colors.onSurfaceVariant, fontSize = 15.sp,
-                            modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp))
-                    }
-                    favorites.chunked(columns).forEach { row ->
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            row.forEach { site ->
-                                Column(Modifier.width(tileSize).clip(RoundedCornerShape(16.dp)).testTag("favorite_tile")
-                                    .safariTap { model.submitInput(site.url) }.padding(bottom = 12.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally) {
-                                    SiteIcon(site.url, tileSize)
-                                    Text(site.title, color = colors.onBackground, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.padding(top = 6.dp), fontSize = 13.sp, lineHeight = 18.sp,
-                                        fontWeight = FontWeight.Medium)
-                                }
-                            }
-                            repeat(columns - row.size) { Spacer(Modifier.width(tileSize)) }
-                        }
-                    }
+        }
+        if (prefs.favorites) {
+            item(key = "favorites") {
+                Row(Modifier.fillMaxWidth().padding(top = if (prefs.intro) 19.dp else 0.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text("个人收藏", fontWeight = FontWeight.Bold, fontSize = 20.sp,
+                        modifier = Modifier.weight(1f), color = colors.onBackground)
+                    GlyphButton(SafariIcons.Plus, "添加个人收藏", Modifier.testTag("add_favorite"), size = 18.dp, onClick = onAdd)
                 }
-            }
-            if (prefs.privacy) item(key = "privacy") {
-                SectionTitle("隐私报告")
-                Row(Modifier.fillMaxWidth().background(colors.surface.copy(.96f), RoundedCornerShape(20.dp))
-                    .padding(horizontal = 18.dp, vertical = 16.dp), verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                    Icon(SafariIcons.Shield, null, Modifier.size(23.dp), colors.onSurface)
-                    Text("网页无法直接读取本机文件。HTTPS 页面会阻止加载不安全的 HTTP 内容。",
-                        color = colors.onSurface, fontSize = 15.sp, lineHeight = 21.sp)
+                if (favorites.isEmpty()) {
+                    Text("轻点加号添加常用网站", color = colors.onSurfaceVariant, fontSize = 15.sp,
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp))
                 }
-            }
-            if (prefs.frequent && frequent.isNotEmpty()) {
-                item {
-                    SectionTitle("经常访问")
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        frequent.forEach { visit ->
-                            val tab = state.tabs.firstOrNull { it.mode == 0u && it.confirmedUrl == visit.url }
-                            val preview = tab?.let { model.previews.get(it) }
-                            Column(Modifier.weight(1f).clip(RoundedCornerShape(16.dp)).background(colors.surface.copy(.95f))
-                                .safariTap { model.submitInput(visit.url) }) {
-                                Box(Modifier.fillMaxWidth().height(86.dp).background(colors.surfaceVariant.copy(.65f)),
-                                    contentAlignment = Alignment.Center) {
-                                    if (preview == null) SiteIcon(visit.url, 44.dp)
-                                    else Image(preview.asImageBitmap(), null, Modifier.fillMaxSize(), alignment = Alignment.TopCenter,
-                                        contentScale = ContentScale.Crop)
-                                }
-                                Text(siteName(visit.url), color = colors.onSurface, fontSize = 14.sp, fontWeight = FontWeight.Medium,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                favorites.chunked(columns).forEach { row ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        row.forEach { site ->
+                            Column(Modifier.width(tileSize).clip(RoundedCornerShape(16.dp)).testTag("favorite_tile")
+                                .safariTap { model.submitInput(site.url) }.padding(bottom = 12.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally) {
+                                SiteIcon(site.url, tileSize)
+                                Text(site.title, color = colors.onBackground, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(top = 6.dp), fontSize = 13.sp, lineHeight = 18.sp,
+                                    fontWeight = FontWeight.Medium)
                             }
                         }
-                        if (frequent.size == 1) Spacer(Modifier.weight(1f))
+                        repeat(columns - row.size) { Spacer(Modifier.width(tileSize)) }
                     }
                 }
             }
-            if (prefs.recent && recent.isNotEmpty()) {
-                item {
-                    SectionTitle("最近访问")
-                    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(19.dp)).background(colors.surface.copy(.95f))) {
-                        recent.forEachIndexed { index, visit ->
-                            if (index > 0) HorizontalDivider(Modifier.padding(start = 60.dp), thickness = .5.dp)
-                            SiteRow(visit.title, visit.url, onOpen = { model.submitInput(visit.url) })
-                        }
-                    }
-                }
+        }
+        if (prefs.privacy) item(key = "privacy") {
+            SectionTitle("隐私报告")
+            Row(Modifier.fillMaxWidth().background(colors.surface.copy(.96f), RoundedCornerShape(20.dp))
+                .padding(horizontal = 18.dp, vertical = 16.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                Icon(SafariIcons.Shield, null, Modifier.size(23.dp), colors.onSurface)
+                Text("网页无法直接读取本机文件。HTTPS 页面会阻止加载不安全的 HTTP 内容。",
+                    color = colors.onSurface, fontSize = 15.sp, lineHeight = 21.sp)
             }
+        }
+        if (prefs.frequent && frequent.isNotEmpty()) {
             item {
-                Surface(modifier = Modifier.padding(vertical = 26.dp), shape = CircleShape,
-                    color = colors.surface.copy(.80f), contentColor = colors.onSurface) {
-                    Row(Modifier.testTag("edit_start").safariTap(onClick = edit).padding(horizontal = 20.dp, vertical = 12.dp),
-                        horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(SafariIcons.Sliders, null, Modifier.size(16.dp))
-                        Text("编辑起始页", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                SectionTitle("经常访问")
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    frequent.forEach { visit ->
+                        val tab = state.tabs.firstOrNull { it.mode == 0u && it.confirmedUrl == visit.url }
+                        val preview = tab?.let { model.previews.get(it) }
+                        Column(Modifier.weight(1f).clip(RoundedCornerShape(16.dp)).background(colors.surface.copy(.95f))
+                            .safariTap { model.submitInput(visit.url) }) {
+                            Box(Modifier.fillMaxWidth().height(86.dp).background(colors.surfaceVariant.copy(.65f)),
+                                contentAlignment = Alignment.Center) {
+                                if (preview == null) SiteIcon(visit.url, 44.dp)
+                                else Image(preview.asImageBitmap(), null, Modifier.fillMaxSize(), alignment = Alignment.TopCenter,
+                                    contentScale = ContentScale.Crop)
+                            }
+                            Text(siteName(visit.url), color = colors.onSurface, fontSize = 14.sp, fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    if (frequent.size == 1) Spacer(Modifier.weight(1f))
+                }
+            }
+        }
+        if (prefs.recent && recent.isNotEmpty()) {
+            item {
+                SectionTitle("最近访问")
+                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(19.dp)).background(colors.surface.copy(.95f))) {
+                    recent.forEachIndexed { index, visit ->
+                        if (index > 0) HorizontalDivider(Modifier.padding(start = 60.dp), thickness = .5.dp)
+                        SiteRow(visit.title, visit.url, onOpen = { model.submitInput(visit.url) })
                     }
                 }
             }
-            item { Spacer(Modifier.navigationBarsPadding()) }
         }
-        // Fade the scrolling text before it passes under the floating glass. Keep the wallpaper
-        // visible through the gaps, and move the bottom fade with the editor above the IME.
-        val base = colors.background
-        val clear = base.copy(alpha = 0f)
-        Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().imePadding()
-            .background(Brush.verticalGradient(0f to clear, .42f to base.copy(.74f), .75f to base.copy(.96f), 1f to base))
-            .navigationBarsPadding().height(101.dp))
-        if (scroll.canScrollBackward) Box(Modifier.fillMaxWidth().height(73.dp)
-            .background(Brush.verticalGradient(0f to base.copy(.97f), .55f to base.copy(.75f), 1f to clear)))
-        // Keep the picker stationary while content moves underneath it.
-        Row(width.padding(top = 6.dp).glass(3.dp).testTag("start_sections"),
-            verticalAlignment = Alignment.CenterVertically) {
-            StartAction(SafariIcons.Grid, "起始页菜单", "page_menu", true, onMenu)
-            StartAction(SafariIcons.Book, "书签", "library", false) { model.openLibrary("bookmarks") }
-            StartAction(SafariIcons.Reading, "阅读列表", "reading", false) { model.openLibrary("reading") }
-            StartAction(SafariIcons.History, "历史记录", "history", false) { model.openLibrary("history") }
+        item {
+            Surface(modifier = Modifier.padding(vertical = 26.dp), shape = CircleShape,
+                color = colors.surface.copy(.80f), contentColor = colors.onSurface) {
+                Row(Modifier.testTag("edit_start").safariTap(onClick = edit).padding(horizontal = 20.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(SafariIcons.Sliders, null, Modifier.size(16.dp))
+                    Text("编辑起始页", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                }
+            }
         }
-    }
-    if (editingFavorite) AddFavoriteDialog(model, onDismiss = { editingFavorite = false })
-}
-
-@Composable
-private fun androidx.compose.foundation.layout.RowScope.StartAction(
-    icon: ImageVector, name: String, tag: String, selected: Boolean, onClick: () -> Unit,
-) {
-    val colors = MaterialTheme.colorScheme
-    Box(Modifier.weight(1f).height(48.dp).testTag(tag).safariTap(onClick = onClick)
-        .padding(4.dp).then(if (selected) Modifier.background(colors.background, CircleShape) else Modifier),
-        contentAlignment = Alignment.Center) {
-        Icon(icon, name, Modifier.size(if (icon == SafariIcons.Reading) 26.dp else 20.dp), colors.onSurface)
+        item { Spacer(Modifier.navigationBarsPadding()) }
     }
 }
 
