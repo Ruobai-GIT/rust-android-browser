@@ -112,7 +112,7 @@ internal fun SafariBrowser(
     val collapse = rememberBarCollapse(page?.webView, url, !start && !restore && !wide, active || draft != null)
     val chrome = updateTransition(draft != null, label = "browser controls")
     val edit = chrome.animateFloat(transitionSpec = {
-        tween(if (targetState) 255 else 225, easing = SafariMotion.settle)
+        tween(if (targetState) 255 else 225, easing = SafariMotion.edit)
     }, label = "address edit") { if (it) 1f else 0f }
     val shrink = animateFloatAsState(collapse.floatValue, tween(210, easing = SafariMotion.collapse), label = "address collapse")
     val compact = collapse.floatValue > 0f && draft == null

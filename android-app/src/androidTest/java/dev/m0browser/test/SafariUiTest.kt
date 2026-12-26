@@ -480,6 +480,34 @@ class SafariUiTest {
     }
 
     @Test
+    fun addressAcceptsTypingDuringTheOpeningTransition() {
+        val input = "北岸 Safari 27"
+        val address = rule.onNodeWithTag("address_bar")
+        rule.mainClock.autoAdvance = false
+        try {
+            address.performSemanticsAction(SemanticsActions.OnClick)
+            rule.mainClock.advanceTimeBy(64)
+            // Text injection can focus a field itself, so check focus before sending the first key.
+            address.assertIsFocused()
+            address.performTextInput(input)
+            rule.mainClock.advanceTimeBy(32)
+            address.assertIsFocused().assertTextEquals(input)
+        } finally { rule.mainClock.autoAdvance = true }
+        rule.waitForIdle()
+        address.assertIsFocused().assertTextEquals(input)
+        rule.onNodeWithTag("address_clear").assertIsEnabled()
+        rule.onNodeWithTag("address_go").assertIsEnabled()
+        rule.onNodeWithTag("start_search_hint", useUnmergedTree = true).assertDoesNotExist()
+        rule.awaitAddressControl("address_clear")
+        click("address_clear")
+        address.assertIsFocused()
+        rule.onNodeWithTag("start_search_hint", useUnmergedTree = true).assertIsDisplayed()
+        click("cancel_edit")
+        rule.onNodeWithTag("voice_search").assertIsDisplayed()
+        rule.onNodeWithTag("address_go").assertDoesNotExist()
+    }
+
+    @Test
     fun cancellingEditRestoresTheFullUrlAndKeepsOneFocusedEditor() {
         val url = TestPages.BASE + "p9711.html?draft=first"
         visit(url)
@@ -840,7 +868,9 @@ class SafariUiTest {
         val tabs = bounds("tabs_button")
         val top = bounds("start_sections")
         val density = rule.activity.resources.displayMetrics.density
-        assertTrue(back.right < bar.left && tabs.left > bar.right)
+        val rtl = rule.activity.resources.configuration.layoutDirection == View.LAYOUT_DIRECTION_RTL
+        if (rtl) assertTrue(tabs.right < bar.left && back.left > bar.right)
+        else assertTrue(back.right < bar.left && tabs.left > bar.right)
         assertTrue(kotlin.math.abs(back.center.y - bar.center.y) < 2f)
         assertTrue(kotlin.math.abs(tabs.center.y - bar.center.y) < 2f)
         assertTrue(bar.width > back.width * 2.4f)
@@ -857,20 +887,30 @@ class SafariUiTest {
         assertEquals(top, bounds("start_sections"))
         assertEquals(bar, bounds("address_capsule"))
         frame("23-scrolled")
-        val geometry = StringBuilder("phase,ms,left,width,bottom\n")
+        val restingHint = bounds("start_search_hint")
+        val geometry = StringBuilder("phase,ms,left,width,bottom,hintLeft,hintCenterY\n")
         val sampling = captureMotion && ValueAnimator.areAnimatorsEnabled()
         fun sampleEditor(tag: String, direction: String) {
             if (!sampling) return click(tag)
             rule.mainClock.autoAdvance = false
             try {
+                var elapsed = 0
+                var lastHint = bounds("start_search_hint")
                 rule.onNodeWithTag(tag).performSemanticsAction(SemanticsActions.OnClick)
-                for (index in 1..9) {
-                    rule.mainClock.advanceTimeBy(32)
-                    val ms = index * 32
+                for (ms in listOf(32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 288)) {
+                    rule.mainClock.advanceTimeBy((ms - elapsed).toLong())
+                    elapsed = ms
                     frame(direction + "-" + ms.toString().padStart(3, '0'))
                     val pill = bounds("address_capsule")
+                    val hint = bounds("start_search_hint")
                     assertEquals(bar.bottom, pill.bottom, 1f)
-                    geometry.appendLine("$direction,$ms,${pill.left},${pill.width},${pill.bottom}")
+                    assertEquals(pill.center.y, hint.center.y, 2f)
+                    assertTrue(hint.left >= pill.left && hint.right < pill.right)
+                    val change = if (rtl) lastHint.right - hint.right else hint.left - lastHint.left
+                    val expected = if (tag == "address_bar") -change else change
+                    assertTrue("$direction at $ms ms moved $change px", expected >= -2f)
+                    lastHint = hint
+                    geometry.appendLine("$direction,$ms,${pill.left},${pill.width},${pill.bottom},${hint.left},${hint.center.y}")
                 }
             } finally {
                 rule.mainClock.autoAdvance = true
@@ -891,7 +931,12 @@ class SafariUiTest {
             rule.awaitAddressControl("cancel_edit")
             rule.onNodeWithTag("address_bar").assertIsFocused()
             val expanded = bounds("address_capsule")
-            assertTrue(expanded.left < bar.left && expanded.width > bar.width)
+            assertTrue(expanded.width > bar.width)
+            val hint = bounds("start_search_hint")
+            assertTrue(if (rtl) expanded.right > bar.right else expanded.left < bar.left)
+            assertEquals(15 * density, if (rtl) expanded.right - hint.right else hint.left - expanded.left, 1f)
+            rule.onNodeWithTag("address_go").assertIsDisplayed()
+            rule.onNodeWithTag("voice_search").assertDoesNotExist()
             assertTrue(expanded.top <= bar.top + 1f)
             rule.onNodeWithTag("back").assertDoesNotExist()
             rule.onNodeWithTag("tabs_button").assertDoesNotExist()
@@ -899,6 +944,9 @@ class SafariUiTest {
             sampleEditor("cancel_edit", "34-cancel")
             rule.awaitAddressControl("tabs_button")
             assertEquals(bar, bounds("address_capsule"))
+            assertEquals(restingHint, bounds("start_search_hint"))
+            rule.onNodeWithTag("address_go").assertDoesNotExist()
+            rule.onNodeWithTag("voice_search").assertIsDisplayed()
             if (sampling) File(reports, "edit-geometry.csv").writeText(geometry.toString())
         } finally {
             if (setFlag) M0TestSupport.runOnMainSync { window.clearFlags(flag) }
