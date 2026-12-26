@@ -58,7 +58,22 @@ class DownloadOrigin : Closeable {
         val range = headers["range"]?.let { Regex("bytes=(\\d+)-(\\d+)").matchEntire(it) }
         val probe = headers["range"] == "bytes=0-0"
         if (probe) probes.incrementAndGet()
-        val partial = range != null && path != "/single" && path != "/unknown" && !(path == "/ignore" && !probe)
+        if (path == "/reject" && probe) {
+            write("HTTP/1.1 416 Range Not Satisfiable")
+            write("Content-Length: 0")
+            write("Connection: close")
+            write("")
+            return
+        }
+        if (path == "/login") {
+            write("HTTP/1.1 200 OK")
+            write("Content-Type: text/html; charset=utf-8")
+            write("Connection: close")
+            write("")
+            write("<html><body>Login required</body></html>")
+            return
+        }
+        val partial = range != null && path !in setOf("/single", "/unknown", "/truncated") && !(path == "/ignore" && !probe)
         val first = if (partial) range!!.groupValues[1].toInt() else 0
         val last = if (partial) range!!.groupValues[2].toInt() else file.lastIndex
         val tag = "\"revision-$version\""
@@ -90,6 +105,7 @@ class DownloadOrigin : Closeable {
                 val count = minOf(8192, last + 1 - byte)
                 out.write(file, byte, count)
                 byte += count
+                if (path == "/truncated") return
                 if (slow && lane) Thread.sleep(85)
             }
         } finally {

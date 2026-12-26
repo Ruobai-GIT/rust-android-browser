@@ -24,6 +24,7 @@ internal class RangeTransfer(
     private val request: DownloadRequest,
     private val threads: Int,
     private val files: DownloadFiles,
+    private val checkpoint: (DownloadProgress) -> Unit,
     private val progress: (DownloadProgress) -> Unit,
 ) {
     private val connections = ConcurrentHashMap.newKeySet<HttpURLConnection>()
@@ -193,7 +194,12 @@ internal class RangeTransfer(
         private var previous = bytes
         private var tick = SystemClock.elapsedRealtime()
         private var speed = 0L
-        init { progress(initial) }
+        init {
+            // Persist the negotiated size and lane count before the first writer can start.
+            // On process death the actual offsets still come from the part files.
+            checkpoint(initial)
+            progress(initial)
+        }
 
         @Synchronized fun add(count: Int) {
             bytes += count

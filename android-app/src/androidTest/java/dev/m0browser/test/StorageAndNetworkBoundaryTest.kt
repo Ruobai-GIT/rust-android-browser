@@ -426,29 +426,40 @@ class StorageAndNetworkBoundaryTest {
             // on API 29 bypasses shouldInterceptRequest/WebViewAssetLoader and hits real DNS. A link click
             // runs through shouldOverrideUrlLoading and loads the final HTTPS URL directly on ALL versions.
             M0TestSupport.loadUrlBlocking(host, tabId, "http://127.0.0.1:$httpPort/upgrade-link")
-            val linkTop = M0TestSupport.evalJsBlocking(
-                host, tabId,
-                "var r = document.getElementById('go-https').getBoundingClientRect(); JSON.stringify([r.left + r.width/2, r.top + r.height/2])"
-            )
-            val coords = org.json.JSONArray(linkTop?.trim('"')?.replace("\\\"", "") ?: "[]").let {
-                listOf(it.optDouble(0, -1.0).toFloat(), it.optDouble(1, -1.0).toFloat())
+            M0TestSupport.waitForJsTrue(host, tabId,
+                "document.readyState === 'complete' && document.getElementById('go-https') != null", "upgrade link ready")
+            val upgradeView = M0TestSupport.runOnMainSyncReturn { host.getViewInstance(tabId)!!.webView }
+            M0TestSupport.awaitDraw(upgradeView)
+            // DOM rectangles are in CSS pixels. Map the visible viewport to WebView-local pixels
+            // after Chromium has committed the new document, before sending a genuine touch pair.
+            val link = M0TestSupport.evalJsBlocking(host, tabId, """
+                (function() {
+                    var a = document.getElementById('go-https'), r = a.getBoundingClientRect();
+                    var v = window.visualViewport, width = v ? v.width : window.innerWidth;
+                    var x = r.left + r.width / 2, y = r.top + r.height / 2;
+                    if (document.elementFromPoint(x, y) !== a) return null;
+                    return [(x - (v ? v.offsetLeft : 0)) / width, (y - (v ? v.offsetTop : 0)) / width];
+                })()
+            """.trimIndent())
+            val normalized = org.json.JSONArray(link ?: "[]")
+            val coords = M0TestSupport.runOnMainSyncReturn {
+                assertTrue(upgradeView.isShown && upgradeView.hasWindowFocus())
+                val x = normalized.getDouble(0).toFloat() * upgradeView.width
+                val y = normalized.getDouble(1).toFloat() * upgradeView.width
+                assertTrue("Upgrade tap must land inside the WebView: $x,$y", x > 0 && x < upgradeView.width && y > 0 && y < upgradeView.height)
+                x to y
             }
-            assertTrue("Upgrade link element must be present on HTTP page: coords=$coords", coords[0] > 0f && coords[1] > 0f)
-            M0TestSupport.runOnMainSync {
-                host.selectTab(tabId)
-                val w = host.getViewInstance(tabId)!!.webView
-                val downTime = android.os.SystemClock.uptimeMillis()
-                val down = android.view.MotionEvent.obtain(downTime, downTime, android.view.MotionEvent.ACTION_DOWN, coords[0], coords[1], 0)
-                val up = android.view.MotionEvent.obtain(downTime, downTime + 60, android.view.MotionEvent.ACTION_UP, coords[0], coords[1], 0)
+            val downTime = android.os.SystemClock.uptimeMillis()
+            fun touch(action: Int) = M0TestSupport.runOnMainSync {
+                val event = android.view.MotionEvent.obtain(downTime, android.os.SystemClock.uptimeMillis(), action, coords.first, coords.second, 0)
                 try {
-                    w.dispatchTouchEvent(down)
-                    Thread.sleep(40)
-                    w.dispatchTouchEvent(up)
-                } finally {
-                    down.recycle()
-                    up.recycle()
-                }
+                    event.source = android.view.InputDevice.SOURCE_TOUCHSCREEN
+                    assertTrue("WebView rejected touch $action", upgradeView.dispatchTouchEvent(event))
+                } finally { event.recycle() }
             }
+            touch(android.view.MotionEvent.ACTION_DOWN)
+            android.os.SystemClock.sleep(60) // Leave the main thread free to deliver Chromium input.
+            touch(android.view.MotionEvent.ACTION_UP)
             try {
                 M0TestSupport.waitUntil("HTTP->HTTPS redirect commits HTTPS", 20_000) {
                     M0TestSupport.runOnMainSyncReturn { host.getViewInstance(tabId)?.webView?.url } ==

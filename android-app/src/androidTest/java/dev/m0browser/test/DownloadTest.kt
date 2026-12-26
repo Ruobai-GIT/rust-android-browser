@@ -107,8 +107,16 @@ class DownloadTest {
 
     private fun click(tag: String) {
         rule.waitUntil(12_000L) { rule.onAllNodesWithTag(tag).fetchSemanticsNodes().size == 1 }
+        if (tag == "cancel_edit" || tag == "download_shortcut") rule.awaitAddressControl(tag)
         rule.onNodeWithTag(tag).performClick()
         rule.waitForIdle()
+    }
+
+    private fun evidence(line: String) {
+        android.os.Bundle().apply {
+            putString("downloadMeasurement", line)
+            InstrumentationRegistry.getInstrumentation().sendStatus(0, this)
+        }
     }
 
     private fun capture(tag: String, file: String) {
@@ -135,7 +143,7 @@ class DownloadTest {
         assertEquals(0L, ranges.first().first)
         assertEquals(origin.file.lastIndex.toLong(), ranges.last().second)
         ranges.zipWithNext().forEach { (a, b) -> assertEquals(a.second + 1, b.first) }
-        println("DOWNLOAD verified bytes=${item.progress.bytes} parallel=${origin.peak.get()} slices=$ranges")
+        evidence("DOWNLOAD verified bytes=${item.progress.bytes} parallel=${origin.peak.get()} slices=$ranges")
         assertFalse(File(directory(item.id), "task.json").readText().contains("127.0.0.1"))
         val second = complete(start("simple", 1), 1)
         assertNotEquals(item.uri, second.uri)
@@ -146,9 +154,20 @@ class DownloadTest {
 
     @Test
     fun singleStreamUnknownLengthAndInconsistentRangesNeverPublishMixedBytes() {
-        for (path in listOf("single", "unknown", "ignore", "wrong", "weak")) {
+        for (path in listOf("single", "unknown", "ignore", "wrong", "weak", "reject")) {
             val item = complete(start(path), 1)
             assertFalse("$path must not be resumable", item.progress.resumable)
+        }
+    }
+
+    @Test
+    fun truncatedResponsesAndLoginPagesDoNotBecomeCompletedFiles() {
+        for (path in listOf("truncated", "login")) {
+            val item = await(start(path), Failed)
+            assertNull(item.uri)
+            assertEquals(0L, item.progress.bytes)
+            assertTrue(directory(item.id).listFiles().orEmpty().none { it.name.startsWith("segment-") })
+            if (path == "login") assertTrue(item.error.orEmpty().contains("网页"))
         }
     }
 
@@ -161,13 +180,44 @@ class DownloadTest {
         val paused = await(id, Paused)
         assertTrue(paused.progress.resumable)
         assertTrue(paused.progress.bytes in 1L until origin.file.size.toLong())
+        origin.unavailable = true
+        main { manager.resume(id) }
+        val failed = await(id, Failed)
+        assertTrue(failed.error.orEmpty().contains("503"))
+        assertEquals(paused.progress.bytes, failed.progress.bytes)
+        origin.unavailable = false
         origin.requests.clear()
         origin.slow = false
         main { manager.resume(id) }
         complete(id, 4)
         val resumed = origin.requests.sumOf { it.second - it.first + 1 }
         assertEquals(origin.file.size.toLong(), paused.progress.bytes + resumed)
-        println("DOWNLOAD resumed=${paused.progress.bytes} remaining=$resumed")
+        evidence("DOWNLOAD resumed=${paused.progress.bytes} remaining=$resumed")
+    }
+
+    @Test
+    fun coldQueueReadsOnlyNormalCheckpointsWithoutRestartingNetwork() {
+        origin.slow = true
+        val id = start("checkpoint")
+        partial(id)
+        val record = File(directory(id), "task.json")
+        val plan = org.json.JSONObject(record.readText())
+        assertEquals(4, plan.getInt("lanes"))
+        assertEquals(origin.file.size.toLong(), plan.getLong("size"))
+        main { manager.pause(id) }
+        val paused = await(id, Paused)
+        val privateId = start("no-history", session = UUID.randomUUID().toString())
+        partial(privateId)
+        main { manager.pause(privateId) }
+        await(privateId, Paused)
+        val before = origin.probes.get()
+        val cold = main { BrowserDownloads(ctx) }
+        val recovered = await(id, Paused, cold)
+        assertEquals(paused.progress.bytes, recovered.progress.bytes)
+        assertEquals(paused.progress.lanes, recovered.progress.lanes)
+        assertEquals(before, origin.probes.get())
+        assertFalse(cold.items.value.any { it.id == privateId })
+        assertFalse(File(directory(privateId), "task.json").exists())
     }
 
     @Test
@@ -227,6 +277,31 @@ class DownloadTest {
     }
 
     @Test
+    fun recreationKeepsPrivateCheckpointAndFinishingDiscardsOnlyPrivateWork() {
+        val session = UUID.randomUUID().toString()
+        origin.slow = true
+        val id = start("private-recreation", session = session)
+        partial(id)
+        main { manager.pause(id) }
+        val saved = await(id, Paused).progress.bytes
+        val normal = start("normal-recreation")
+        partial(normal)
+        main { manager.pause(normal) }
+        await(normal, Paused)
+        rule.activityRule.scenario.recreate()
+        M0TestSupport.waitUntil("reattached to the real browser") {
+            main { rule.activity.isRealBridgeReadyForTest() && rule.activity.hasWindowFocus() }
+        }
+        assertEquals(saved, await(id, Paused).progress.bytes)
+        rule.activityRule.scenario.close()
+        M0TestSupport.waitUntil("private checkpoint discarded on exit") {
+            manager.items.value.none { it.id == id } && !directory(id).exists()
+        }
+        assertTrue(await(normal, Paused).progress.bytes > 0L)
+        assertTrue(File(directory(normal), "task.json").exists())
+    }
+
+    @Test
     fun closingLastPrivateTabCancelsOnlyItsOwnSession() {
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) return
         val tab = main { host.openTab(1, true) }.also(tabs::add)
@@ -274,6 +349,11 @@ class DownloadTest {
         val item = complete(id, 3)
         rule.waitForIdle()
         capture("downloads_panel", "04-completed")
+        click("download_done")
+        click("address_bar")
+        rule.onNodeWithTag("download_shortcut").assertDoesNotExist()
+        click("cancel_edit")
+        click("download_shortcut")
         rule.onNodeWithTag("download_row").performTouchInput { swipeLeft() }
         rule.waitUntil(8_000L) { manager.items.value.none { it.id == id } }
         assertArrayEquals(origin.file, resolver.openInputStream(item.uri!!)!!.use { it.readBytes() })

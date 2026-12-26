@@ -188,7 +188,9 @@ class BrowserDownloads(private val context: Context) {
 
     private suspend fun execute(task: Task, request: DownloadRequest) {
         val start = task.item
-        val transfer = RangeTransfer(request, start.threads, task.files) { progress ->
+        val transfer = RangeTransfer(request, start.threads, task.files, checkpoint = { plan ->
+            store.save(start.copy(progress = plan), request)
+        }) { progress ->
             scope.launch {
                 if (current === task && task.item.state == Running) {
                     task.item = task.item.copy(progress = progress)

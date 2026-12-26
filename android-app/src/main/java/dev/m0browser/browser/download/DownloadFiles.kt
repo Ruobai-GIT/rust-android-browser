@@ -24,7 +24,12 @@ internal class DownloadFiles(private val folder: File, private val privateMode: 
     private val parts = mutableListOf<RandomAccessFile>()
     private fun part(index: Int) = File(folder, "segment-$index")
     fun length(index: Int) = parts[index].length()
-    fun partialBytes() = parts.sumOf { it.length() }
+    // A retry can fail during the probe, before prepare() reopens any saved parts.
+    fun partialBytes(): Long = when {
+        parts.isNotEmpty() -> parts.sumOf { it.length() }
+        !privateMode && version.isFile -> (0 until MAX_THREADS).sumOf { part(it).length() }
+        else -> 0L
+    }
 
     fun prepare(key: String?, lanes: Int, limit: (Int) -> Long) {
         if (!folder.isDirectory && !folder.mkdirs()) throw IOException()
@@ -214,8 +219,11 @@ internal class DownloadStore(private val context: Context) {
                     remove(dir.name)
                     return@mapNotNull null
                 }
-                val ranged = File(dir, "ranges").exists()
-                val bytes = if (ranged) (0 until MAX_THREADS).sumOf { File(dir, "segment-$it").length() } else 0
+                val ranged = File(dir, "ranges").isFile
+                val local = files(item)
+                // A process can die during a single-stream download. Those bytes cannot be reused.
+                if (!ranged) local.clear()
+                val bytes = local.partialBytes()
                 item.copy(state = DownloadState.Paused, progress = DownloadProgress(bytes, total, lanes, resumable = ranged)) to
                     DownloadRequest.restored(url, name, mime)
             }.getOrNull()

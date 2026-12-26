@@ -144,6 +144,17 @@ object M0TestSupport {
         throw AssertionError("Timed out waiting for $label", lastErr)
     }
 
+    // JS completion precedes Chromium's visual commit. Do not sample the previous document.
+    fun awaitDraw(view: android.webkit.WebView) {
+        val drawn = CountDownLatch(1)
+        runOnMainSync {
+            view.postVisualStateCallback(1L, object : android.webkit.WebView.VisualStateCallback() {
+                override fun onComplete(requestId: Long) { drawn.countDown() }
+            })
+        }
+        if (!drawn.await(10, TimeUnit.SECONDS)) throw AssertionError("WebView did not commit the document for drawing")
+    }
+
     fun loadUrlBlocking(host: BrowserHost, tabId: String, url: String) {
         runOnMainSync {
             host.selectTab(tabId)

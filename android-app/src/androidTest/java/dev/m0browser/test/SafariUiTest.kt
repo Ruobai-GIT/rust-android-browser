@@ -201,16 +201,7 @@ class SafariUiTest {
         }
     }
 
-    // JS completion precedes Chromium's visual commit. Do not sample the previous document.
-    private fun awaitDraw(view: WebView) {
-        val drawn = CountDownLatch(1)
-        M0TestSupport.runOnMainSync {
-            view.postVisualStateCallback(1L, object : WebView.VisualStateCallback() {
-                override fun onComplete(requestId: Long) { drawn.countDown() }
-            })
-        }
-        assertTrue(drawn.await(10, TimeUnit.SECONDS))
-    }
+    private fun awaitDraw(view: WebView) = M0TestSupport.awaitDraw(view)
 
     @Test
     fun overviewMovesTheLivePageAndReturnsToTheSameWebView() {

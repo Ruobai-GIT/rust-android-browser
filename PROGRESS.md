@@ -1,5 +1,8 @@
 # Rust Android 浏览器 · 当前开发进度报告
 
+> **2026-12-26 · feat/safari-ui 分支补充**
+> 本分支已接入 Safari 风格浏览界面和应用内多线程下载。T09 的下载部分支持用户确认、分段校验、重名保存、进度通知、暂停续传和取消。无痕任务按会话隔离，保存到系统下载目录的成品会保留。详见 [使用说明与限制](README.md#safari-分支的内置下载器) 和 [模拟器测试](android-app/src/androidTest/java/dev/m0browser/test/DownloadTest.kt)。下文记录 12 月 24 日的 M0 基线，其中“下载未实现”和“阻止一切下载”仅适用于该基线。指定文档提供方、登录态或 POST 下载及摄像头和麦克风授权仍未实现。
+
 > **记录时间**：2026-12-24（UTC）  
 > **对应方案**：《Rust-Android-浏览器方案.md》v0.2（工程设计稿；**原方案文件未做任何修改**）  
 > **代码仓库**：<https://github.com/Ruobai-GIT/rust-android-browser>（分支 `main`；本轮修复分支 `fix/m0-security-round2`）  

@@ -272,7 +272,8 @@ private fun DownloadRow(item: DownloadItem, manager: BrowserDownloads, cancel: (
     SwipeToDismissBox(state = swipe, modifier = Modifier.clip(shape).testTag("download_row"),
         enableDismissFromStartToEnd = false, enableDismissFromEndToStart = completed,
         backgroundContent = {
-            Box(Modifier.fillMaxSize().background(colors.error).padding(end = 20.dp), contentAlignment = Alignment.CenterEnd) {
+            // Keep the destructive background inside the card's antialiased edge while at rest.
+            Box(Modifier.fillMaxSize().padding(1.dp).clip(shape).background(colors.error).padding(end = 20.dp), contentAlignment = Alignment.CenterEnd) {
                 Icon(SafariIcons.Trash, null, Modifier.size(21.dp), colors.onError)
             }
         }) {

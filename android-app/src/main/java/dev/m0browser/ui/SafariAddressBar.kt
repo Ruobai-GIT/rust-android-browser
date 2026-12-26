@@ -97,19 +97,22 @@ internal fun SafariAddressBar(
     val height = CompactAddressHeight + 10.dp * (1f - compression)
     val margin = 14.dp + 12.dp * compression - 4.dp * editing
     val edge = lerp(Color.White.copy(alpha = if (privateMode) .14f else .32f), colors.primary.copy(.36f), editing)
-    val action = Modifier.blockWhen(!controlsReady)
-        .width(48.dp * (1f - compression)).height(48.dp - 8.dp * compression)
+    fun slot(collapse: Float) = Modifier.blockWhen(!controlsReady)
+        .width(48.dp * (1f - collapse)).height(48.dp - 8.dp * compression)
         .graphicsLayer {
             // Fade the glyphs while their slots can still fit the entire icon or AA label.
-            alpha = (1f - compression * 2.6f).coerceIn(0f, 1f) * (1f - editing)
+            alpha = (1f - collapse * 2.6f).coerceIn(0f, 1f) * (1f - editing)
             scaleX = 1f - .18f * editing
             scaleY = scaleX
         }
+    val action = slot(compression)
     Row(
         Modifier.fillMaxWidth().padding(horizontal = margin, vertical = AddressVerticalPadding),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (draft == null && compression < 1f) downloads(action)
+        // Give the leading shortcut its space back gradually as the trailing Cancel button enters.
+        val hideDownload = (compression + editing).coerceAtMost(1f)
+        if (hideDownload < 1f) downloads(slot(hideDownload))
         Row(
             Modifier.weight(1f).shadow(3.5.dp - 2.dp * compression, shape,
                 ambientColor = Color(0xFF384459), spotColor = Color(0xFF384459))

@@ -37,7 +37,8 @@ internal fun ComposeTestRule.awaitAddressControl(tag: String) {
     var previous = Rect.Zero
     var since = SystemClock.uptimeMillis()
     waitUntil(5_000L) {
-        val bounds = onAllNodesWithTag(tag).fetchSemanticsNodes().singleOrNull()?.boundsInRoot ?: Rect.Zero
+        val node = onAllNodesWithTag(tag).fetchSemanticsNodes().singleOrNull()
+        val bounds = if (node == null) Rect.Zero else runOnIdle { node.boundsInRoot }
         if (bounds != previous) {
             previous = bounds
             since = SystemClock.uptimeMillis()
