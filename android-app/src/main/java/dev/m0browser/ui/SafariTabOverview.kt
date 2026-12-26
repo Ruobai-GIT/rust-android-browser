@@ -234,7 +234,11 @@ private fun TabCard(
     val shape = RoundedCornerShape(18.dp)
     val privateMode = tab.mode == 1u
     val url = tab.confirmedUrl
-    val name = tab.title.ifBlank { siteName(url).ifBlank { if (privateMode) "无痕浏览" else "起始页" } }
+    val name = when {
+        url.isBlank() && tab.loading -> "正在加载…"
+        url.isBlank() -> if (privateMode) "无痕浏览" else "起始页"
+        else -> tab.title.ifBlank { siteName(url) }
+    }
     val preview = model.previews.get(tab)
     var menu by remember { mutableStateOf(false) }
     val swipe = remember { CardSwipe() }

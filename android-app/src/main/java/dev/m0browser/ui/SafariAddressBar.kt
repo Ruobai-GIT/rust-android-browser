@@ -254,7 +254,7 @@ private fun androidx.compose.foundation.layout.RowScope.AddressEditor(
         cursorBrush = SolidColor(colors.primary),
         decorationBox = { field ->
             Box(Modifier.heightIn(min = 48.dp), contentAlignment = Alignment.CenterStart) {
-                if (draft.text.isEmpty()) Text("搜索或输入网站名称", color = colors.onSurfaceVariant, maxLines = 1,
+                if (draft.text.isEmpty()) Text("搜索或输入网址", color = colors.onSurfaceVariant, maxLines = 1,
                     overflow = TextOverflow.Ellipsis, fontSize = 16.sp)
                 field()
             }

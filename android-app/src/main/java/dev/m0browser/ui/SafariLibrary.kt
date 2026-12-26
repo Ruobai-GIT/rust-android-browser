@@ -69,7 +69,7 @@ internal fun SafariLibrary(state: BrowserUiState, model: BrowserViewModel,
                         Modifier.size(44.dp), colors.onSurfaceVariant)
                     Text(listOf("还没有书签", "还没有稍后阅读的网页", "没有浏览记录")[index],
                         Modifier.padding(top = 12.dp), color = colors.onSurfaceVariant)
-                    if (index == 1) Text("打开网页，点地址栏左侧的菜单，选择“加入阅读列表”。",
+                    if (index == 1 && !privateMode) Text("打开网页，点地址栏左侧的菜单，选择“加入阅读列表”。",
                         Modifier.padding(20.dp), fontSize = 14.sp, color = colors.onSurfaceVariant)
                 }
             } else {

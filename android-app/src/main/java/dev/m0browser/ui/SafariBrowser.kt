@@ -47,14 +47,13 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.toSize
 import androidx.compose.ui.viewinterop.AndroidView
+import dev.m0browser.BrowserPanel
 import dev.m0browser.BrowserUiState
 import dev.m0browser.BrowserViewModel
 import dev.m0browser.browser.NavigationSecurityPolicy
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
-
-private enum class Sheet { Page, Start, Library, Downloads }
 
 @Composable
 internal fun SafariBrowser(
@@ -72,7 +71,6 @@ internal fun SafariBrowser(
     val start = !restore && url.isBlank() && tab?.loading != true && state.pageError == null
     val configuration = LocalConfiguration.current
     val wide = configuration.screenWidthDp >= 700 && configuration.screenWidthDp > configuration.screenHeightDp
-    var sheet by remember(tab?.tabId) { mutableStateOf<Sheet?>(null) }
     // A user can begin typing before SQLite has selected the first normal tab. Transfer
     // the complete IME state once, then isolate edits by tab as usual.
     val startupDraft = remember { mutableStateOf<TextFieldValue?>(null) }
@@ -86,11 +84,6 @@ internal fun SafariBrowser(
         focus.clearFocus()
         ime?.hide()
         draft = null
-    }
-    fun dismissSheet() {
-        sheet = null
-        if (state.showLibraryPanel) model.dismissLibrary()
-        if (state.showDownloads) model.dismissDownloads()
     }
     val page = model.selectedView()
     val lift = remember(tab?.tabId) { OverviewLift() }
@@ -182,7 +175,9 @@ internal fun SafariBrowser(
                                     start && privateMode -> Box(Modifier.verticalScroll(rememberScrollState())) {
                                         SafariPrivatePage { model.openNewTab(true, newSessionGroup = true) }
                                     }
-                                    start -> SafariStartPage(state, model, prefs, onMenu = { sheet = Sheet.Page }) { sheet = Sheet.Start }
+                                    start -> SafariStartPage(state, model, prefs, onMenu = { model.showPanel(BrowserPanel.Page) }) {
+                                        model.showPanel(BrowserPanel.Start)
+                                    }
                                 }
                                 PageFeedback(state, Modifier.align(Alignment.BottomCenter)
                                     .then(if (start) Modifier.navigationBarsPadding().padding(bottom = 74.dp) else Modifier))
@@ -220,11 +215,11 @@ internal fun SafariBrowser(
                                     val target = current.selectedTab
                                     if (target != null && tab != null && target.tabId == tab.tabId && target.mode == 0u &&
                                         target.navSeq == tab.navSeq && target.confirmedUrl.isEmpty() && !target.loading &&
-                                        !current.showTabsPanel && !current.showLibraryPanel && !current.showDownloads && draft == null) {
+                                        !current.showTabsPanel && current.panel == null && draft == null) {
                                         draft = TextFieldValue(text, TextRange(text.length))
                                     }
                                 },
-                                onPageMenu = { sheet = Sheet.Page }, onReload = model::reload,
+                                onPageMenu = { model.showPanel(BrowserPanel.Page) }, onReload = model::reload,
                                 downloadAction = { modifier, fallback -> key(tab?.tabId) { DownloadShortcut(state, model, modifier, fallback) } },
                                 onNew = { model.openNewTab(privateMode) }, onTabs = { model.toggleTabsPanel(true) },
                                 onBack = { model.back() }, start = start, compact = compact, onExpand = { collapse.floatValue = 0f },
@@ -235,21 +230,15 @@ internal fun SafariBrowser(
             }
             // Alpha and clipping alone do not prevent taps reaching a moving WebView or toolbar.
             if (active && (!parked || !state.showTabsPanel)) Box(Modifier.matchParentSize().blockWhen(true))
-            val shown = when {
-                state.showDownloads && tab != null -> Sheet.Downloads
-                state.showLibraryPanel -> Sheet.Library
-                else -> sheet
-            }
-            // A panel takes over the existing sheet. Closing it must not uncover its old menu.
-            if (sheet != null && sheet != shown) SideEffect { sheet = null }
+            val shown = state.panel
             val offer = state.downloadOffer
             val appLink = state.appLink
             if (appLink != null && !active) key(appLink) {
                 AppLinkPrompt(appLink, model)
             } else if (offer != null && !active) key(offer) {
                 DownloadPrompt(offer, model)
-            } else if (shown != null && !active) key(tab?.tabId) {
-                BrowserSheet(shown, state, model, prefs, ::dismissSheet) { sheet = Sheet.Start }
+            } else if (shown != null && !active && (shown != BrowserPanel.Downloads || tab != null)) key(tab?.tabId) {
+                BrowserSheet(shown, state, model, prefs)
             }
         }
     }
@@ -258,30 +247,35 @@ internal fun SafariBrowser(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun BrowserSheet(
-    shown: Sheet, state: BrowserUiState, model: BrowserViewModel, prefs: StartPreferences,
-    onDismiss: () -> Unit, editStart: () -> Unit,
+    shown: BrowserPanel, state: BrowserUiState, model: BrowserViewModel, prefs: StartPreferences,
 ) {
     val colors = MaterialTheme.colorScheme
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
     var closing by remember { mutableStateOf(false) }
-    val dismiss by rememberUpdatedState(onDismiss)
     fun finish(action: () -> Unit = {}) {
         if (closing) return
+        val origin = model.uiState.value
+        if (origin.snapshot?.selectedTabId != state.snapshot?.selectedTabId || origin.panel == null) return
         closing = true
         scope.launch {
             try {
                 sheetState.hide()
-                if (!sheetState.isVisible && model.uiState.value.snapshot?.selectedTabId == state.snapshot?.selectedTabId) {
-                    dismiss()
+                // The visible content can change in place. Never close using flags captured by the menu
+                // that first opened the sheet, or run a deferred action on a different tab.
+                val current = model.uiState.value
+                if (current.snapshot?.selectedTabId == origin.snapshot?.selectedTabId && current.panel == origin.panel) {
+                    model.dismissPanel()
                     action()
+                } else if (current.panel != null && !sheetState.isVisible) {
+                    sheetState.show()
                 }
             } finally {
                 closing = false
             }
         }
     }
-    ModalBottomSheet(onDismissRequest = { if (!closing) dismiss() }, sheetState = sheetState,
+    ModalBottomSheet(onDismissRequest = { if (!closing) model.dismissPanel() }, sheetState = sheetState,
         containerColor = colors.surfaceContainer, contentColor = colors.onSurface,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)) {
         val settings = updateTransition(shown, label = "page settings")
@@ -291,10 +285,10 @@ private fun BrowserSheet(
                 fadeIn(tween(155, delayMillis = 40))) togetherWith fadeOut(tween(95))
         }) { page ->
             when (page) {
-                Sheet.Library -> SafariLibrary(state, model, { finish() }, ::finish)
-                Sheet.Downloads -> DownloadPanel(state, model) { finish() }
-                Sheet.Page, Sheet.Start -> Column(Modifier.verticalScroll(rememberScrollState())) {
-                    if (page == Sheet.Page) PageMenu(state, model, ::finish, editStart)
+                BrowserPanel.Library -> SafariLibrary(state, model, { finish() }, ::finish)
+                BrowserPanel.Downloads -> DownloadPanel(state, model) { finish() }
+                BrowserPanel.Page, BrowserPanel.Start -> Column(Modifier.verticalScroll(rememberScrollState())) {
+                    if (page == BrowserPanel.Page) PageMenu(state, model, ::finish) { model.showPanel(BrowserPanel.Start) }
                     else StartSettings(prefs) { finish() }
                 }
             }

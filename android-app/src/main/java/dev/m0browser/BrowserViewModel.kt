@@ -32,12 +32,13 @@ class DownloadOffer(val binding: ViewBindingDto, val request: DownloadRequest)
 
 data class ReadingEntry(val url: String, val title: String, val added: Long)
 
+enum class BrowserPanel { Page, Start, Library, Downloads }
+
 data class BrowserUiState(
     val snapshot: BrowserSnapshotDto? = null,
     val statusMessage: String? = null,
     val showTabsPanel: Boolean = false,
-    val showLibraryPanel: Boolean = false,
-    val showDownloads: Boolean = false,
+    val panel: BrowserPanel? = null,
     val appLink: AppLinkOffer? = null,
     val downloadOffer: DownloadOffer? = null,
     val libraryTab: String = "bookmarks", // bookmarks | reading | history
@@ -102,14 +103,14 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
 
         override fun onDownloadRequested(binding: ViewBindingDto, request: DownloadRequest) {
             val state = uiState.value
-            if (state.showTabsPanel || state.showLibraryPanel || state.showDownloads || state.downloadOffer != null || state.appLink != null) return
+            if (state.showTabsPanel || state.panel != null || state.downloadOffer != null || state.appLink != null) return
             if (selectedView()?.binding != binding) return
             _uiState.value = state.copy(downloadOffer = DownloadOffer(binding, request), statusMessage = null)
         }
 
         override fun onAppLinkRequested(offer: AppLinkOffer): Boolean {
             val state = uiState.value
-            if (state.showTabsPanel || state.showLibraryPanel || state.showDownloads || state.downloadOffer != null ||
+            if (state.showTabsPanel || state.panel != null || state.downloadOffer != null ||
                 state.appLink != null || state.activePage?.confirmedUrl != offer.source ||
                 selectedView()?.binding != offer.binding || appRef.pendingActivity?.lifecycle?.currentState != Lifecycle.State.RESUMED) return false
             if (!offer.privateMode && keepLinksOnWeb(offer.source)) {
@@ -130,8 +131,8 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
                     page != null && it.binding == page.binding && it.source == page.lastTopUrl && page.lastManualError == null
                 },
                 downloadOffer = uiState.value.downloadOffer?.takeIf { it.binding == page?.binding },
-                showDownloads = uiState.value.showDownloads && (uiState.value.selectedTab == null ||
-                    uiState.value.snapshot?.selectedTabId == snapshot.selectedTabId),
+                panel = uiState.value.panel?.takeIf { uiState.value.selectedTab == null ||
+                    uiState.value.snapshot?.selectedTabId == snapshot.selectedTabId },
                 statusMessage = statusMessage,
                 canGoBack = page?.webView?.canGoBack() == true,
                 canGoForward = page?.webView?.canGoForward() == true,
@@ -230,18 +231,25 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     fun openExternalUrl(url: String) {
         val h = checkNotNull(host)
         capturePreview()
-        dismissLibrary()
-        dismissDownloads()
+        _uiState.value = uiState.value.copy(panel = null, showTabsPanel = false, downloadOffer = null, appLink = null)
         h.openExternalViewUrl(url)
     }
 
-    fun openDownloads() {
-        _uiState.value = uiState.value.copy(showDownloads = true, showTabsPanel = false,
-            showLibraryPanel = false, downloadOffer = null, appLink = null)
+    fun showPanel(panel: BrowserPanel, section: String = uiState.value.libraryTab) {
+        _uiState.value = uiState.value.copy(panel = panel, libraryTab = section, showTabsPanel = false,
+            downloadOffer = null, appLink = null)
+        if (panel == BrowserPanel.Library) refreshLibrary()
     }
 
-    fun dismissDownloads() {
-        _uiState.value = uiState.value.copy(showDownloads = false, downloadOffer = null)
+    fun openDownloads() = showPanel(BrowserPanel.Downloads)
+    fun openLibrary(tab: String) = showPanel(BrowserPanel.Library, tab)
+
+    fun dismissPanel() {
+        _uiState.value = uiState.value.copy(panel = null)
+    }
+
+    fun dismissDownloadOffer() {
+        _uiState.value = uiState.value.copy(downloadOffer = null)
     }
 
     fun confirmDownload(offer: DownloadOffer, count: Int): Boolean {
@@ -249,7 +257,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         if (uiState.value.downloadOffer !== offer || page.binding != offer.binding ||
             page.sessionId != offer.request.session || (page.mode == 1) != (page.sessionId != null)) return false
         downloads.enqueue(offer.request, count)
-        dismissDownloads()
+        dismissDownloadOffer()
         return true
     }
 
@@ -417,17 +425,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     fun toggleTabsPanel(show: Boolean) {
         if (show) dismissAppLink()
         if (show) capturePreview()
-        _uiState.value = _uiState.value.copy(showTabsPanel = show, showLibraryPanel = if (show) false else _uiState.value.showLibraryPanel)
-    }
-
-    fun openLibrary(tab: String) {
-        _uiState.value = uiState.value.copy(libraryTab = tab, showLibraryPanel = true,
-            showTabsPanel = false, showDownloads = false, appLink = null)
-        refreshLibrary()
-    }
-
-    fun dismissLibrary() {
-        _uiState.value = uiState.value.copy(showLibraryPanel = false, showTabsPanel = false)
+        _uiState.value = uiState.value.copy(showTabsPanel = show, panel = if (show) null else uiState.value.panel)
     }
 
     fun setLibraryTab(tab: String) {

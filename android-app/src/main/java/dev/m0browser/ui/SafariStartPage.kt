@@ -198,7 +198,7 @@ internal fun SafariStartPage(state: BrowserUiState, model: BrowserViewModel, pre
         val base = colors.background
         val clear = base.copy(alpha = 0f)
         Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().imePadding()
-            .background(Brush.verticalGradient(0f to clear, .40f to base.copy(.66f), 1f to base.copy(.90f)))
+            .background(Brush.verticalGradient(0f to clear, .42f to base.copy(.74f), .75f to base.copy(.96f), 1f to base))
             .navigationBarsPadding().height(101.dp))
         if (scroll.canScrollBackward) Box(Modifier.fillMaxWidth().height(73.dp)
             .background(Brush.verticalGradient(0f to base.copy(.97f), .55f to base.copy(.75f), 1f to clear)))

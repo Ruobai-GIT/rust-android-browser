@@ -164,12 +164,12 @@ internal fun DownloadPrompt(offer: DownloadOffer, model: BrowserViewModel) {
             try {
                 sheet.hide()
                 if (!sheet.isVisible && model.uiState.value.downloadOffer === offer) {
-                    if (!save || !model.confirmDownload(offer, count ?: preferred)) model.dismissDownloads()
+                    if (!save || !model.confirmDownload(offer, count ?: preferred)) model.dismissDownloadOffer()
                 }
             } finally { closing = false }
         }
     }
-    ModalBottomSheet(onDismissRequest = { if (!closing) model.dismissDownloads() }, sheetState = sheet,
+    ModalBottomSheet(onDismissRequest = { if (!closing) model.dismissDownloadOffer() }, sheetState = sheet,
         containerColor = colors.surfaceContainer, contentColor = colors.onSurface,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp)
