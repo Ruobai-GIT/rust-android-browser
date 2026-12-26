@@ -209,10 +209,26 @@ class SafariUiTest {
     @Test
     fun startSectionsNavigateInPlaceAndRestoreScrollAndFocus() {
         val sections = listOf("start_home", "library", "reading", "history")
-        fun bounds(tag: String) = rule.onNodeWithTag(tag, useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        // Compare actual window positions across Activity recreation. A new Compose
+        // root may have a different origin on devices with a display cutout.
+        fun bounds(tag: String) = rule.onNodeWithTag(tag, useUnmergedTree = true).fetchSemanticsNode().boundsInWindow
+        fun firstFavoriteY() = rule.onAllNodesWithTag("favorite_tile").fetchSemanticsNodes().first().positionInWindow.y
+        fun geometry(): String {
+            val root = rule.onRoot().fetchSemanticsNode()
+            val top = bounds("start_sections")
+            val bottom = bounds("address_capsule")
+            return rule.runOnIdle {
+                val decor = rule.activity.window.decorView
+                val origin = IntArray(2)
+                decor.findViewById<View>(android.R.id.content).getLocationInWindow(origin)
+                "window=${decor.width}x${decor.height} content=${origin.contentToString()} " +
+                    "root=${root.boundsInWindow} sections=$top address=$bottom"
+            }
+        }
         rule.awaitAddressControl("tabs_button")
         val bar = bounds("address_capsule")
         val top = bounds("start_sections")
+        val initial = geometry()
         fun selected(tag: String) {
             rule.waitForIdle()
             sections.forEach {
@@ -222,16 +238,17 @@ class SafariUiTest {
             rule.onNodeWithTag(if (tag == "start_home") "start_content" else "content_" + tag).assertIsDisplayed()
             rule.onNodeWithTag("library_sheet").assertDoesNotExist()
             rule.onNodeWithText("完成").assertDoesNotExist()
-            assertEquals(bar, bounds("address_capsule"))
-            assertEquals(top, bounds("start_sections"))
+            val actualBar = bounds("address_capsule")
+            val actualTop = bounds("start_sections")
+            if (bar != actualBar || top != actualTop) throw AssertionError("$tag before $initial after ${geometry()}")
             assertEquals(tabId, host.currentSnapshot().selectedTabId)
         }
         selected("start_home")
-        val before = rule.onAllNodesWithTag("favorite_tile").fetchSemanticsNodes().first().boundsInRoot.top
+        val before = firstFavoriteY()
         val density = rule.activity.resources.displayMetrics.density
         rule.onNodeWithTag("start_content").performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, 92f * density) }
         rule.waitForIdle()
-        val scrolled = rule.onAllNodesWithTag("favorite_tile").fetchSemanticsNodes().first().boundsInRoot.top
+        val scrolled = firstFavoriteY()
         assertTrue(scrolled < before)
         frame("36-section-000")
         rule.mainClock.autoAdvance = false
@@ -259,7 +276,7 @@ class SafariUiTest {
         selected("history")
         click("back")
         selected("start_home")
-        assertEquals(scrolled, rule.onAllNodesWithTag("favorite_tile").fetchSemanticsNodes().first().boundsInRoot.top, 1f)
+        assertEquals(scrolled, firstFavoriteY(), 1f)
         // Reverse twice before the first slide has landed, then recreate the activity.
         rule.mainClock.autoAdvance = false
         try {
@@ -277,8 +294,11 @@ class SafariUiTest {
         M0TestSupport.waitUntil("start section reattached") {
             rule.activity.isRealBridgeReadyForTest() && host.currentSnapshot().selectedTabId == tabId
         }
-        // Activity recreation can briefly inherit the transient IME inset on API 35.
         rule.awaitAddressControl("tabs_button")
+        if (captureMotion) {
+            frame("47-section-restored")
+            File(reports, "section-window.txt").writeText("before $initial\nafter ${geometry()}\n")
+        }
         selected("reading")
         M0TestSupport.runOnMainSync { rule.activity.onBackPressedDispatcher.onBackPressed() }
         selected("start_home")
@@ -296,7 +316,7 @@ class SafariUiTest {
         selected("history")
         click("back")
         selected("start_home")
-        assertEquals(scrolled, rule.onAllNodesWithTag("favorite_tile").fetchSemanticsNodes().first().boundsInRoot.top, 1f)
+        assertEquals(scrolled, firstFavoriteY(), 1f)
     }
 
     private fun touchPair(midpoint: Offset, halfSpan: Float, start: Boolean = false, duration: Long = 60L) {
@@ -350,9 +370,17 @@ class SafariUiTest {
         rule.onNodeWithTag("tab_overview").assertExists()
         releasePair(cancelled = true)
         rule.onNodeWithTag("tab_overview").assertDoesNotExist()
-        touchPair(middle, 36 * step, start = true)
-        touchPair(middle, 18 * step)
-        M0TestSupport.runOnMainSync { rule.activity.onBackPressedDispatcher.onBackPressed() }
+        // Back in the same frame as the first drag must not leave the Activity.
+        rule.mainClock.autoAdvance = false
+        try {
+            touchPair(middle, 36 * step, start = true)
+            touchPair(middle, 18 * step)
+            M0TestSupport.runOnMainSync {
+                val back = rule.activity.onBackPressedDispatcher
+                assertTrue(back.hasEnabledCallbacks())
+                back.onBackPressed()
+            }
+        } finally { rule.mainClock.autoAdvance = true }
         releasePair()
         rule.onNodeWithTag("tab_overview").assertDoesNotExist()
         awaitPage(url)
@@ -439,6 +467,15 @@ class SafariUiTest {
         rule.onNodeWithTag("tab_card_" + tabId).assertIsDisplayed()
         assertEquals(other, host.currentSnapshot().selectedTabId)
         touchPair(point, radius, start = true)
+        touchPair(point, radius * 2.6f)
+        rule.onNodeWithTag("expanding_" + tabId, useUnmergedTree = true).assertIsDisplayed()
+        M0TestSupport.runOnMainSync { rule.activity.onBackPressedDispatcher.onBackPressed() }
+        releasePair()
+        rule.onNodeWithTag("tab_card_" + tabId).assertIsDisplayed()
+        assertEquals(other, host.currentSnapshot().selectedTabId)
+        touchPair(point, radius, start = true)
+        touchPair(point, radius * 2.3f)
+        touchPair(point, radius * 1.05f)
         touchPair(point, radius * 2.6f)
         assertEquals(other, host.currentSnapshot().selectedTabId)
         releasePair()
@@ -933,36 +970,69 @@ class SafariUiTest {
             xy[1] + view.height
         }
         fun bar() = rule.onNodeWithTag("floating_bar", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        fun assertDocument(image: Bitmap, y: Int) {
+            val left = image.getPixel(image.width / 50, y)
+            val right = image.getPixel(image.width * 49 / 50, y)
+            assertTrue("missing teal at $y: $left", Color.green(left) - Color.red(left) > 85 && Color.blue(left) > 105)
+            assertTrue("missing coral at $y: $right", Color.red(right) - Color.blue(right) > 95 && Color.red(right) > 160)
+        }
         fun checkEdge(label: String) {
             rule.waitForIdle()
             assertEquals(full, pageBottom())
             val middle = bar().center.y.toInt()
             frame(label) { image ->
-                for (y in listOf(middle, image.height - 5)) {
-                    val left = image.getPixel(image.width / 50, y)
-                    val right = image.getPixel(image.width * 49 / 50, y)
-                    assertTrue("missing teal at $y: $left", Color.green(left) - Color.red(left) > 85 && Color.blue(left) > 105)
-                    assertTrue("missing coral at $y: $right", Color.red(right) - Color.blue(right) > 95 && Color.red(right) > 160)
-                }
+                for (y in listOf(image.height / 4, middle, image.height - 5)) assertDocument(image, y)
             }
+        }
+        fun touchWeb(point: Offset, flag: String) {
+            rule.onRoot().performTouchInput { down(point); advanceEventTime(64L); up() }
+            try {
+                M0TestSupport.waitForJsTrue(host, tabId, "window.$flag", "tapped $flag at $point", 5_000L)
+            } catch (e: AssertionError) {
+                val details = M0TestSupport.evalJsBlocking(host, tabId,
+                    "[scrollY,innerHeight,document.body.scrollHeight,window.events," +
+                        "document.getElementById('last') && document.getElementById('last').getBoundingClientRect().bottom]")
+                throw AssertionError("tap=$flag point=$point bottom=${pageBottom()} DOM=$details", e)
+            }
+        }
+        fun touchGaps() {
+            M0TestSupport.evalJsBlocking(host, tabId, "window.leftTap=window.rightTap=false")
+            val middle = bar().center.y
+            touchWeb(Offset(screen.width * .02f, middle), "leftTap")
+            touchWeb(Offset(screen.width * .98f, middle), "rightTap")
         }
         fun swipePage(up: Boolean) {
             val distance = Offset(0f, (if (up) -96f else 96f) * density)
-            rule.onRoot().performTouchInput { swipe(screen.center, screen.center + distance, durationMillis = 340L) }
+            val origin = Offset(screen.center.x, screen.height * .70f)
+            rule.onRoot().performTouchInput { swipe(origin, origin + distance, durationMillis = 340L) }
             rule.waitForIdle()
+            awaitDraw(view)
         }
         M0TestSupport.evalJsBlocking(host, tabId, """
-            document.body.style='margin:0;background:linear-gradient(90deg,#238f99 0 50%,#ea9760 50% 100%);font-family:sans-serif';
+            document.documentElement.style='background:linear-gradient(90deg,#238f99 50%,#ea9760 50%)';
+            document.body.style='margin:0;min-height:100vh;font-family:sans-serif';
+            window.events=[];
+            ['touchstart','touchend','touchcancel','click'].forEach(function(type){
+                document.addEventListener(type,function(e){
+                    var x=e.changedTouches ? e.changedTouches[0].clientX : e.clientX;
+                    var y=e.changedTouches ? e.changedTouches[0].clientY : e.clientY;
+                    window.events.push([type,e.target.id,Math.round(x),Math.round(y)]);
+                    if(type==='click' && x<innerWidth*.05) window.leftTap=true;
+                    if(type==='click' && x>innerWidth*.95) window.rightTap=true;
+                }, {passive:true});
+            });
             document.body.innerHTML='<div style="padding:12vw 7vw 0;color:white;font-size:5vw">ESTUARY &nbsp; / &nbsp; 04</div>'+
                 '<div style="height:400vh"></div>';
         """.trimIndent())
         awaitDraw(view)
         val height = M0TestSupport.runOnMainSyncReturn { view.height }
         checkEdge("42-edge-full")
+        touchGaps()
         M0TestSupport.evalJsBlocking(host, tabId, "window.scrollTo(0, innerHeight)")
         rule.waitUntil(10_000L) { rule.onAllNodesWithTag("tabs_button").fetchSemanticsNodes().isEmpty() }
         rule.waitForIdle()
         checkEdge("43-edge-compact")
+        touchGaps()
         M0TestSupport.evalJsBlocking(host, tabId, """
             document.body.insertAdjacentHTML('beforeend',
                 '<button id="last" style="display:block;background:#cef0e8;color:#174556;width:50vw;height:13vw;border:0;font-size:4vw">Last row</button>'+
@@ -979,12 +1049,31 @@ class SafariUiTest {
         val raised = bar().top
         assertEquals(raised, pageBottom().toFloat(), 2f)
         assertEquals(height, M0TestSupport.runOnMainSyncReturn { view.height })
-        frame("44-edge-lifted")
+        assertFalse("lift scrolled away from last row", M0TestSupport.runOnMainSyncReturn { view.canScrollVertically(1) })
+        frame("44-edge-lifted") { image ->
+            assertDocument(image, image.height / 4)
+            assertDocument(image, image.height / 2)
+            for (x in listOf(image.width / 50, image.width * 49 / 50)) {
+                val row = image.getPixel(x, raised.toInt() - 6)
+                val edge = image.getPixel(x, image.height - 6)
+                assertTrue("row at $x: $row", Color.red(row) > 170 && Color.green(row) > 180 && Color.blue(row) > 140)
+                assertEquals("missing footer extension at $x", row, edge)
+            }
+        }
         val line = raised - screen.width * .062f
-        rule.onRoot().performTouchInput { tap(Offset(screen.width * .25f, line)) }
-        M0TestSupport.waitForJsTrue(host, tabId, "window.lastTapped", "tapped last line", 5_000L)
-        rule.onRoot().performTouchInput { tap(Offset(screen.width * .75f, line)) }
-        M0TestSupport.waitForJsTrue(host, tabId, "window.fixedTapped", "tapped fixed button", 5_000L)
+        M0TestSupport.waitForJsTrue(host, tabId,
+            "document.elementFromPoint(innerWidth*.25,innerHeight-innerWidth*.062).id==='last' && " +
+                "document.elementFromPoint(innerWidth*.75,innerHeight-innerWidth*.062).id==='fixed'", "visible footer hit targets")
+        touchWeb(Offset(screen.width * .25f, line), "lastTapped")
+        touchWeb(Offset(screen.width * .75f, line), "fixedTapped")
+        touchPair(screen.center, screen.width * .35f, start = true)
+        touchPair(screen.center, screen.width * .11f)
+        rule.waitForIdle()
+        assertEquals(full, pageBottom())
+        releasePair()
+        rule.onNodeWithTag("preview_" + tabId, useUnmergedTree = true).assertIsDisplayed()
+        click("tabs_done")
+        assertEquals(raised, pageBottom().toFloat(), 2f)
         swipePage(false)
         assertEquals(full, pageBottom())
         M0TestSupport.evalJsBlocking(host, tabId, "document.body.innerHTML='';window.scrollTo(0,0)")
@@ -1001,7 +1090,8 @@ class SafariUiTest {
         assertEquals(full, pageBottom())
         awaitPage(TestPages.BASE + "p9724.html")
         if (captureMotion) File(reports, "page-edge.txt").writeText(
-            "window=$full\nviewport=$height\nraisedBottom=$raised\nlastTapped=true\nfixedTapped=true\n")
+            "window=$full\nviewport=$height\nraisedBottom=$raised\nlastTapped=true\nfixedTapped=true\n" +
+                "fullGaps=true\ncompactGaps=true\npinchRestored=true\n")
     }
 
     @Test
@@ -1233,6 +1323,41 @@ class SafariUiTest {
             click("tabs_button")
             frame("32-dark-tabs")
             click("tabs_done")
+            rule.awaitAddressControl("tabs_button")
+            val web = M0TestSupport.runOnMainSyncReturn { requireNotNull(host.getViewInstance(tabId)?.webView) }
+            fun webTop() = M0TestSupport.runOnMainSyncReturn {
+                val location = IntArray(2)
+                web.getLocationInWindow(location)
+                location[1]
+            }
+            val webOrigin = webTop()
+            M0TestSupport.evalJsBlocking(host, tabId, """
+                document.body.insertAdjacentHTML('afterbegin',
+                    '<input id="title" value="航行日志" style="position:fixed;top:0;left:0;width:100%;height:15vw;font-size:5vw;background:#265276;color:white;border:none">');
+            """.trimIndent())
+            awaitDraw(web)
+            val root = rule.onRoot().fetchSemanticsNode().boundsInWindow
+            rule.onRoot().performTouchInput { tap(Offset(root.width * .32f, webOrigin - root.top + root.width * .075f)) }
+            M0TestSupport.waitForJsTrue(host, tabId, "document.activeElement.id==='title'", "top field focused")
+            rule.waitUntil(15_000L) { keyboardHeight() > 80 * density }
+            rule.awaitAddressControl("tabs_button")
+            val webKeyboard = keyboardHeight()
+            val webBottom = webTop() + M0TestSupport.runOnMainSyncReturn { web.height }
+            val barTop = rule.onNodeWithTag("floating_bar", useUnmergedTree = true).fetchSemanticsNode().boundsInWindow.top
+            assertEquals("keyboard must leave the first input in view", webOrigin, webTop())
+            assertEquals(barTop, webBottom.toFloat(), 2f)
+            assertTrue(webBottom < windowHeight - webKeyboard)
+            frame("48-web-keyboard")
+            M0TestSupport.runOnMainSync {
+                web.clearFocus()
+                web.windowInsetsController?.hide(WindowInsets.Type.ime())
+            }
+            rule.waitUntil(10_000L) { keyboardHeight() == 0 }
+            rule.awaitAddressControl("tabs_button")
+            assertEquals(webOrigin, webTop())
+            assertEquals(windowHeight, webTop() + M0TestSupport.runOnMainSyncReturn { web.height })
+            File(reports, "web-keyboard.txt").writeText(
+                "top=$webOrigin\nbottom=$webBottom\nbarTop=$barTop\nkeyboard=$webKeyboard\nrestored=$windowHeight\n")
             return
         }
         val bar = bounds("address_capsule")

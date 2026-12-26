@@ -111,7 +111,9 @@ internal fun SafariTabOverview(
     fun select(id: String) {
         if (canAct() && model.selectTab(id)) model.toggleTabsPanel(false)
     }
-    BackHandler(enabled = state.showTabsPanel) { dismiss() }
+    BackHandler(enabled = state.showTabsPanel) {
+        if (session.motion.dragging) session.motion.finish() else dismiss()
+    }
     // Discard the previous group immediately. Only the incoming grid moves.
     var previousGroup by remember { mutableStateOf(privateGroup) }
     val reveal = remember(privateGroup) { Animatable(if (privateGroup == previousGroup) 1f else 0f) }

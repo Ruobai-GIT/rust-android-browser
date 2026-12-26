@@ -103,6 +103,7 @@ internal fun SafariAddressBar(
     editProgress: State<Float>,
     compactProgress: State<Float>,
     controlsReady: Boolean,
+    addressTarget: Modifier,
 ) {
     val tab = state.selectedTab
     val privateMode = tab?.mode == 1u
@@ -148,7 +149,8 @@ internal fun SafariAddressBar(
                 }
             }
             val compactAction = if (compact) Modifier.testTag("address_bar").safariTap("展开地址栏", onExpand) else Modifier
-            Box(Modifier.weight(1f).heightIn(min = CompactTouchHeight).then(compactAction), contentAlignment = Alignment.Center) {
+            Box(Modifier.weight(1f).heightIn(min = CompactTouchHeight).then(addressTarget).then(compactAction),
+                contentAlignment = Alignment.Center) {
                 Row(Modifier.fillMaxWidth().glass(4.dp - 1.5.dp * compression, editing)
                     .heightIn(min = height).testTag("address_capsule"), verticalAlignment = Alignment.CenterVertically) {
                     val startHint = start && !privateMode

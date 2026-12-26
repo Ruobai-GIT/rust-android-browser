@@ -1,9 +1,11 @@
 package dev.m0browser.ui
 
 import android.webkit.WebView
+import androidx.activity.OnBackPressedCallback
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animate
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.runtime.*
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalDensity
@@ -27,6 +29,7 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.semantics.Role
@@ -136,6 +139,11 @@ internal fun rememberBarCollapse(view: WebView?, page: String, enabled: Boolean,
  * from the last displayed position and velocity. A cancelled spread never selects a tab. */
 @Stable
 internal class OverviewMotion(initiallyOpen: Boolean) {
+    // A hardware Back can arrive in the same frame as the first MOVE. Compose's
+    // BackHandler has not seen the new dragging state yet. Leave ordinary Back to the host.
+    val gestureBack = object : OnBackPressedCallback(false) {
+        override fun handleOnBackPressed() = finish()
+    }
     val progress = mutableFloatStateOf(if (initiallyOpen) 1f else 0f)
     var dragging by mutableStateOf(false)
         private set
@@ -147,6 +155,7 @@ internal class OverviewMotion(initiallyOpen: Boolean) {
     private var fromGesture = false
 
     fun begin(card: String? = null) {
+        gestureBack.isEnabled = true
         dragging = true
         spreadId = card
     }
@@ -166,6 +175,7 @@ internal class OverviewMotion(initiallyOpen: Boolean) {
 
     suspend fun settle(open: Boolean) {
         if (dragging) return
+        gestureBack.isEnabled = false
         val end = if (open) 1f else 0f
         val start = progress.floatValue
         val manual = fromGesture
@@ -185,27 +195,48 @@ internal class OverviewMotion(initiallyOpen: Boolean) {
     }
 }
 
-/** Track the swipe in the stationary input layer. Moving the visual layer never feeds back into dy. */
-internal fun Modifier.liftToOverview(lift: OverviewMotion, enabled: Boolean,
+/** Observe the capsule from the common stationary parent. Transparent gaps in the bar
+ * belong to the underlying document. Only take over after an upward drag crosses slop. */
+internal fun Modifier.liftToOverview(lift: OverviewMotion, address: State<Rect>, enabled: Boolean,
     onOpen: () -> Unit): Modifier = pointerInput(lift, enabled) {
     if (!enabled) return@pointerInput
-    val tracker = VelocityTracker()
     val distance = 242.dp.toPx()
-    detectVerticalDragGestures(onDragStart = {
-        tracker.resetTracking()
-        lift.begin()
-    }, onDragCancel = {
-        lift.finish()
-    }, onDragEnd = {
-        val speed = tracker.calculateVelocity().y
-        val amount = lift.progress.floatValue
-        val commit = lift.dragging && (amount > .34f || (amount > .09f && speed < -720.dp.toPx()))
-        lift.finish(-speed / distance)
-        if (commit) onOpen()
-    }) { change, dy ->
-        tracker.addPosition(change.uptimeMillis, change.position)
-        change.consume()
-        lift.drag((lift.progress.floatValue - dy / distance).coerceIn(0f, .92f))
+    val slop = viewConfiguration.touchSlop
+    val pass = PointerEventPass.Initial
+    awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = false, pass = pass)
+        if (!address.value.contains(down.position) || lift.dragging) return@awaitEachGesture
+        val tracker = VelocityTracker()
+        tracker.addPosition(down.uptimeMillis, down.position)
+        var started = false
+        try {
+            while (true) {
+                val event = awaitPointerEvent(pass)
+                val change = event.changes.singleOrNull() ?: break
+                if (change.isConsumed || (started && !lift.dragging)) break
+                val delta = down.position - change.position
+                if (!started) {
+                    if (!change.pressed || delta.y < -slop || kotlin.math.abs(delta.x) > maxOf(delta.y, slop)) break
+                    if (delta.y <= slop) continue
+                    lift.begin()
+                    started = true
+                }
+                tracker.addPosition(change.uptimeMillis, change.position)
+                change.consume()
+                val amount = ((delta.y - slop) / distance).coerceIn(0f, .92f)
+                lift.drag(amount)
+                if (!change.pressed) {
+                    val speed = tracker.calculateVelocity().y
+                    val commit = event.type == PointerEventType.Release &&
+                        (amount > .34f || (amount > .09f && speed < -720.dp.toPx()))
+                    lift.finish(-speed / distance)
+                    if (commit) onOpen()
+                    break
+                }
+            }
+        } finally {
+            if (started) lift.finish()
+        }
     }
 }
 

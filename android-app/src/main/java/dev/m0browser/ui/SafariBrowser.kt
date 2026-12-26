@@ -3,6 +3,7 @@ package dev.m0browser.ui
 import android.view.View
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.animateFloat
@@ -78,13 +79,23 @@ internal fun SafariBrowser(
     val start = !restore && url.isBlank() && tab?.loading != true && state.pageError == null
     val sections = rememberSaveable(saver = StartSections.Saver) { StartSections() }
     val startLists = rememberSaveableStateHolder()
-    val section = sections[tab]
+    // A section tap can precede the first selected tab during cold start. Never
+    // restore an early tap into a web page, a private tab or another session.
+    var pendingSection by remember { mutableStateOf<StartSection?>(null) }
+    val section = if (start && !privateMode) pendingSection ?: sections[tab] else StartSection.Home
+    fun selectSection(next: StartSection) {
+        if (tab == null) pendingSection = next else sections.select(tab, next)
+    }
+    if (tab != null && pendingSection != null) SideEffect {
+        if (start && !privateMode) pendingSection?.let { sections.select(tab, it) }
+        pendingSection = null
+    }
     val inLibrary = start && section != StartSection.Home
     if (state.snapshot != null) LaunchedEffect(state.tabs) {
         sections.prune(state.tabs) { startLists.removeState(it) }
     }
     fun goBack() {
-        if (inLibrary) sections.select(tab, StartSection.Home) else model.back()
+        if (inLibrary) selectSection(StartSection.Home) else model.back()
     }
     val configuration = LocalConfiguration.current
     val wide = configuration.screenWidthDp >= 700 && configuration.screenWidthDp > configuration.screenHeightDp
@@ -112,12 +123,20 @@ internal fun SafariBrowser(
         motion.settle(state.showTabsPanel)
     }
     val viewport = remember { mutableStateOf(Rect.Zero) }
+    val addressTarget = remember { mutableStateOf(Rect.Zero) }
     val session = if (active) remember { OverviewSession(privateMode, viewport, motion) } else null
     val reservedHeight = remember { mutableIntStateOf(0) }
     val controlsHeight = remember { mutableIntStateOf(0) }
+    val imeInsets = WindowInsets.ime
+    val navigationInsets = WindowInsets.navigationBars
+    val density = LocalDensity.current
+    val keyboardOpen by remember(imeInsets, navigationInsets, density) { derivedStateOf {
+        imeInsets.getBottom(density) > navigationInsets.getBottom(density)
+    } }
     var footerRaised by remember(page, tab?.navSeq) { mutableStateOf(false) }
-    val collapse = rememberBarCollapse(page?.webView, url, !start && !restore && !wide, active || draft != null)
     val chrome = updateTransition(draft != null, label = "browser controls")
+    val webIme = !start && !restore && draft == null && !chrome.currentState && keyboardOpen
+    val collapse = rememberBarCollapse(page?.webView, url, !start && !restore && !wide, active || draft != null || webIme)
     val edit = chrome.animateFloat(transitionSpec = {
         tween(if (targetState) 255 else 225, easing = SafariMotion.edit)
     }, label = "address edit") { if (it) 1f else 0f }
@@ -136,6 +155,11 @@ internal fun SafariBrowser(
             else -> collapse.floatValue = 0f
         }
     }
+    val backOwner = checkNotNull(LocalOnBackPressedDispatcherOwner.current)
+    DisposableEffect(backOwner, motion) {
+        backOwner.onBackPressedDispatcher.addCallback(backOwner, motion.gestureBack)
+        onDispose { motion.gestureBack.remove() }
+    }
     val previewing = session?.privateGroup == true && state.showTabsPanel
     val wallpaper = rememberWallpaper(prefs.wallpaper, (start && !privateMode) ||
         (session != null && !session.privateGroup && state.tabs.any { it.mode == 0u && it.confirmedUrl.isEmpty() }))
@@ -145,6 +169,9 @@ internal fun SafariBrowser(
         val canGesture = draft == null && !chrome.isRunning && !chrome.currentState &&
             state.panel == null && state.appLink == null && state.downloadOffer == null
         Box(Modifier.fillMaxSize().background(colors.background)
+            .liftToOverview(motion, addressTarget, canGesture && !state.showTabsPanel && (atRest || motion.dragging)) {
+                model.toggleTabsPanel(true)
+            }
             .overviewPinch(motion, model, session, viewport, reservedHeight, canGesture, start || restore)) {
             // Never leave an outgoing private grid underneath a normal page (or vice versa).
             val sameGroup = session?.privateGroup == privateMode
@@ -172,7 +199,7 @@ internal fun SafariBrowser(
                         // Chrome floats above the entire viewport, including the system gesture inset.
                         Box(Modifier.matchParentSize().onGloballyPositioned {
                             viewport.value = Rect(it.positionInRoot(), it.size.toSize())
-                        }.footerGesture(page?.webView, !start && !restore && canGesture && !active, footerRaised) {
+                        }.footerGesture(page?.webView, !start && !restore && canGesture && !active && !webIme, footerRaised) {
                             footerRaised = it
                         }) {
                             val flight = if (session == null) Modifier else Modifier
@@ -180,12 +207,10 @@ internal fun SafariBrowser(
                             Box(Modifier.fillMaxSize().then(flight).arrivingTab(tab?.tabId, active)
                                 .then(if (start && !privateMode) Modifier else Modifier.background(colors.background)),
                                 contentAlignment = Alignment.Center) {
-                                val webIme = !start && !restore && draft == null && !chrome.currentState &&
-                                    WindowInsets.ime.getBottom(LocalDensity.current) > WindowInsets.navigationBars.getBottom(LocalDensity.current)
                                 val document = key(page, tab?.navSeq) {
                                     Modifier.fillMaxSize().then(if (webIme) Modifier.imePadding() else Modifier)
-                                        .floatingPage((footerRaised && draft == null && !chrome.currentState) || webIme,
-                                            if (webIme || draft != null || chrome.currentState) controlsHeight else reservedHeight)
+                                        .floatingPage(footerRaised && draft == null && !chrome.currentState, webIme,
+                                            if (webIme || draft != null || chrome.currentState) controlsHeight else reservedHeight, progress)
                                 }
                                 AndroidView(factory = { webContainer }, modifier = document, update = {
                                     it.importantForAccessibility = if (active || draft != null) View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
@@ -206,7 +231,7 @@ internal fun SafariBrowser(
                                             sections.track(tab)
                                             startLists.removeState("initial")
                                         }
-                                        SafariStartPage(state, model, prefs, section, onSelect = { sections.select(tab, it) }) {
+                                        SafariStartPage(state, model, prefs, section, onSelect = ::selectSection) {
                                             model.showPanel(BrowserPanel.Start)
                                         }
                                     }
@@ -226,9 +251,7 @@ internal fun SafariBrowser(
                         }
                         Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().onSizeChanged { reservedHeight.intValue = it.height }
                             .navigationBarsPadding().imePadding().onSizeChanged { controlsHeight.intValue = it.height }
-                            .liftToOverview(motion, canGesture && !state.showTabsPanel && (atRest || motion.dragging)) {
-                                model.toggleTabsPanel(true)
-                            }.glassLayer {
+                            .glassLayer {
                                 val hide = SafariMotion.hideControls(progress.value)
                                 alpha = 1f - hide
                                 translationY = 16.dp.toPx() * hide
@@ -256,7 +279,10 @@ internal fun SafariBrowser(
                                 onNew = { model.openNewTab(privateMode) }, onTabs = { model.toggleTabsPanel(true) },
                                 onBack = ::goBack, canGoBack = inLibrary || state.canGoBack,
                                 start = start, compact = compact, onExpand = { collapse.floatValue = 0f },
-                                editProgress = edit, compactProgress = shrink, controlsReady = controlsReady)
+                                editProgress = edit, compactProgress = shrink, controlsReady = controlsReady,
+                                addressTarget = Modifier.onGloballyPositioned {
+                                    addressTarget.value = Rect(it.positionInRoot(), it.size.toSize())
+                                })
                         }
                     }
                 }
