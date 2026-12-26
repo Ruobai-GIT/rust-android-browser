@@ -100,7 +100,8 @@ internal fun SafariAddressBar(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Row(
-            Modifier.weight(1f).shadow(6.dp - 4.dp * compression, shape)
+            Modifier.weight(1f).shadow(3.5.dp - 2.dp * compression, shape,
+                ambientColor = Color(0xFF384459), spotColor = Color(0xFF384459))
                 .clip(shape).background(colors.surface.copy(alpha = .94f))
                 .border(.7.dp + .6.dp * editing, edge, shape)
                 .heightIn(min = height),

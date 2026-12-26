@@ -3,8 +3,14 @@ package dev.m0browser.ui
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.widget.Toast
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -30,6 +36,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -85,8 +92,18 @@ internal fun SafariToolbar(state: BrowserUiState, model: BrowserViewModel) {
                 .semantics { contentDescription = if (privateMode) "$count 个无痕标签页" else "$count 个标签页" }) {
                 Box(Modifier.pressFeedback(interaction, .84f), contentAlignment = Alignment.Center) {
                     Icon(SafariIcons.Tabs, null, Modifier.size(26.dp))
-                    Text(if (count > 99) "99+" else count.toString(), modifier = Modifier.padding(start = 5.dp, top = 5.dp),
-                        fontWeight = FontWeight.SemiBold, fontSize = if (count > 9) 9.sp else 11.sp, lineHeight = 12.sp)
+                    key(privateMode) {
+                        AnimatedContent(count, modifier = Modifier.padding(start = 5.dp, top = 5.dp),
+                            transitionSpec = {
+                                val sign = if (targetState > initialState) 1 else -1
+                                (slideInVertically(tween(190, easing = SafariMotion.settle)) { sign * it } +
+                                    fadeIn(tween(120))) togetherWith
+                                    (slideOutVertically(tween(130)) { -sign * it } + fadeOut(tween(90)))
+                            }, label = "tab count") { number ->
+                            Text(if (number > 99) "99+" else number.toString(), fontWeight = FontWeight.SemiBold,
+                                fontSize = if (number > 9) 9.sp else 11.sp, lineHeight = 12.sp)
+                        }
+                    }
                 }
             }
         }
@@ -144,7 +161,7 @@ internal fun PageMenu(state: BrowserUiState, model: BrowserViewModel, afterDismi
     val tab = state.selectedTab
     val url = tab?.confirmedUrl.orEmpty()
     val privateMode = tab?.mode == 1u
-    val view = model.selectedWebView()
+    val view = model.selectedView()?.webView
     val colors = MaterialTheme.colorScheme
     val bookmark = state.bookmarks.firstOrNull { it.url == url }
     Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp)) {

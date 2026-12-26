@@ -7,6 +7,7 @@ import android.os.Looper
 import android.view.PixelCopy
 import android.view.View
 import android.view.WindowManager
+import android.webkit.WebView
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
@@ -76,6 +77,7 @@ class SafariUiTest {
     }
 
     private fun click(tag: String) {
+        if (tag == "cancel_edit") rule.awaitAddressControl(tag)
         rule.onNodeWithTag(tag).assertIsEnabled().performClick()
         rule.waitForIdle()
     }
@@ -152,6 +154,7 @@ class SafariUiTest {
     @Test
     fun overviewMovesTheLivePageAndReturnsToTheSameWebView() {
         val url = TestPages.BASE + "p9710.html"
+        frame("00-start")
         visit(url)
         val view = M0TestSupport.runOnMainSyncReturn { requireNotNull(host.getViewInstance(tabId)?.webView) }
         // Distinct bands give the frame samples visible edges without loading any remote assets.
@@ -162,17 +165,31 @@ class SafariUiTest {
               '<div style="height:38vw;background:linear-gradient(150deg,#bedfd1 36%,#65afa4 36% 63%,#297482 63%)"></div>'+
               '<div style="padding:7vw;font-size:5vw">A morning by the sea</div>';
         """.trimIndent())
+        // JS completion precedes Chromium's visual commit. Do not sample the previous document.
+        val drawn = CountDownLatch(1)
+        M0TestSupport.runOnMainSync {
+            view.postVisualStateCallback(1L, object : WebView.VisualStateCallback() {
+                override fun onComplete(requestId: Long) { drawn.countDown() }
+            })
+        }
+        assertTrue(drawn.await(10, TimeUnit.SECONDS))
         frame("01-page")
         rule.mainClock.autoAdvance = false
         try {
             rule.onNodeWithTag("tabs_button").performSemanticsAction(SemanticsActions.OnClick)
-            rule.mainClock.advanceTimeBy(112)
+            rule.mainClock.advanceTimeBy(64)
+            frame("01b-lift")
+            rule.mainClock.advanceTimeBy(48)
             rule.waitForIdle()
             rule.onNodeWithTag("tab_overview").assertExists()
             if (ValueAnimator.areAnimatorsEnabled()) assertTrue(M0TestSupport.runOnMainSyncReturn { view.isShown })
             frame("02-shrink")
-            rule.mainClock.advanceTimeBy(80)
+            rule.mainClock.advanceTimeBy(32)
+            frame("02b-shrink")
+            rule.mainClock.advanceTimeBy(48)
             frame("03-handoff")
+            rule.mainClock.advanceTimeBy(48)
+            frame("03b-handoff")
         } finally { rule.mainClock.autoAdvance = true }
         rule.waitForIdle()
         assertFalse(M0TestSupport.runOnMainSyncReturn { view.isShown })
@@ -182,13 +199,27 @@ class SafariUiTest {
         rule.mainClock.autoAdvance = false
         try {
             rule.onNodeWithTag("tab_card_$tabId").performSemanticsAction(SemanticsActions.OnClick)
-            rule.mainClock.advanceTimeBy(112)
+            rule.mainClock.advanceTimeBy(64)
+            frame("04b-open")
+            rule.mainClock.advanceTimeBy(48)
             frame("05-expand")
+            rule.mainClock.advanceTimeBy(64)
+            frame("05b-expand")
         } finally { rule.mainClock.autoAdvance = true }
         awaitPage(url)
         rule.onNodeWithTag("tab_overview").assertDoesNotExist()
         assertTrue(M0TestSupport.runOnMainSyncReturn { host.getViewInstance(tabId)?.webView === view })
         frame("06-return")
+        click("address_bar")
+        rule.awaitAddressControl("address_go")
+        frame("07-edit")
+        click("cancel_edit")
+        M0TestSupport.evalJsBlocking(host, tabId, "document.body.style.height='6000px'; window.scrollTo(0, 300)")
+        rule.waitUntil(10_000L) { rule.onAllNodesWithTag("tabs_button").fetchSemanticsNodes().isEmpty() }
+        frame("08-compact")
+        click("address_bar")
+        rule.onNodeWithTag("tabs_button").assertIsDisplayed()
+        rule.onNodeWithTag("address_go").assertDoesNotExist()
     }
 
     @Test
@@ -212,6 +243,41 @@ class SafariUiTest {
     }
 
     @Test
+    fun closingDuringRotationAndReversingOverviewPreserveTheSurvivor() {
+        val url = TestPages.BASE + "p9712.html"
+        visit(url)
+        click("tabs_button")
+        click("overview_add")
+        val other = requireNotNull(host.currentSnapshot().selectedTabId)
+        click("tabs_button")
+        val survivors = host.currentSnapshot().tabs.map { it.tabId } - other
+        rule.mainClock.autoAdvance = false
+        try {
+            rule.onNodeWithTag("close_tab_$other").performSemanticsAction(SemanticsActions.OnClick)
+            rule.mainClock.advanceTimeBy(48)
+            if (ValueAnimator.areAnimatorsEnabled()) assertTrue(host.currentSnapshot().tabs.any { it.tabId == other })
+            rule.activityRule.scenario.recreate()
+        } finally { rule.mainClock.autoAdvance = true }
+        M0TestSupport.waitUntil("new host attached after closing a card") {
+            rule.activity.isRealBridgeReadyForTest() && host.currentSnapshot().selectedTabId == tabId
+        }
+        assertEquals(survivors, host.currentSnapshot().tabs.map { it.tabId })
+        click("tabs_done")
+        awaitPage(url)
+        rule.mainClock.autoAdvance = false
+        try {
+            rule.onNodeWithTag("tabs_button").performSemanticsAction(SemanticsActions.OnClick)
+            rule.mainClock.advanceTimeBy(96)
+            rule.waitForIdle()
+            M0TestSupport.runOnMainSync { rule.activity.onBackPressedDispatcher.onBackPressed() }
+        } finally { rule.mainClock.autoAdvance = true }
+        rule.waitForIdle()
+        rule.onNodeWithTag("tab_overview").assertDoesNotExist()
+        rule.onNodeWithTag("tabs_button").assertIsDisplayed()
+        awaitPage(url)
+    }
+
+    @Test
     fun cancellingEditRestoresTheFullUrlAndKeepsOneFocusedEditor() {
         val url = TestPages.BASE + "p9711.html?draft=first"
         visit(url)
@@ -225,6 +291,10 @@ class SafariUiTest {
         rule.onAllNodesWithTag("address_bar", useUnmergedTree = true).assertCountEquals(1)
         rule.onNodeWithTag("address_bar").assertIsFocused().assertTextEquals(url)
         click("cancel_edit")
+        frame("09-cancel")
+        rule.onNodeWithTag("cancel_edit").assertDoesNotExist()
+        rule.onNodeWithTag("address_go").assertDoesNotExist()
+        rule.onNodeWithTag("tabs_button").assertIsDisplayed()
         awaitPage(url)
     }
 

@@ -1,12 +1,16 @@
 package dev.m0browser.test
 
+import android.os.SystemClock
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.junit4.ComposeTestRule
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
@@ -26,6 +30,22 @@ import java.net.ServerSocket
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+
+// Android drives the IME insets separately from Compose's test clock. Inject a real tap only
+// once the target has stopped moving. A permanently missing or moving target fails the test.
+internal fun ComposeTestRule.awaitAddressControl(tag: String) {
+    var previous = Rect.Zero
+    var since = SystemClock.uptimeMillis()
+    waitUntil(5_000L) {
+        val bounds = onAllNodesWithTag(tag).fetchSemanticsNodes().singleOrNull()?.boundsInRoot ?: Rect.Zero
+        if (bounds != previous) {
+            previous = bounds
+            since = SystemClock.uptimeMillis()
+        }
+        !bounds.isEmpty && SystemClock.uptimeMillis() - since >= 180L
+    }
+    onNodeWithTag(tag).assertIsDisplayed()
+}
 
 /**
  * End-to-end address bar UI verification (regression for "网址输不了"):
@@ -89,8 +109,10 @@ class AddressBarInputUiTest {
         rule.onNodeWithTag("address_bar").assertTextEquals("安卓浏览器")
         // Real touch injection (down + up through Android view hierarchy): touch-down moves focus to the
         // button and hides IME, touch-up triggers onClick. Guards against losing typed text on touch-down focus loss.
+        rule.awaitAddressControl("address_go")
         rule.onNodeWithTag("address_go").performTouchInput { click() }
         rule.waitForIdle()
+        rule.onNodeWithTag("address_go").assertDoesNotExist()
 
         M0TestSupport.waitUntil("Chinese search query triggers navigation (Bing search URL)", timeoutMs = 25_000L) {
             M0TestSupport.runOnMainSyncReturn {
@@ -179,6 +201,7 @@ class AddressBarInputUiTest {
 
             // Before the HTTP response commits, the old HTTPS URL must not be shared or bookmarked.
             assertTrue("server received HTTP navigation", requestReceived.await(15, TimeUnit.SECONDS))
+            rule.onNodeWithTag("navigation_progress").assertIsDisplayed()
             rule.onNodeWithTag("connection_https_secure", useUnmergedTree = true).assertDoesNotExist()
             rule.onNodeWithTag("share").assertIsNotEnabled()
             rule.onNodeWithTag("page_menu").performClick()
@@ -204,6 +227,7 @@ class AddressBarInputUiTest {
                 host.currentSnapshot().tabs.any { it.tabId == id && it.confirmedUrl == httpUrl && !it.loading }
             }
             rule.onNodeWithTag("connection_http_warning", useUnmergedTree = true).assertIsDisplayed()
+            rule.onNodeWithTag("navigation_progress").assertDoesNotExist()
             rule.onNodeWithTag("share").assertIsEnabled()
             M0TestSupport.waitUntil("HTTP insecure warning shown in status bar", timeoutMs = 10_000L) {
                 M0TestSupport.runOnMainSyncReturn {

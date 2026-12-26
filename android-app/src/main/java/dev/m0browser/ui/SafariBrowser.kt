@@ -6,6 +6,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.updateTransition
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -15,6 +16,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -25,7 +27,11 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -37,12 +43,14 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import dev.m0browser.BrowserUiState
 import dev.m0browser.BrowserViewModel
 import dev.m0browser.browser.NavigationSecurityPolicy
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
 private enum class Sheet { Page, Start, Library }
@@ -75,16 +83,17 @@ internal fun SafariBrowser(
     val focus = LocalFocusManager.current
     val ime = LocalSoftwareKeyboardController.current
     fun endEdit() {
-        draft = null
         focus.clearFocus()
         ime?.hide()
+        draft = null
     }
     fun dismissSheet() {
         sheet = null
         if (state.showLibraryPanel) model.toggleLibraryPanel(false)
     }
     var collapsed by remember(tab?.tabId, url) { mutableStateOf(false) }
-    val view = model.selectedWebView()
+    val page = model.selectedView()
+    val view = page?.webView
     val threshold = with(LocalDensity.current) { 36.dp.roundToPx() }
     DisposableEffect(view, threshold, url, start, state.showTabsPanel, wide) {
         if (!start && !state.showTabsPanel && !wide) {
@@ -117,6 +126,7 @@ internal fun SafariBrowser(
     val parked by remember { derivedStateOf { progress.value == 1f } }
     val active = state.showTabsPanel || overview.currentState || overview.isRunning
     val session = if (active) remember { OverviewSession(privateMode) } else null
+    val viewportHeight = remember { mutableIntStateOf(0) }
     val chrome = updateTransition(when {
         draft != null -> Chrome.Editing
         compact -> Chrome.Compact
@@ -141,13 +151,14 @@ internal fun SafariBrowser(
             val hidden = parked || (state.showTabsPanel && !sameGroup)
             val surface = if (session == null) Modifier else Modifier
                 .zIndex(if (hidden) -1f else 0f).blockWhen(true)
-                .pageToTile(session, tab?.tabId, progress, WindowInsets.safeDrawing.getTop(LocalDensity.current))
+                .pageToTile(session, tab?.tabId, progress, WindowInsets.safeDrawing.getTop(LocalDensity.current), viewportHeight)
             Box(Modifier.fillMaxSize().then(surface)) {
                 if (start && !privateMode) StartBackground(prefs.wallpaper, wallpaper, Modifier.fillMaxSize())
                 Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(
                     WindowInsetsSides.Horizontal + WindowInsetsSides.Top))) {
                     if (wide) WideTabStrip(state, model)
-                    Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    Box(Modifier.weight(1f).fillMaxWidth().onSizeChanged { viewportHeight.intValue = it.height }
+                        .arrivingTab(tab?.tabId, active), contentAlignment = Alignment.Center) {
                         AndroidView(factory = { webContainer }, modifier = Modifier.fillMaxSize(), update = {
                             it.importantForAccessibility = if (active || draft != null) View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
                                 else View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
@@ -164,8 +175,10 @@ internal fun SafariBrowser(
                             start -> SafariStartPage(state, model, prefs) { sheet = Sheet.Start }
                         }
                         PageFeedback(state, Modifier.align(Alignment.BottomCenter))
-                        if (tab?.loading == true && !hidden) LinearProgressIndicator(
-                            modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(2.dp))
+                        if (page != null && !hidden) key(page, tab?.navSeq) {
+                            NavigationProgress(page.loadProgress, tab?.loading == true, state.pageError != null,
+                                Modifier.align(Alignment.BottomCenter))
+                        }
                         if (draft != null || chrome.currentState == Chrome.Editing) {
                             Box(Modifier.fillMaxSize().graphicsLayer { alpha = edit.value }
                                 .background(colors.background.copy(.60f))
@@ -174,11 +187,12 @@ internal fun SafariBrowser(
                     }
                     val glass = colors.surfaceContainer.copy(if (start && !privateMode) .64f else .96f)
                     Column(Modifier.fillMaxWidth().graphicsLayer {
-                        alpha = (1f - progress.value * 2.5f).coerceIn(0f, 1f)
-                        translationY = 42.dp.toPx() * progress.value
+                        alpha = (1f - progress.value * 4.5f).coerceIn(0f, 1f)
+                        translationY = 64.dp.toPx() * progress.value
                     }.background(Brush.verticalGradient(listOf(glass, colors.surfaceContainer.copy(.94f))))
                         .navigationBarsPadding().imePadding().padding(top = 3.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                        SafariAddressBar(state, draft, onDraft = { if (it == null) endEdit() else draft = it },
+                        // A finishing IME can send one last composing update after Cancel or Go.
+                        SafariAddressBar(state, draft, onDraft = { if (it == null) endEdit() else if (draft != null) draft = it },
                             onSubmit = { text ->
                                 val result = model.submitInput(text)
                                 if (result != "noop" && result != "error" && !result.startsWith("reject")) endEdit()
@@ -245,6 +259,25 @@ private fun BrowserSheet(
                 if (page == Sheet.Page) PageMenu(state, model, ::finish, editStart)
                 else StartSettings(prefs) { finish() }
             }
+        }
+    }
+}
+
+@Composable
+private fun NavigationProgress(percent: StateFlow<Int>, loading: Boolean, failed: Boolean, modifier: Modifier) {
+    val tint = MaterialTheme.colorScheme.primary
+    AnimatedVisibility(visible = loading && !failed, modifier = modifier,
+        enter = fadeIn(tween(85)), exit = fadeOut(tween(125, delayMillis = if (failed) 0 else 95))) {
+        val actual by percent.collectAsState()
+        val length = animateFloatAsState(when {
+            failed -> actual / 100f
+            !loading -> 1f
+            else -> (actual / 100f).coerceIn(.04f, .96f)
+        }, tween(if (loading) 180 else 95, easing = SafariMotion.settle), label = "page load")
+        Canvas(Modifier.fillMaxWidth().height(2.dp).testTag("navigation_progress")) {
+            val width = size.width * length.value
+            val left = if (layoutDirection == LayoutDirection.Ltr) 0f else size.width - width
+            drawRoundRect(tint, Offset(left, 0f), Size(width, size.height), CornerRadius(size.height / 2f))
         }
     }
 }

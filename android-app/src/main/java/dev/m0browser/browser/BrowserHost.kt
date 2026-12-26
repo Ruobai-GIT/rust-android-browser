@@ -32,6 +32,8 @@ import dev.m0browser.browser.core.BrowserBridge
 import dev.m0browser.browser.core.BrowserSnapshotDto
 import dev.m0browser.browser.core.TabInfoDto
 import dev.m0browser.browser.core.ViewBindingDto
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import java.lang.ref.WeakReference
 import java.util.LinkedHashMap
 
@@ -51,7 +53,7 @@ class BrowserHost(
         val tabId: String,
         val mode: Int,
         val viewId: Long,
-        var binding: ViewBindingDto,
+        binding: ViewBindingDto,
         val webView: WebView,
         var profileName: String? = null,
         var sessionId: String? = null,
@@ -68,7 +70,17 @@ class BrowserHost(
         val callbackTracker: NavigationCallbackTracker = NavigationCallbackTracker(),
         var sslErrorPending: Boolean = false,
         var pageStatus: String? = null,
-    )
+    ) {
+        // Keep high-frequency visual progress out of browser snapshots and security decisions.
+        private val progress = MutableStateFlow(0)
+        var binding: ViewBindingDto = binding
+            set(value) {
+                if (field.navSeq != value.navSeq) progress.value = 0
+                field = value
+            }
+        val loadProgress: StateFlow<Int> get() = progress
+        internal fun reportProgress(percent: Int) { progress.value = percent.coerceIn(0, 100) }
+    }
 
     interface Listener {
         fun onStateChanged(snapshot: BrowserSnapshotDto, statusMessage: String?)
@@ -828,6 +840,11 @@ class BrowserHost(
     }
 
     private inner class M0WebChromeClient(private val expectedTabId: String) : WebChromeClient() {
+        override fun onProgressChanged(view: WebView, newProgress: Int) {
+            val inst = viewInstanceByWebView[view] ?: return
+            if (!inst.destroyed && inst.tabId == expectedTabId) inst.reportProgress(newProgress)
+        }
+
         override fun onReceivedTitle(view: WebView, title: String?) {
             val inst = viewInstanceByWebView[view] ?: return
             if (inst.destroyed || title.isNullOrBlank()) return

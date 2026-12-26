@@ -42,6 +42,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import dev.m0browser.BrowserUiState
 import dev.m0browser.BrowserViewModel
 import dev.m0browser.browser.core.TabInfoDto
@@ -49,6 +51,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+
+private fun OverviewSession.finishClose(model: BrowserViewModel, id: String? = closingId) {
+    if (id == null || closingId != id) return
+    closingId = null
+    model.closeTab(id)
+}
 
 @Composable
 internal fun SafariTabOverview(
@@ -62,6 +70,8 @@ internal fun SafariTabOverview(
 ) {
     val privateGroup = session.privateGroup
     val scope = rememberCoroutineScope()
+    // Rotation can dispose the grid (and cancel its frame clock) during a confirmed close.
+    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { session.finishClose(model) }
     val canAct = { state.showTabsPanel && session.closingId == null }
     val tabs = state.tabs.filter { it.mode == if (privateGroup) 1u else 0u }
         .filterNot { session.adding && it.isSelected }
@@ -228,9 +238,12 @@ private fun TabCard(
                     swipe.removed = t
                     swipe.x = start + distance * t
                 }
-                model.closeTab(tab.tabId)
             } finally {
-                session.closingId = null
+                session.finishClose(model, tab.tabId)
+                if (model.uiState.value.tabs.any { it.tabId == tab.tabId }) {
+                    swipe.x = 0f
+                    swipe.removed = 0f
+                }
             }
         }
     }
@@ -262,8 +275,8 @@ private fun TabCard(
             scaleY = scale
             translationX = swipe.x
             alpha = (1f - amount * .78f) * (1f - swipe.removed)
-        }.pressFeedback(press, .972f).shadow(5.dp, shape).clip(shape)
-            .background(colors.surface).then(if (tab.isSelected) Modifier.border(3.dp, colors.primary, shape) else Modifier)
+        }.pressFeedback(press, .972f).shadow(3.dp, shape).clip(shape)
+            .background(colors.surface).then(if (tab.isSelected) Modifier.border(2.dp, colors.primary, shape) else Modifier)
             .padding(4.dp)) {
             Row(Modifier.fillMaxWidth().padding(start = 9.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (url.isNotBlank()) SiteIcon(url, 20.dp)

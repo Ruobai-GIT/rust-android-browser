@@ -1,5 +1,6 @@
 package dev.m0browser.ui
 
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -8,6 +9,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.IntState
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
@@ -64,6 +68,26 @@ internal fun Modifier.blockWhen(inactive: Boolean): Modifier = if (!inactive) th
         }
     }
 
+/** Direct tab changes have no grid anchor. Never keep a second page or animate the first launch. */
+@Composable
+internal fun Modifier.arrivingTab(id: String?, inOverview: Boolean): Modifier {
+    var previous by remember { mutableStateOf<String?>(null) }
+    val arrival = remember(id) {
+        Animatable(if (previous != null && id != null && !inOverview) 0f else 1f)
+    }
+    SideEffect { previous = id }
+    LaunchedEffect(arrival) {
+        if (arrival.value < 1f) arrival.animateTo(1f, tween(225, easing = SafariMotion.settle))
+    }
+    return graphicsLayer {
+        val distance = 1f - arrival.value
+        translationY = 15.dp.toPx() * distance
+        scaleX = 1f - .019f * distance
+        scaleY = scaleX
+        alpha = 1f - .42f * distance
+    }
+}
+
 /** Only UI state and geometry live here. No retained page, bitmap, or cross-group screenshot. */
 @Stable
 internal class OverviewSession(privateMode: Boolean) {
@@ -85,11 +109,18 @@ internal fun Modifier.pageToTile(
     tabId: String?,
     progress: State<Float>,
     topInset: Int,
+    viewportHeight: IntState,
 ): Modifier = graphicsLayer {
     val t = progress.value.coerceIn(0f, 1f)
+    // While the grid scrolls, its changing rectangles need not invalidate an invisible page.
+    if (t == 1f) {
+        alpha = 0f
+        return@graphicsLayer
+    }
     val tile = tabId?.let { session.tiles[it] }
+    val body = viewportHeight.intValue.toFloat()
     if (session.adding || tile == null || tile.width <= 0f || size.width <= 0f ||
-        tile.height > (size.height - topInset) * tile.width / size.width ||
+        tile.height > body * tile.width / size.width ||
         tile.bottom <= 0f || tile.top >= size.height) {
         // New tabs and off-screen cards have no visible source rectangle.
         val scale = 1f - .055f * t
@@ -105,11 +136,16 @@ internal fun Modifier.pageToTile(
         scaleX = scale
         scaleY = scale
         translationX = tile.left * t
-        val top = topInset * t
-        translationY = tile.top * t - top * scale
-        val height = (size.height + (tile.height - size.height) * t) / scale
+        // Trim system padding and browser controls as they fade. The clip must touch the
+        // actual document edges early, otherwise the page stays square during most of its flight.
+        val trim = (t * 4.5f).coerceAtMost(1f)
+        val top = topInset * trim
+        translationY = tile.top * t + topInset * (1f - t) - topInset * scale
+        val height = (body + (tile.height - body) * t) / scale + (size.height - body - top) * (1f - trim)
+        val radius = 13.dp.toPx() * (1f - (1f - t) * (1f - t) * (1f - t))
         clip = true
-        shape = PageClip(top, height.coerceIn(0f, size.height - top), 13.dp.toPx() * t / scale)
+        shape = PageClip(top, height.coerceIn(0f, (size.height - top).coerceAtLeast(0f)), radius / scale)
+        shadowElevation = 8.dp.toPx() * trim * (1f - t)
         // Hand off to the small cached preview only near the end of the movement.
         alpha = ((1f - t) / .12f).coerceIn(0f, 1f)
     }

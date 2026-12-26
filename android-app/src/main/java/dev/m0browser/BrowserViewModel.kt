@@ -1,7 +1,6 @@
 package dev.m0browser
 
 import android.app.Application
-import android.webkit.WebView
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.m0browser.browser.BrowserHost
@@ -64,7 +63,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     internal val previews = TabPreviews()
 
     // The UI already has a snapshot. Avoid another Rust round trip on each recomposition.
-    fun selectedWebView(): WebView? = uiState.value.snapshot?.selectedTabId?.let { host?.getViewInstance(it)?.webView }
+    internal fun selectedView(): BrowserHost.ViewInstance? = uiState.value.snapshot?.selectedTabId?.let { host?.getViewInstance(it) }
 
     private fun capturePreview() {
         val tab = uiState.value.selectedTab ?: return
@@ -214,7 +213,14 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun closeTab(tabId: String) {
-        host?.closeTab(tabId)
+        val current = host ?: return
+        try {
+            current.closeTab(tabId)
+        } catch (_: BridgeException) {
+            // The delete and the selection of a neighbour are distinct storage operations.
+            // Reconcile once with the core instead of replaying a close on lifecycle changes.
+            hostListener.onStateChanged(current.currentSnapshot(), "未能保存标签页更改")
+        }
     }
 
     fun closeAllPrivateTabs() {
