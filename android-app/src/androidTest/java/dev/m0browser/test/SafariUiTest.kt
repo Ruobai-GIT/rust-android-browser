@@ -21,10 +21,13 @@ import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.click as tap
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performSemanticsAction
@@ -130,7 +133,7 @@ class SafariUiTest {
     private val reports get() = File(M0TestSupport.context().getExternalFilesDir(null), "m0-reports").apply { mkdirs() }
 
     // Only enabled on a fresh GitHub emulator. Capture this app window, never the display or a private tab.
-    private fun frame(name: String) {
+    private fun frame(name: String, inspect: (Bitmap) -> Unit = {}) {
         if (!captureMotion) return
         rule.waitForIdle()
         val window = rule.activity.window
@@ -152,6 +155,7 @@ class SafariUiTest {
             assertTrue(ready.await(8, TimeUnit.SECONDS))
             assertEquals(PixelCopy.SUCCESS, status)
             File(reports, "motion-$name.png").outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+            inspect(bitmap)
         } finally {
             bitmap.recycle()
         }
@@ -195,6 +199,17 @@ class SafariUiTest {
         }
     }
 
+    // JS completion precedes Chromium's visual commit. Do not sample the previous document.
+    private fun awaitDraw(view: WebView) {
+        val drawn = CountDownLatch(1)
+        M0TestSupport.runOnMainSync {
+            view.postVisualStateCallback(1L, object : WebView.VisualStateCallback() {
+                override fun onComplete(requestId: Long) { drawn.countDown() }
+            })
+        }
+        assertTrue(drawn.await(10, TimeUnit.SECONDS))
+    }
+
     @Test
     fun overviewMovesTheLivePageAndReturnsToTheSameWebView() {
         val url = TestPages.BASE + "p9710.html"
@@ -209,14 +224,7 @@ class SafariUiTest {
               '<div style="height:38vw;background:linear-gradient(150deg,#bedfd1 36%,#65afa4 36% 63%,#297482 63%)"></div>'+
               '<div style="padding:7vw;font-size:5vw">A morning by the sea</div>';
         """.trimIndent())
-        // JS completion precedes Chromium's visual commit. Do not sample the previous document.
-        val drawn = CountDownLatch(1)
-        M0TestSupport.runOnMainSync {
-            view.postVisualStateCallback(1L, object : WebView.VisualStateCallback() {
-                override fun onComplete(requestId: Long) { drawn.countDown() }
-            })
-        }
-        assertTrue(drawn.await(10, TimeUnit.SECONDS))
+        awaitDraw(view)
         frame("01-page")
         rule.mainClock.autoAdvance = false
         try {
@@ -254,6 +262,79 @@ class SafariUiTest {
     }
 
     @Test
+    fun partiallyVisibleCardUnfoldsWithoutCoveringTheHeader() {
+        val url = TestPages.BASE + "p9714.html"
+        M0TestSupport.runOnMainSync {
+            repeat(8) { host.openTab(0, selectNew = false) }
+            host.submitAddressInput(tabId, url, "duckduckgo")
+        }
+        awaitPage(url)
+        val view = M0TestSupport.runOnMainSyncReturn { requireNotNull(host.getViewInstance(tabId)?.webView) }
+        M0TestSupport.evalJsBlocking(host, tabId, "document.body.style.background='#087862'")
+        awaitDraw(view)
+        click("tabs_button")
+        val grid = rule.onNodeWithTag("tab_grid")
+        val card = rule.onNodeWithTag("tab_card_$tabId")
+        val top = grid.fetchSemanticsNode().boundsInRoot.top
+        val full = card.fetchSemanticsNode().boundsInRoot
+        grid.performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, full.center.y - top) }
+        rule.waitForIdle()
+        val slice = card.fetchSemanticsNode().boundsInRoot
+        assertTrue("expected half a card: $full -> $slice", slice.height / full.height in 0.4f..0.6f)
+        frame("10-partial-grid")
+        rule.mainClock.autoAdvance = false
+        try {
+            card.performSemanticsAction(SemanticsActions.OnClick)
+            rule.mainClock.advanceTimeBy(64)
+            if (ValueAnimator.areAnimatorsEnabled()) frame("11-partial-open") { bitmap ->
+                val x = slice.center.x.toInt()
+                fun pageAt(y: Float): Boolean {
+                    val rgb = bitmap.getPixel(x, y.toInt())
+                    return android.graphics.Color.red(rgb) in 5..11 && android.graphics.Color.green(rgb) in 117..123 &&
+                        android.graphics.Color.blue(rgb) in 95..101
+                }
+                assertTrue("page missing within the card", pageAt(slice.center.y))
+                assertFalse("page over the header", pageAt(top - full.height * .12f))
+            }
+        } finally { rule.mainClock.autoAdvance = true }
+        awaitPage(url)
+        assertTrue(M0TestSupport.runOnMainSyncReturn { host.getViewInstance(tabId)?.webView === view })
+    }
+
+    @Test
+    fun openingOverviewInterruptsNewTabAndSwitchingGroupsBlocksHiddenCards() {
+        rule.mainClock.autoAdvance = false
+        try {
+            rule.onNodeWithContentDescription("新建标签页").performSemanticsAction(SemanticsActions.OnClick)
+            rule.mainClock.advanceTimeBy(64)
+            assertNotEquals(tabId, host.currentSnapshot().selectedTabId)
+            rule.onNodeWithTag("tabs_button").performSemanticsAction(SemanticsActions.OnClick)
+            rule.mainClock.advanceTimeBy(112)
+            if (ValueAnimator.areAnimatorsEnabled()) frame("12-new-overview")
+        } finally { rule.mainClock.autoAdvance = true }
+        rule.waitForIdle()
+        val current = requireNotNull(host.currentSnapshot().selectedTabId)
+        val centerBeforeSwitch = rule.onNodeWithTag("tab_card_$current").assertIsDisplayed()
+            .fetchSemanticsNode().boundsInRoot.center
+        rule.onNodeWithText("无痕").performClick()
+        rule.waitForIdle()
+        rule.mainClock.autoAdvance = false
+        try {
+            rule.onNodeWithText("普通 (", substring = true).performSemanticsAction(SemanticsActions.OnClick)
+            rule.mainClock.advanceTimeBy(64)
+            if (ValueAnimator.areAnimatorsEnabled()) {
+                rule.onNodeWithTag("tab_card_$current").assertDoesNotExist()
+                rule.onRoot().performTouchInput { tap(centerBeforeSwitch) }
+            }
+        } finally { rule.mainClock.autoAdvance = true }
+        rule.waitForIdle()
+        rule.onNodeWithTag("tab_overview").assertIsDisplayed()
+        click("tab_card_$current")
+        assertEquals(current, host.currentSnapshot().selectedTabId)
+        rule.onNodeWithTag("start_page").assertIsDisplayed()
+    }
+
+    @Test
     fun shortDragReboundsAndCloseButtonRemovesOnlyItsOwnCard() {
         click("tabs_button")
         click("overview_add")
@@ -261,14 +342,31 @@ class SafariUiTest {
         click("tabs_button")
         val before = host.currentSnapshot().tabs.map { it.tabId }
         val card = rule.onNodeWithTag("tab_card_$other")
-        card.performTouchInput {
-            swipe(center, center - Offset(width * .24f, 0f), durationMillis = 420L)
-        }
+        rule.mainClock.autoAdvance = false
+        try {
+            card.performTouchInput {
+                swipe(center, center - Offset(width * .24f, 0f), durationMillis = 420L)
+            }
+            if (ValueAnimator.areAnimatorsEnabled()) {
+                rule.mainClock.advanceTimeByFrame()
+                frame("13-swipe-release")
+                rule.mainClock.advanceTimeBy(80)
+                frame("14-swipe-rebound")
+            }
+        } finally { rule.mainClock.autoAdvance = true }
         rule.waitForIdle()
         card.assertIsDisplayed()
         assertEquals(before, host.currentSnapshot().tabs.map { it.tabId })
-        click("close_tab_$other")
+        frame("15-swipe-rest")
+        rule.mainClock.autoAdvance = false
+        try {
+            rule.onNodeWithTag("close_tab_$other").performSemanticsAction(SemanticsActions.OnClick)
+            rule.mainClock.advanceTimeBy(64)
+            if (ValueAnimator.areAnimatorsEnabled()) frame("16-card-close")
+        } finally { rule.mainClock.autoAdvance = true }
+        rule.waitForIdle()
         assertEquals(before - other, host.currentSnapshot().tabs.map { it.tabId })
+        frame("17-card-gone")
         click("tabs_done")
         assertEquals(tabId, host.currentSnapshot().selectedTabId)
     }

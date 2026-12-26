@@ -43,6 +43,11 @@ internal object SafariMotion {
     val travel = CubicBezierEasing(.32f, .04f, .16f, 1f)
     const val chromeMs = 220
     const val overviewMs = 315
+
+    // A single handoff point keeps the two bottom bars from appearing on top of each other.
+    private const val handoff = .23f
+    fun hideControls(t: Float) = (t / handoff).coerceIn(0f, 1f)
+    fun showOverview(t: Float) = ((t - handoff) / (1f - handoff)).coerceIn(0f, 1f)
 }
 
 /** The visual moves inside the clickable area, so a press never shrinks the hit target. */
@@ -86,8 +91,9 @@ internal fun Modifier.stableWebViewport(controlsHeight: IntState, resizing: Bool
 @Composable
 internal fun Modifier.arrivingTab(id: String?, inOverview: Boolean): Modifier {
     var previous by remember { mutableStateOf<String?>(null) }
-    val arrival = remember(id) {
-        Animatable(if (previous != null && id != null && !inOverview) 0f else 1f)
+    // Entering the grid takes ownership of the layer, even during a direct tab change.
+    val arrival = remember(id, inOverview) {
+        Animatable(if (previous != null && previous != id && id != null && !inOverview) 0f else 1f)
     }
     SideEffect { previous = id }
     LaunchedEffect(arrival) {
@@ -108,6 +114,7 @@ internal class OverviewSession(privateMode: Boolean) {
     var privateGroup by mutableStateOf(privateMode)
     var adding by mutableStateOf(false)
     var closingId by mutableStateOf<String?>(null)
+    var gridBounds by mutableStateOf(Rect.Zero)
     val tiles = mutableStateMapOf<String, Rect>()
 }
 
@@ -134,9 +141,9 @@ internal fun Modifier.pageToTile(
     }
     val tile = tabId?.let { session.tiles[it] }
     val body = viewport.value
-    if (session.adding || tile == null || tile.isEmpty || body.isEmpty ||
-        tile.height > body.height * tile.width / body.width ||
-        tile.bottom <= 0f || tile.top >= body.bottom) {
+    val visible = tile?.intersect(session.gridBounds) ?: Rect.Zero
+    if (session.adding || tile == null || visible.isEmpty || body.isEmpty ||
+        tile.height > body.height * tile.width / body.width) {
         // New tabs and off-screen cards have no visible source rectangle.
         scaleX = 1f - .055f * t
         scaleY = scaleX
@@ -151,14 +158,17 @@ internal fun Modifier.pageToTile(
         scaleY = scale
         translationX = (tile.left - body.left) * t
         translationY = (tile.top - body.top) * t
-        val height = (body.height + (tile.height - body.height) * t) / scale
-        val trim = (t * 4.5f).coerceAtMost(1f)
+        // Keep the document anchored to its full preview. Reveal only the visible slice of a
+        // scrolled card so that the page never pops over the grid's header or bottom controls.
+        val top = ((visible.top - tile.top) * t / scale).coerceAtMost(size.height)
+        val bottom = (body.height + (visible.bottom - tile.top - body.height) * t) / scale
+        val trim = SafariMotion.hideControls(t)
         val bounds = if (wallpaper) {
             translationX += body.left * (1f - scale)
             translationY += body.top * (1f - scale)
-            Rect(body.left * trim, body.top * trim, size.width + (body.right - size.width) * trim,
-                body.top + height + (size.height - body.bottom) * (1f - trim))
-        } else Rect(0f, 0f, size.width, height.coerceIn(0f, size.height))
+            Rect(body.left * trim, body.top * trim + top, size.width + (body.right - size.width) * trim,
+                body.top + bottom + (size.height - body.bottom) * (1f - trim))
+        } else Rect(0f, top, size.width, bottom.coerceIn(top, size.height))
         val radius = 13.dp.toPx() * (1f - (1f - t) * (1f - t) * (1f - t))
         clip = true
         shape = PageClip(bounds, radius / scale)

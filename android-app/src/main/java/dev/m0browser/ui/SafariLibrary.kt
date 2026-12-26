@@ -3,6 +3,7 @@ package dev.m0browser.ui
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.updateTransition
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
@@ -11,6 +12,7 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -43,12 +45,16 @@ internal fun SafariLibrary(state: BrowserUiState, model: BrowserViewModel,
             }
             TextButton(onClick = onDismiss) { Text("完成", fontSize = 17.sp, fontWeight = FontWeight.SemiBold) }
         }
-        AnimatedContent(bookmarks, modifier = Modifier.weight(1f).fillMaxWidth(), transitionSpec = {
+        val savedScroll = rememberLazyListState()
+        val historyScroll = rememberLazyListState()
+        val section = updateTransition(bookmarks, label = "library section")
+        val moving = section.isRunning || section.currentState != section.targetState
+        section.AnimatedContent(modifier = Modifier.weight(1f).fillMaxWidth().blockWhen(moving), transitionSpec = {
             val side = if (targetState) -1 else 1
             (fadeIn(tween(135, delayMillis = 55)) + slideInHorizontally(
                 tween(SafariMotion.chromeMs, easing = SafariMotion.settle)) { side * it / 10 }) togetherWith
                 (fadeOut(tween(105)) + slideOutHorizontally(tween(130)) { -side * it / 16 })
-        }, label = "library section") { saved ->
+        }) { saved ->
             val empty = if (saved) state.bookmarks.isEmpty() else state.visits.isEmpty()
             if (empty) {
                 Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center,
@@ -57,7 +63,8 @@ internal fun SafariLibrary(state: BrowserUiState, model: BrowserViewModel,
                     Text(if (saved) "还没有书签" else "没有浏览记录", Modifier.padding(top = 12.dp), color = colors.onSurfaceVariant)
                 }
             } else {
-                LazyColumn(Modifier.fillMaxSize().blockWhen(saved != bookmarks), contentPadding = PaddingValues(10.dp)) {
+                LazyColumn(Modifier.fillMaxSize(), state = if (saved) savedScroll else historyScroll,
+                    contentPadding = PaddingValues(10.dp)) {
                     if (saved) items(state.bookmarks, key = { it.id }) { item ->
                         SiteRow(item.title, item.url, { open(item.url) },
                             Modifier.animateItem(placementSpec = spring(dampingRatio = .92f, stiffness = 420f))) {

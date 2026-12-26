@@ -176,7 +176,7 @@ internal fun SafariBrowser(
                 }
                 Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(
                     WindowInsetsSides.Horizontal + WindowInsetsSides.Top))) {
-                    if (wide) Box(Modifier.graphicsLayer { alpha = (1f - progress.value * 4f).coerceIn(0f, 1f) }) {
+                    if (wide) Box(Modifier.graphicsLayer { alpha = 1f - SafariMotion.hideControls(progress.value) }) {
                         WideTabStrip(state, model)
                     }
                     // The parent stays fixed, so its reported position does not follow its animated child.
@@ -218,8 +218,9 @@ internal fun SafariBrowser(
                     }
                     val glass = colors.surfaceContainer.copy(if (start && !privateMode) .64f else .96f)
                     Column(Modifier.fillMaxWidth().graphicsLayer {
-                        alpha = (1f - progress.value * 4.5f).coerceIn(0f, 1f)
-                        translationY = 33.dp.toPx() * (progress.value * 4.5f).coerceAtMost(1f)
+                        val hide = SafariMotion.hideControls(progress.value)
+                        alpha = 1f - hide
+                        translationY = 24.dp.toPx() * hide
                     }.background(Brush.verticalGradient(listOf(glass, colors.surfaceContainer.copy(.94f))))
                         .navigationBarsPadding().imePadding().padding(top = 3.dp)
                         .onSizeChanged { controlsHeight.intValue = it.height }, horizontalAlignment = Alignment.CenterHorizontally) {
@@ -283,13 +284,17 @@ private fun BrowserSheet(
         containerColor = colors.surfaceContainer, contentColor = colors.onSurface,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)) {
         if (shown == Sheet.Library) SafariLibrary(state, model, { finish() }, ::finish)
-        else AnimatedContent(shown, transitionSpec = {
-            (slideInHorizontally(tween(SafariMotion.chromeMs, easing = SafariMotion.settle)) { it / 8 } +
-                fadeIn(tween(155, delayMillis = 40))) togetherWith fadeOut(tween(95))
-        }, label = "page settings") { page ->
-            Column(Modifier.verticalScroll(rememberScrollState())) {
-                if (page == Sheet.Page) PageMenu(state, model, ::finish, editStart)
-                else StartSettings(prefs) { finish() }
+        else {
+            val settings = updateTransition(shown, label = "page settings")
+            val moving = settings.isRunning || settings.currentState != settings.targetState
+            settings.AnimatedContent(modifier = Modifier.blockWhen(moving), transitionSpec = {
+                (slideInHorizontally(tween(SafariMotion.chromeMs, easing = SafariMotion.settle)) { it / 8 } +
+                    fadeIn(tween(155, delayMillis = 40))) togetherWith fadeOut(tween(95))
+            }) { page ->
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    if (page == Sheet.Page) PageMenu(state, model, ::finish, editStart)
+                    else StartSettings(prefs) { finish() }
+                }
             }
         }
     }

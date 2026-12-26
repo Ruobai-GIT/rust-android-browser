@@ -100,19 +100,17 @@ internal fun SafariTabOverview(
     }
     BackHandler(enabled = state.showTabsPanel) { dismiss() }
     // Discard the previous group immediately. Only the incoming grid moves.
-    val reveal = remember { Animatable(1f) }
     var previousGroup by remember { mutableStateOf(privateGroup) }
-    LaunchedEffect(privateGroup) {
-        if (previousGroup != privateGroup) {
-            previousGroup = privateGroup
-            reveal.snapTo(0f)
-            reveal.animateTo(1f, tween(SafariMotion.chromeMs, easing = SafariMotion.settle))
-        }
+    val reveal = remember(privateGroup) { Animatable(if (privateGroup == previousGroup) 1f else 0f) }
+    val revealing by remember(reveal) { derivedStateOf { reveal.value < 1f } }
+    LaunchedEffect(reveal) {
+        previousGroup = privateGroup
+        if (reveal.value < 1f) reveal.animateTo(1f, tween(SafariMotion.chromeMs, easing = SafariMotion.settle))
     }
     SafariTheme(privateGroup) {
         val colors = MaterialTheme.colorScheme
         Column(Modifier.fillMaxSize().background(colors.background).safeDrawingPadding().testTag("tab_overview")
-            .graphicsLayer { alpha = progress.value.coerceIn(0f, 1f) },
+            .graphicsLayer { alpha = SafariMotion.showOverview(progress.value) },
             horizontalAlignment = Alignment.CenterHorizontally) {
             Row(Modifier.fillMaxWidth().graphicsLayer { translationY = -18.dp.toPx() * (1f - progress.value) }
                 .padding(start = 21.dp, end = 12.dp, top = 8.dp, bottom = 2.dp).heightIn(min = 48.dp),
@@ -125,7 +123,7 @@ internal fun SafariTabOverview(
                     }
                 }
             }
-            BoxWithConstraints(Modifier.weight(1f).widthIn(max = 860.dp).fillMaxWidth().graphicsLayer {
+            BoxWithConstraints(Modifier.weight(1f).widthIn(max = 860.dp).fillMaxWidth().blockWhen(revealing).graphicsLayer {
                 alpha = reveal.value
                 translationX = (if (privateGroup) 16.dp else (-16).dp).toPx() * (1f - reveal.value)
             }, contentAlignment = Alignment.Center) {
@@ -148,11 +146,14 @@ internal fun SafariTabOverview(
                     val columns = if (maxWidth >= 700.dp) 4 else if (maxWidth >= 545.dp) 3 else 2
                     val grid = rememberLazyGridState(initialFirstVisibleItemIndex = selected - selected % columns)
                     // Freeze the source grid on a plus-button exit, even when adding to an empty group.
-                    LazyVerticalGrid(GridCells.Fixed(columns), state = grid, modifier = Modifier.fillMaxSize(),
+                    LazyVerticalGrid(GridCells.Fixed(columns), state = grid,
+                        modifier = Modifier.fillMaxSize().testTag("tab_grid").onGloballyPositioned {
+                            session.gridBounds = Rect(it.positionInRoot(), it.size.toSize())
+                        },
                         contentPadding = PaddingValues(16.dp), horizontalArrangement = Arrangement.spacedBy(15.dp),
                         verticalArrangement = Arrangement.spacedBy(18.dp)) {
                         items(tabs, key = { it.tabId }) { tab ->
-                            TabCard(tab, model, prefs, photo, session, scope,
+                            TabCard(tab, model, prefs, photo, session, scope, progress,
                                 Modifier.animateItem(fadeOutSpec = null,
                                     placementSpec = spring(dampingRatio = .91f, stiffness = 410f)),
                                 onSelect = { select(tab.tabId) }, onNew = { newTab(privateGroup) })
@@ -211,7 +212,7 @@ private class CardSwipe {
 @Composable
 private fun TabCard(
     tab: TabInfoDto, model: BrowserViewModel, prefs: StartPreferences, photo: ImageBitmap?,
-    session: OverviewSession, scope: CoroutineScope, modifier: Modifier,
+    session: OverviewSession, scope: CoroutineScope, progress: State<Float>, modifier: Modifier,
     onSelect: () -> Unit, onNew: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -274,7 +275,13 @@ private fun TabCard(
             scaleX = scale
             scaleY = scale
             translationX = swipe.x
-            alpha = (1f - amount * .78f) * (1f - swipe.removed)
+            // The live page moves over its own card header. Bring the selected frame and
+            // title in together only as the page clears them. Icons dissolve a little sooner.
+            val reveal = if (!tab.isSelected) 1f else {
+                val tail = if (url.isBlank() || !tab.hasView) .18f else .045f
+                (1f - (1f - progress.value) / tail).coerceIn(0f, 1f)
+            }
+            alpha = reveal * (1f - amount * .78f) * (1f - swipe.removed)
         }.pressFeedback(press, .972f).shadow(3.dp, shape).clip(shape)
             .background(colors.surface).then(if (tab.isSelected) Modifier.border(2.dp, colors.primary, shape) else Modifier)
             .padding(4.dp)) {
